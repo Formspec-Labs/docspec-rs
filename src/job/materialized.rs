@@ -543,6 +543,7 @@ async fn read_spill(
     let reader = retained_reader(budget, |options| {
         options.execution.collect_statistics = false;
         options.execution.target_partitions = 1;
+        options.execution.parquet.skip_metadata = false;
     });
     scan_retained(reader, Budget::scratch_path(file)?, Arc::new(memory)).await
 }

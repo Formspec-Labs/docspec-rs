@@ -1,0 +1,479 @@
+//! Parquet handoff and field_id metadata preservation tests (def-9ise).
+// Rust guideline compliant 2026-02-21
+
+use arrow::{
+    array::{ArrayRef, Float64Array, Int64Array, ListArray, RecordBatchReader, StringArray, StructArray},
+    buffer::OffsetBuffer,
+    datatypes::{DataType, Field, Fields, Schema as ArrowSchema},
+    record_batch::RecordBatch,
+};
+use docspec::{
+    budget::Limits,
+    job::{Job, JobSpec},
+};
+use parquet::arrow::ArrowWriter;
+use serde_json::json;
+use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
+
+fn limits() -> Limits {
+    Limits {
+        compute_threads: 2,
+        memory_bytes: 64 << 20,
+        max_batch_bytes: 2 << 20,
+        max_metadata_bytes: 2 << 20,
+        batch_rows: 8,
+        scratch_bytes: 8 << 20,
+    }
+}
+
+fn tight_limits() -> Limits {
+    Limits {
+        compute_threads: 2,
+        memory_bytes: 512 << 10, // 512 KiB to force spill
+        max_batch_bytes: 64 << 10,
+        max_metadata_bytes: 64 << 10,
+        batch_rows: 4,
+        scratch_bytes: 4 << 20,
+    }
+}
+
+fn make_nested_batch() -> (Arc<ArrowSchema>, RecordBatch) {
+    let lat_field = Field::new("lat", DataType::Float64, false)
+        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "4".into())]));
+    let lon_field = Field::new("lon", DataType::Float64, false)
+        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "5".into())]));
+    let struct_fields = Fields::from(vec![lat_field, lon_field]);
+
+    let item_field = Field::new("element", DataType::Utf8, false)
+        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "7".into())]));
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int64, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "1".into())])),
+        Field::new("name", DataType::Utf8, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "2".into())])),
+        Field::new("location", DataType::Struct(struct_fields.clone()), false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "3".into())])),
+        Field::new("tags", DataType::List(Arc::new(item_field)), false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "6".into())])),
+    ]));
+
+    let id_array = Arc::new(Int64Array::from(vec![100, 200])) as ArrayRef;
+    let name_array = Arc::new(StringArray::from(vec!["alpha", "beta"])) as ArrayRef;
+
+    let lat_array = Arc::new(Float64Array::from(vec![37.7749, 40.7128])) as ArrayRef;
+    let lon_array = Arc::new(Float64Array::from(vec![-122.4194, -74.0060])) as ArrayRef;
+    let location_array = Arc::new(StructArray::new(
+        struct_fields,
+        vec![lat_array, lon_array],
+        None,
+    )) as ArrayRef;
+
+    let tags_values = Arc::new(StringArray::from(vec!["fast", "rust", "safe"])) as ArrayRef;
+    let tags_offsets = OffsetBuffer::from_lengths(vec![2, 1]);
+    let tags_item_field = Arc::new(
+        Field::new("element", DataType::Utf8, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "7".into())])),
+    );
+    let tags_array = Arc::new(ListArray::new(
+        tags_item_field,
+        tags_offsets,
+        tags_values,
+        None,
+    )) as ArrayRef;
+
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![id_array, name_array, location_array, tags_array],
+    )
+    .unwrap();
+    (schema, batch)
+}
+
+fn write_parquet_file(path: &Path, schema: Arc<ArrowSchema>, batch: &RecordBatch) {
+    let file = File::create(path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+}
+
+#[tokio::test]
+async fn scalar_and_nested_parquet_handoff_preserves_field_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let parquet_path = root.path().join("nested.parquet");
+    let (schema, batch) = make_nested_batch();
+    write_parquet_file(&parquet_path, schema, &batch);
+
+    let job = Job::new(limits(), root.path().join("scratch")).unwrap();
+    job.register_parquet("handoff", &parquet_path).await.unwrap();
+
+    let frame = job.sql("SELECT * FROM handoff").await.unwrap();
+    let observed = frame.schema();
+
+    // Verify scalar columns
+    assert_eq!(
+        observed.field(0).metadata().get("PARQUET:field_id"),
+        Some(&"1".to_string()),
+        "id field_id preserved"
+    );
+    assert_eq!(
+        observed.field(1).metadata().get("PARQUET:field_id"),
+        Some(&"2".to_string()),
+        "name field_id preserved"
+    );
+
+    // Verify nested struct and child fields
+    let loc_field = observed.field(2);
+    assert_eq!(
+        loc_field.metadata().get("PARQUET:field_id"),
+        Some(&"3".to_string()),
+        "location struct field_id preserved"
+    );
+    let DataType::Struct(loc_children) = loc_field.data_type() else {
+        panic!("location must be struct");
+    };
+    assert_eq!(
+        loc_children[0].metadata().get("PARQUET:field_id"),
+        Some(&"4".to_string()),
+        "location.lat field_id preserved"
+    );
+    assert_eq!(
+        loc_children[1].metadata().get("PARQUET:field_id"),
+        Some(&"5".to_string()),
+        "location.lon field_id preserved"
+    );
+
+    // Verify nested list and item field
+    let tags_field = observed.field(3);
+    assert_eq!(
+        tags_field.metadata().get("PARQUET:field_id"),
+        Some(&"6".to_string()),
+        "tags list field_id preserved"
+    );
+    let DataType::List(item_child) = tags_field.data_type() else {
+        panic!("tags must be list");
+    };
+    assert_eq!(
+        item_child.metadata().get("PARQUET:field_id"),
+        Some(&"7".to_string()),
+        "tags.element field_id preserved"
+    );
+}
+
+#[tokio::test]
+async fn job_spec_parquet_handoff_preserves_field_ids_through_pipeline() {
+    let root = tempfile::tempdir().unwrap();
+    let parquet_path = root.path().join("input.parquet");
+    let output_path = root.path().join("output.parquet");
+
+    let (schema, batch) = make_nested_batch();
+    write_parquet_file(&parquet_path, schema, &batch);
+
+    let spec: JobSpec = serde_json::from_value(json!({
+        "scratch": root.path().join("scratch"),
+        "inputs": [{
+            "kind": "parquet",
+            "name": "raw_data",
+            "path": parquet_path,
+        }],
+        "steps": [{
+            "name": "transformed",
+            "sql": "SELECT id, name, location, tags FROM raw_data",
+            "materialize": true,
+        }],
+        "outputs": [{
+            "name": "out",
+            "path": output_path.clone(),
+            "sql": "SELECT * FROM transformed",
+            "settings": {
+                "profile": "whole",
+                "row_group_rows": 128,
+                "order_by": [{"field": "id"}],
+                "columns": [],
+                "dictionary_columns": [],
+                "delta_columns": [],
+                "key_column": null,
+                "created_by": "field_id_test",
+                "footer_limit": 65536,
+            }
+        }]
+    }))
+    .unwrap();
+
+    let result = spec.run(limits()).await.unwrap();
+    assert_eq!(result.outputs.len(), 1);
+
+    // Reopen output parquet file and check field IDs in Arrow schema
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        File::open(&output_path).unwrap(),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let out_schema = reader.schema();
+
+    assert_eq!(
+        out_schema.field(0).metadata().get("PARQUET:field_id"),
+        Some(&"1".to_string())
+    );
+    assert_eq!(
+        out_schema.field(1).metadata().get("PARQUET:field_id"),
+        Some(&"2".to_string())
+    );
+    assert_eq!(
+        out_schema.field(2).metadata().get("PARQUET:field_id"),
+        Some(&"3".to_string())
+    );
+    assert_eq!(
+        out_schema.field(3).metadata().get("PARQUET:field_id"),
+        Some(&"6".to_string())
+    );
+}
+
+#[tokio::test]
+async fn multiple_files_directory_handoff_merges_matching_field_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("parts");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("k", DataType::Int64, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "10".into())])),
+        Field::new("v", DataType::Utf8, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "20".into())])),
+    ]));
+
+    let batch1 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["one"])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    write_parquet_file(&dir.join("part1.parquet"), schema.clone(), &batch1);
+
+    let batch2 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![2])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["two"])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    write_parquet_file(&dir.join("part2.parquet"), schema.clone(), &batch2);
+
+    let job = Job::new(limits(), root.path().join("scratch")).unwrap();
+    job.register_parquet("parts_table", &dir).await.unwrap();
+
+    let frame = job.sql("SELECT k, v FROM parts_table ORDER BY k").await.unwrap();
+    let observed = frame.schema();
+
+    assert_eq!(
+        observed.field(0).metadata().get("PARQUET:field_id"),
+        Some(&"10".to_string()),
+        "k field_id preserved across directory partition merge"
+    );
+    assert_eq!(
+        observed.field(1).metadata().get("PARQUET:field_id"),
+        Some(&"20".to_string()),
+        "v field_id preserved across directory partition merge"
+    );
+
+    let batches = frame.collect().await.unwrap();
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 2);
+}
+
+#[tokio::test]
+async fn conflicting_field_ids_across_files_in_directory_handoff_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("conflicting");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema1 = Arc::new(ArrowSchema::new(vec![Field::new("col_x", DataType::Int64, false)
+        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "100".into())]))]));
+    let batch1 = RecordBatch::try_new(
+        schema1.clone(),
+        vec![Arc::new(Int64Array::from(vec![1])) as ArrayRef],
+    )
+    .unwrap();
+    write_parquet_file(&dir.join("part1.parquet"), schema1, &batch1);
+
+    // Part 2 has conflicting field_id "200" on the same column name "col_x"
+    let schema2 = Arc::new(ArrowSchema::new(vec![Field::new("col_x", DataType::Int64, false)
+        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "200".into())]))]));
+    let batch2 = RecordBatch::try_new(
+        schema2.clone(),
+        vec![Arc::new(Int64Array::from(vec![2])) as ArrayRef],
+    )
+    .unwrap();
+    write_parquet_file(&dir.join("part2.parquet"), schema2, &batch2);
+
+    let job = Job::new(limits(), root.path().join("scratch")).unwrap();
+    let registration = job.register_parquet("conflict_table", &dir).await;
+
+    // Because skip_metadata=false, DataFusion/Arrow attempts to merge schemas across directory files.
+    // If registration succeeds, the subsequent execution will fail due to conflicting field IDs.
+    match registration {
+        Err(err) => {
+            // Registration refused the conflicting schema metadata directly
+            let err_str = err.to_string();
+            assert!(
+                err_str.contains("Schema") || err_str.contains("conflict") || err_str.contains("metadata") || err_str.contains("PARQUET"),
+                "error must explain schema conflict: {err_str}"
+            );
+        }
+        Ok(()) => {
+            let query_result = job.sql("SELECT col_x FROM conflict_table").await;
+            match query_result {
+                Err(err) => {
+                    let err_str = err.to_string();
+                    assert!(
+                        err_str.contains("Schema") || err_str.contains("conflict") || err_str.contains("metadata"),
+                        "execution error must explain schema conflict: {err_str}"
+                    );
+                }
+                Ok(frame) => {
+                    let collect_result = frame.collect().await;
+                    assert!(
+                        collect_result.is_err(),
+                        "collecting rows with conflicting field IDs across files must fail"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_field_id_in_one_file_retains_existing_without_inventing_new_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("partial");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // File 1: annotated has field_id "42", plain has NO field_id
+    let schema1 = Arc::new(ArrowSchema::new(vec![
+        Field::new("annotated", DataType::Int64, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "42".into())])),
+        Field::new("plain", DataType::Utf8, false),
+    ]));
+    let batch1 = RecordBatch::try_new(
+        schema1.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![10])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["hello"])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    write_parquet_file(&dir.join("file1.parquet"), schema1, &batch1);
+
+    // File 2: neither column has field_id
+    let schema2 = Arc::new(ArrowSchema::new(vec![
+        Field::new("annotated", DataType::Int64, false),
+        Field::new("plain", DataType::Utf8, false),
+    ]));
+    let batch2 = RecordBatch::try_new(
+        schema2.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![20])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["world"])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    write_parquet_file(&dir.join("file2.parquet"), schema2, &batch2);
+
+    let job = Job::new(limits(), root.path().join("scratch")).unwrap();
+    job.register_parquet("partial_table", &dir).await.unwrap();
+
+    let frame = job.sql("SELECT annotated, plain FROM partial_table").await.unwrap();
+    let observed = frame.schema();
+
+    // Field annotated must retain its defined field ID "42"
+    assert_eq!(
+        observed.field(0).metadata().get("PARQUET:field_id"),
+        Some(&"42".to_string()),
+        "annotated field must retain existing field_id 42"
+    );
+
+    // Field plain must NOT have an invented field ID
+    assert_eq!(
+        observed.field(1).metadata().get("PARQUET:field_id"),
+        None,
+        "plain field must not have an invented field_id"
+    );
+}
+
+#[tokio::test]
+async fn materialized_memory_resident_and_spilled_steps_preserve_field_ids_identically() {
+    let root = tempfile::tempdir().unwrap();
+    let parquet_path = root.path().join("input.parquet");
+    let (schema, batch) = make_nested_batch();
+    write_parquet_file(&parquet_path, schema, &batch);
+
+    // 1. High memory job (memory-resident step)
+    let job_mem = Job::new(limits(), root.path().join("scratch_mem")).unwrap();
+    job_mem.register_parquet("source", &parquet_path).await.unwrap();
+    job_mem
+        .materialize("step_mem", "SELECT * FROM source")
+        .await
+        .unwrap();
+
+    let frame_mem = job_mem.sql("SELECT * FROM step_mem").await.unwrap();
+    let schema_mem = frame_mem.schema();
+
+    assert_eq!(
+        schema_mem.field(0).metadata().get("PARQUET:field_id"),
+        Some(&"1".to_string())
+    );
+    assert_eq!(
+        schema_mem.field(1).metadata().get("PARQUET:field_id"),
+        Some(&"2".to_string())
+    );
+    assert_eq!(
+        schema_mem.field(2).metadata().get("PARQUET:field_id"),
+        Some(&"3".to_string())
+    );
+    assert_eq!(
+        schema_mem.field(3).metadata().get("PARQUET:field_id"),
+        Some(&"6".to_string())
+    );
+
+    // 2. Low memory job (forces scratch spill and read_spill)
+    let job_spill = Job::new(tight_limits(), root.path().join("scratch_spill")).unwrap();
+    job_spill.register_parquet("source", &parquet_path).await.unwrap();
+    job_spill
+        .materialize("step_spill", "SELECT * FROM source")
+        .await
+        .unwrap();
+
+    let frame_spill = job_spill.sql("SELECT * FROM step_spill").await.unwrap();
+    let schema_spill = frame_spill.schema();
+
+    assert_eq!(
+        schema_spill.field(0).metadata().get("PARQUET:field_id"),
+        Some(&"1".to_string())
+    );
+    assert_eq!(
+        schema_spill.field(1).metadata().get("PARQUET:field_id"),
+        Some(&"2".to_string())
+    );
+    assert_eq!(
+        schema_spill.field(2).metadata().get("PARQUET:field_id"),
+        Some(&"3".to_string())
+    );
+    assert_eq!(
+        schema_spill.field(3).metadata().get("PARQUET:field_id"),
+        Some(&"6".to_string())
+    );
+
+    // Compare fields between memory-resident and spilled steps
+    for i in 0..schema_mem.fields().len() {
+        assert_eq!(
+            schema_mem.field(i).metadata(),
+            schema_spill.field(i).metadata(),
+            "field {} metadata must match between memory and spilled step",
+            schema_mem.field(i).name()
+        );
+    }
+}
