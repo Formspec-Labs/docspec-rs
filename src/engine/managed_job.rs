@@ -188,13 +188,17 @@ impl ManagedJobCommand {
 
 pub use crate::evidence::JobArtifactWitness;
 
-/// Maximum artifact size inlined as base64 in a job witness (16 MiB).
+/// Maximum artifact size inlined as base64 in a job witness (64 KiB).
 /// Witnesses exceeding this cap (or half the configured metadata allowance) are returned
 /// by bounded ObjectRef reference under the native owner without duplicating base64 text.
-pub const INLINE_WITNESS_CAP: usize = 16 * 1024 * 1024;
+pub const INLINE_WITNESS_CAP: usize = 64 * 1024;
 
 pub(crate) fn inline_witness_cap(budget: &Budget) -> usize {
     (budget.limits.max_metadata_bytes / 2).min(INLINE_WITNESS_CAP)
+}
+
+pub(crate) fn inline_receipt_cap(budget: &Budget) -> usize {
+    (budget.limits.max_metadata_bytes / 2).min(INLINE_WITNESS_CAP.saturating_mul(8))
 }
 
 /// Native retained result; computation and selection have independent status.
@@ -219,6 +223,8 @@ pub struct ManagedJobReceipt {
     pub admitted_request: JobArtifactWitness,
     pub policy: JobArtifactWitness,
     pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_bodies: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub input_custody: Vec<JobInputCustodyRef>,
     #[serde(skip)]
@@ -549,14 +555,124 @@ impl Engine {
         .await
     }
 
+    async fn validate_witness_access(&self, witness: &JobArtifactWitness) -> Result<()> {
+        if !valid_sha256(&witness.sha256) {
+            return Err(mismatch());
+        }
+        if !witness.bytes_base64.is_empty() {
+            return Ok(());
+        }
+        self.inner
+            .objects
+            .validate_retained_path(&witness.reference.path)?;
+        let ident = crate::catalog::lifecycle_ident(&witness.reference.owner);
+        let exists = self
+            .inner
+            .lifecycle
+            .catalog
+            .namespace_exists(ident.namespace())
+            .await?
+            && self.inner.lifecycle.catalog.table_exists(&ident).await?;
+        if exists {
+            let view = self
+                .existing_lifecycle_view(&witness.reference.owner)
+                .await?;
+            let rows = self.inner.lifecycle.rows(&view).await?;
+            let protected = retention::witness_is_protected(
+                &view,
+                &rows,
+                witness,
+                &self.inner.lifecycle.budget,
+            )?;
+            if !protected {
+                return Err(Error::refusal(
+                    "managed_job_identity",
+                    "job witness reference is not protected under its owning dataset",
+                ));
+            }
+        } else if self.inner.objects.retained_prefix().is_some()
+            || path_inside_root(&witness.reference.path, &self.inner.root)
+        {
+            return Err(Error::refusal(
+                "managed_job_identity",
+                "job witness owner dataset is missing or unprotected",
+            ));
+        }
+        Ok(())
+    }
+
     /// Reads and verifies artifact witness bytes, either from inline base64 or from the retained object.
     ///
     /// # Errors
-    /// Returns mismatch if digests differ, or capacity if metadata allowance is exceeded.
+    /// Returns mismatch if digests differ, or capacity if memory allowance is exceeded.
     pub async fn read_job_witness(&self, witness: &JobArtifactWitness) -> Result<Vec<u8>> {
+        self.validate_witness_access(witness).await?;
         let budget = &self.inner.lifecycle.budget;
-        let held = witness_bytes(witness, budget)?;
-        Ok(held.value)
+        if !witness.bytes_base64.is_empty() {
+            let held = witness_bytes(witness, budget)?;
+            return Ok(held.value);
+        }
+        self.inner.objects.read_witness_bytes(witness, budget).await
+    }
+
+    /// Verifies artifact witness digests and byte length in constant streaming memory.
+    ///
+    /// # Errors
+    /// Returns mismatch if digests, size, path ownership, or protection differ.
+    pub async fn verify_job_witness(&self, witness: &JobArtifactWitness) -> Result<()> {
+        self.validate_witness_access(witness).await?;
+        let budget = &self.inner.lifecycle.budget;
+        if !witness.bytes_base64.is_empty() {
+            let _held = witness_bytes(witness, budget)?;
+            return Ok(());
+        }
+        self.inner
+            .objects
+            .verify_witness_streaming(witness, budget)
+            .await
+    }
+
+    /// Streams and verifies an artifact witness directly to `output` in bounded chunks.
+    ///
+    /// # Errors
+    /// Returns mismatch if digests or ownership fail, or I/O errors writing `output`.
+    pub async fn stream_job_witness_to_path(
+        &self,
+        witness: &JobArtifactWitness,
+        output: &Path,
+    ) -> Result<()> {
+        self.validate_witness_access(witness).await?;
+        let budget = &self.inner.lifecycle.budget;
+        let parent = output.parent().ok_or_else(|| {
+            Error::refusal("invalid_path", "output path requires a parent directory")
+        })?;
+        std::fs::create_dir_all(parent)?;
+        if !witness.bytes_base64.is_empty() {
+            let held = witness_bytes(witness, budget)?;
+            let temp_path = parent.join(format!(
+                ".docspec-witness-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            let write_result = (|| -> std::io::Result<()> {
+                file.write_all(&held.value)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&temp_path, output)?;
+                Ok(())
+            })();
+            if write_result.is_err() {
+                let _ = std::fs::remove_file(&temp_path);
+            }
+            return Ok(write_result?);
+        }
+        self.inner
+            .objects
+            .write_witness_to_path(witness, output, budget)
+            .await
     }
 
     async fn job_record<T: DeserializeOwned>(
@@ -725,9 +841,6 @@ impl Engine {
         bytes: Vec<u8>,
         budget: &Budget,
     ) -> Result<JobArtifactWitness> {
-        if bytes.len() > budget.limits.max_metadata_bytes {
-            return Err(capacity());
-        }
         let sha256 = sha256(&bytes);
         let reference = ObjectRef {
             owner: owner.clone(),
@@ -735,11 +848,18 @@ impl Engine {
             digest: blake3::hash(&bytes).to_hex().to_string(),
             bytes: bytes.len() as u64,
         };
-        let bytes_base64 = if bytes.len() > inline_witness_cap(budget) {
-            String::new()
-        } else {
-            STANDARD.encode(&bytes)
-        };
+        if bytes.len() > inline_witness_cap(budget) {
+            self.inner
+                .objects
+                .create_out_of_line_witness(&reference, &sha256, &bytes, budget, true)
+                .await?;
+            return Ok(JobArtifactWitness {
+                reference,
+                sha256,
+                bytes_base64: String::new(),
+            });
+        }
+        let bytes_base64 = STANDARD.encode(&bytes);
         self.inner
             .objects
             .create_candidate_metadata(&reference, bytes, budget, true)
@@ -749,6 +869,22 @@ impl Engine {
             sha256,
             bytes_base64,
         })
+    }
+
+    pub(super) async fn prepare_witness(
+        &self,
+        owner: &Id,
+        directory: &Path,
+        name: &str,
+        bytes: &[u8],
+        budget: &Budget,
+    ) -> Result<JobArtifactWitness> {
+        if bytes.len() > inline_witness_cap(budget) {
+            self.retain_job_bytes(owner, directory, name, bytes.to_vec(), budget)
+                .await
+        } else {
+            Ok(planned_witness(owner, directory, name, bytes, budget))
+        }
     }
 
     async fn prepare_job_retained(
@@ -878,15 +1014,33 @@ impl Engine {
             None => (None, None),
         };
         authority.job_profile = Some(completion_profile(&request).into());
-        let admitted_request =
-            planned_witness(&request.dataset, &directory, "request.json", &submitted);
-        let job = planned_witness(&request.dataset, &directory, "job.json", &job_bytes.value);
-        let initial_policy = planned_witness(
-            &request.dataset,
-            &directory,
-            "policy-initial.json",
-            &policy_bytes.value,
-        );
+        let admitted_request = self
+            .prepare_witness(
+                &request.dataset,
+                &directory,
+                "request.json",
+                &submitted,
+                &self.inner.lifecycle.budget,
+            )
+            .await?;
+        let job = self
+            .prepare_witness(
+                &request.dataset,
+                &directory,
+                "job.json",
+                &job_bytes.value,
+                &self.inner.lifecycle.budget,
+            )
+            .await?;
+        let initial_policy = self
+            .prepare_witness(
+                &request.dataset,
+                &directory,
+                "policy-initial.json",
+                &policy_bytes.value,
+                &self.inner.lifecycle.budget,
+            )
+            .await?;
         // Eligibility and this receiving root use the same locked native view.
         let Held {
             value: (input_grants, input_donors),
@@ -1088,9 +1242,6 @@ pub(crate) fn witness_bytes(
     budget: &Budget,
 ) -> Result<Held<Vec<u8>>> {
     let size = usize::try_from(witness.reference.bytes).map_err(|_| capacity())?;
-    if size > budget.limits.max_metadata_bytes {
-        return Err(capacity());
-    }
     if witness.bytes_base64.is_empty() {
         let Held {
             value: bytes,
@@ -1107,10 +1258,16 @@ pub(crate) fn witness_bytes(
             _memory,
         });
     }
+    if size > budget.limits.max_metadata_bytes {
+        return Err(capacity());
+    }
     if witness.bytes_base64.len() > size.div_ceil(3).saturating_mul(4) {
         return Err(capacity());
     }
-    let memory = budget.reserve(size.saturating_mul(32))?;
+    let memory = budget.reserve(
+        size.saturating_mul(4)
+            .saturating_add(witness.bytes_base64.len()),
+    )?;
     let bytes = STANDARD
         .decode(&witness.bytes_base64)
         .map_err(|_| mismatch())?;
@@ -1126,10 +1283,70 @@ pub(crate) fn witness_bytes(
     })
 }
 
+pub(crate) fn verify_witness_local(witness: &JobArtifactWitness, budget: &Budget) -> Result<()> {
+    if !witness.bytes_base64.is_empty() {
+        let _held = witness_bytes(witness, budget)?;
+        return Ok(());
+    }
+    if !valid_sha256(&witness.sha256) {
+        return Err(mismatch());
+    }
+    let _memory = budget.reserve(crate::evidence::WITNESS_STREAM_CHUNK_BYTES.saturating_mul(4))?;
+    let target = Path::new(&witness.reference.path);
+    let meta = std::fs::symlink_metadata(target)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(Error::refusal(
+            "invalid_path",
+            "retained witness path must be a regular non-symlink file",
+        ));
+    }
+    let file = File::open(target)?;
+    crate::evidence::verify_reader_digests(
+        file,
+        witness.reference.bytes,
+        &witness.sha256,
+        &witness.reference.digest,
+    )
+}
+
+fn path_inside_root(candidate: &str, root: &Path) -> bool {
+    let candidate_path = Path::new(candidate);
+    let resolved_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let resolved_candidate = if candidate_path.is_absolute() {
+        std::fs::canonicalize(candidate_path).unwrap_or_else(|_| {
+            candidate_path
+                .parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok())
+                .map_or_else(
+                    || candidate_path.to_path_buf(),
+                    |parent| {
+                        candidate_path
+                            .file_name()
+                            .map_or(parent.clone(), |name| parent.join(name))
+                    },
+                )
+        })
+    } else {
+        resolved_root.join(candidate_path)
+    };
+    resolved_candidate.starts_with(&resolved_root)
+}
+
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn planned_witness(owner: &Id, directory: &Path, name: &str, bytes: &[u8]) -> JobArtifactWitness {
+fn planned_witness(
+    owner: &Id,
+    directory: &Path,
+    name: &str,
+    bytes: &[u8],
+    budget: &Budget,
+) -> JobArtifactWitness {
+    let bytes_base64 = if bytes.len() > inline_witness_cap(budget) {
+        String::new()
+    } else {
+        STANDARD.encode(bytes)
+    };
     JobArtifactWitness {
         reference: ObjectRef {
             owner: owner.clone(),
@@ -1138,7 +1355,7 @@ fn planned_witness(owner: &Id, directory: &Path, name: &str, bytes: &[u8]) -> Jo
             bytes: bytes.len() as u64,
         },
         sha256: sha256(bytes),
-        bytes_base64: STANDARD.encode(bytes),
+        bytes_base64,
     }
 }
 fn valid_sha256(value: &str) -> bool {

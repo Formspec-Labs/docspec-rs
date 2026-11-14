@@ -82,3 +82,4 @@ mod sql_tables;
 
 mod field_id_handoffs;
 mod large_witness_references;
+mod remote_publication_cas;

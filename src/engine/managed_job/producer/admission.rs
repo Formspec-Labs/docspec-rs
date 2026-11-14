@@ -229,12 +229,15 @@ impl Engine {
                         error
                     }
                 })?;
-            let witness = planned_witness(
-                &request.dataset,
-                directory,
-                &format!("producer-record-{index}.json"),
-                &bytes.value,
-            );
+            let witness = self
+                .prepare_witness(
+                    &request.dataset,
+                    directory,
+                    &format!("producer-record-{index}.json"),
+                    &bytes.value,
+                    budget,
+                )
+                .await?;
             memory.merge(self.request_memory(&witness)?);
             records.push(witness);
         }

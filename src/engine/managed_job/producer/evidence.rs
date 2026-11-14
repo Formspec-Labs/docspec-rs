@@ -211,6 +211,20 @@ pub(super) fn evidence_witness(
     reference: &EvidenceRef,
     budget: &Budget,
 ) -> Result<Held<JobArtifactWitness>> {
+    if reference.reference.bytes > inline_witness_cap(budget) as u64 {
+        let witness = JobArtifactWitness {
+            reference: reference.reference.clone(),
+            sha256: reference.sha256.clone(),
+            bytes_base64: String::new(),
+        };
+        let memory =
+            budget.reserve(crate::evidence::WITNESS_STREAM_CHUNK_BYTES.saturating_mul(4))?;
+        verify_witness_local(&witness, budget)?;
+        return Ok(Held {
+            value: witness,
+            _memory: memory,
+        });
+    }
     let Held { value, _memory } = read_evidence(reference, budget)?;
     Ok(Held {
         value: JobArtifactWitness {

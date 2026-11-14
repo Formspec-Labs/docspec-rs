@@ -273,3 +273,307 @@ async fn inline_witness_backward_compatibility() {
     let read_bytes = engine.read_job_witness(&witness).await.unwrap();
     assert_eq!(read_bytes, content);
 }
+
+fn ipc_schema_base64(field_name: &str) -> String {
+    let schema = arrow::datatypes::Schema::new(vec![arrow::datatypes::Field::new(
+        field_name,
+        arrow::datatypes::DataType::Int64,
+        false,
+    )]);
+    let mut bytes = Vec::new();
+    let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut bytes, &schema).unwrap();
+    writer.finish().unwrap();
+    drop(writer);
+    base64::engine::general_purpose::STANDARD.encode(&bytes)
+}
+
+fn write_json_artifact(path: &std::path::Path, value: &serde_json::Value) -> serde_json::Value {
+    let bytes = serde_json::to_vec(value).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    serde_json::json!({
+        "path": path,
+        "sha256": compute_sha256(&bytes),
+    })
+}
+
+#[tokio::test]
+async fn e2e_managed_job_externalizes_large_witnesses_and_bounds_receipt_stdout() {
+    use std::io::Write as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let mut tight_limits = limits();
+    tight_limits.max_metadata_bytes = 2 << 20;
+    let engine = DocspecEngine::open(&workspace, tight_limits.clone())
+        .await
+        .unwrap();
+
+    let source_path = root.path().join("rows.jsonl");
+    {
+        let mut f = std::fs::File::create(&source_path).unwrap();
+        let pad = "x".repeat(400);
+        for id in 1..=260 {
+            writeln!(f, "{{\"id\":{id},\"amount\":10,\"pad\":\"{pad}\"}}").unwrap();
+        }
+    }
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    let job_sql_pad = format!("/* {} */ ", "p".repeat(72 * 1024));
+    let raw_schema = arrow::datatypes::Schema::new(vec![
+        arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, true),
+        arrow::datatypes::Field::new("amount", arrow::datatypes::DataType::Int64, true),
+        arrow::datatypes::Field::new("pad", arrow::datatypes::DataType::Utf8, true),
+    ]);
+    let raw_input = docspec::job::JobInput::JsonLines {
+        name: "raw".into(),
+        files: vec![docspec::job::JsonLinesFile {
+            key: "original".into(),
+            path: source_path.clone(),
+        }],
+        schema: raw_schema,
+    };
+    let job_spec = serde_json::json!({
+        "scratch": root.path().join("caller-scratch"),
+        "inputs": [raw_input],
+        "steps": [{
+            "name": "material",
+            "sql": format!("{job_sql_pad}SELECT id, amount, pad FROM raw"),
+            "materialize": true
+        }],
+        "outputs": [{
+            "name": "values",
+            "path": root.path().join("caller-output.parquet"),
+            "sql": "SELECT id, amount FROM material",
+            "settings": {
+                "profile": "whole",
+                "row_group_rows": 128,
+                "order_by": [{"field": "id"}],
+                "columns": [],
+                "dictionary_columns": [],
+                "delta_columns": [],
+                "key_column": null,
+                "created_by": "large-witness-e2e-test",
+                "footer_limit": 65536
+            }
+        }],
+        "queries": [
+            {"name": "invariants", "sql": "SELECT COUNT(*) - 260 AS invalid_rows FROM outputs.\"values\""},
+            {"name": "metadata", "sql": "SELECT id, pad FROM material ORDER BY id"}
+        ]
+    });
+    let job_artifact = write_json_artifact(&root.path().join("job.json"), &job_spec);
+    let report_sql = "SELECT COUNT(*) - 260 AS invalid_rows FROM outputs.\"values\"";
+    let policy_spec = serde_json::json!({
+        "id": "policy-one",
+        "profile": "urn:docspec:quality:native-sql-zero-counters:1",
+        "evaluator": {"id": "urn:docspec:evaluator:native-job-reports", "version": "1"},
+        "semantics": {"id": "urn:docspec:semantics:complete-integer-zero-row", "revision": "1"},
+        "job_sha256": job_artifact["sha256"],
+        "view_names": {
+            "inputs": ["raw"],
+            "steps": ["material"],
+            "outputs": ["values"],
+            "reports": ["invariants", "metadata"]
+        },
+        "required_reports": [{
+            "name": "invariants",
+            "sql_sha256": compute_sha256(report_sql.as_bytes()),
+            "schema_ipc_base64": ipc_schema_base64("invalid_rows")
+        }]
+    });
+    let policy_artifact = write_json_artifact(&root.path().join("policy.json"), &policy_spec);
+    let prepare_cmd: docspec::engine::ManagedJobCommand =
+        serde_json::from_value(serde_json::json!({
+            "action": "prepare",
+            "dataset": "large-witness-ds",
+            "operation": "op-large-witness",
+            "definition": format!("large-witness-v1-{}", "d".repeat(70 * 1024)),
+            "job": job_artifact,
+            "file_inputs": [{
+                "name": "raw",
+                "members": [{
+                    "key": "original",
+                    "sha256": compute_sha256(&source_bytes),
+                    "size": source_bytes.len()
+                }]
+            }],
+            "snapshot_inputs": [],
+            "policy_id": "policy-one",
+            "policy": policy_artifact,
+            "expected_epoch": 0,
+            "expected_selection": null,
+            "producer_adoption": null,
+            "producer_records": [],
+            "prerequisites": []
+        }))
+        .unwrap();
+
+    let prepared = engine.managed_job(prepare_cmd).await.unwrap();
+    assert_eq!(prepared.status, "completed");
+    assert!(
+        prepared.admitted_request.bytes_base64.is_empty(),
+        "request > 64 KiB must omit bytes_base64"
+    );
+    let manifest_witness = prepared.completion_manifest.as_ref().unwrap();
+    assert!(
+        manifest_witness.bytes_base64.is_empty(),
+        "completion_manifest > 64 KiB must omit bytes_base64"
+    );
+    assert!(prepared.omitted_bodies.contains(&"reports".to_owned()));
+    assert!(
+        prepared
+            .omitted_bodies
+            .contains(&"completion_manifest".to_owned())
+    );
+    assert!(
+        prepared
+            .omitted_bodies
+            .contains(&"admitted_request".to_owned())
+    );
+    let receipt_json = serde_json::to_vec(&prepared).unwrap();
+    assert!(
+        receipt_json.len() < 512 * 1024,
+        "ManagedJobReceipt JSON ({} bytes) must stay well under 8 MiB stdout cap",
+        receipt_json.len()
+    );
+
+    engine.verify_job_witness(manifest_witness).await.unwrap();
+    let streamed_path = root.path().join("streamed-manifest.json");
+    engine
+        .stream_job_witness_to_path(manifest_witness, &streamed_path)
+        .await
+        .unwrap();
+    let read_manifest = engine.read_job_witness(manifest_witness).await.unwrap();
+    assert_eq!(std::fs::read(&streamed_path).unwrap(), read_manifest);
+    let manifest_doc: serde_json::Value = serde_json::from_slice(&read_manifest).unwrap();
+    assert_eq!(
+        manifest_doc["reports"][1]["data"].as_array().unwrap().len(),
+        260
+    );
+
+    // Owner/protection validation rejects forged paths under an existing dataset or workspace.
+    let unprotected = root.path().join("unprotected.bin");
+    std::fs::write(&unprotected, b"secret").unwrap();
+    let forged_owner_witness = JobArtifactWitness {
+        reference: ObjectRef {
+            owner: Id::new("large-witness-ds").unwrap(),
+            path: unprotected.to_string_lossy().into_owned(),
+            digest: compute_blake3(b"secret"),
+            bytes: 6,
+        },
+        sha256: compute_sha256(b"secret"),
+        bytes_base64: String::new(),
+    };
+    let err = engine
+        .read_job_witness(&forged_owner_witness)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "managed_job_identity");
+
+    let workspace_secret = workspace.join("internal-unprotected.bin");
+    std::fs::write(&workspace_secret, b"workspace-secret").unwrap();
+    let forged_workspace_witness = JobArtifactWitness {
+        reference: ObjectRef {
+            owner: Id::new("missing-dataset").unwrap(),
+            path: workspace_secret.to_string_lossy().into_owned(),
+            digest: compute_blake3(b"workspace-secret"),
+            bytes: 16,
+        },
+        sha256: compute_sha256(b"workspace-secret"),
+        bytes_base64: String::new(),
+    };
+    let err = engine
+        .read_job_witness(&forged_workspace_witness)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "managed_job_identity");
+
+    // Accept & select still work smoothly on the bounded receipt.
+    let accept_cmd: docspec::engine::ManagedJobCommand =
+        serde_json::from_value(serde_json::json!({
+            "action": "accept",
+            "dataset": prepared.dataset,
+            "operation": prepared.operation,
+            "request_digest": prepared.request_digest,
+            "candidate": prepared.candidate,
+            "policy_id": prepared.policy_id,
+        }))
+        .unwrap();
+    let accepted = engine.managed_job(accept_cmd).await.unwrap();
+    assert_eq!(accepted.status, "completed");
+
+    // Interrupted / cold recovery keeps externalized witnesses readable without recomputing.
+    engine.shutdown().await.unwrap();
+    drop(engine);
+    let recovered = DocspecEngine::open(&workspace, tight_limits).await.unwrap();
+    let inspect_cmd: docspec::engine::ManagedJobCommand =
+        serde_json::from_value(serde_json::json!({
+            "action": "inspect",
+            "dataset": prepared.dataset,
+            "operation": prepared.operation,
+        }))
+        .unwrap();
+    let reinspected = recovered.managed_job(inspect_cmd).await.unwrap();
+    let recovered_manifest = reinspected.completion_manifest.as_ref().unwrap();
+    assert!(recovered_manifest.bytes_base64.is_empty());
+    recovered
+        .verify_job_witness(recovered_manifest)
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered
+            .read_job_witness(recovered_manifest)
+            .await
+            .unwrap(),
+        read_manifest
+    );
+}
+
+#[tokio::test]
+async fn streaming_witness_exceeding_max_metadata_bytes_and_memory_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tight = limits();
+    tight.max_metadata_bytes = 256 << 10;
+    tight.memory_bytes = 2 << 20;
+    let engine = DocspecEngine::open(root.path().join("workspace"), tight)
+        .await
+        .unwrap();
+
+    // 3 MiB payload: larger than BOTH max_metadata_bytes (256 KiB) AND memory_bytes (2 MiB).
+    let payload: Vec<u8> = (0..(3 << 20)).map(|i| ((i * 13) % 251) as u8).collect();
+    let artifact_path = root.path().join("huge-witness.bin");
+    std::fs::write(&artifact_path, &payload).unwrap();
+
+    let witness = JobArtifactWitness {
+        reference: ObjectRef {
+            owner: Id::new("streaming-dataset").unwrap(),
+            path: artifact_path.to_string_lossy().into_owned(),
+            digest: compute_blake3(&payload),
+            bytes: payload.len() as u64,
+        },
+        sha256: compute_sha256(&payload),
+        bytes_base64: String::new(),
+    };
+
+    engine.verify_job_witness(&witness).await.unwrap();
+    let copied = root.path().join("copied-huge-witness.bin");
+    engine
+        .stream_job_witness_to_path(&witness, &copied)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&copied).unwrap(), payload);
+
+    #[cfg(unix)]
+    {
+        let symlink_path = root.path().join("symlink-witness.bin");
+        std::os::unix::fs::symlink(&artifact_path, &symlink_path).unwrap();
+        let sym_witness = JobArtifactWitness {
+            reference: ObjectRef {
+                path: symlink_path.to_string_lossy().into_owned(),
+                ..witness.reference.clone()
+            },
+            ..witness
+        };
+        let err = engine.verify_job_witness(&sym_witness).await.unwrap_err();
+        assert_eq!(err.code(), "invalid_path");
+    }
+}

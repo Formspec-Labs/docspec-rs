@@ -37,9 +37,10 @@ impl HttpTransport for ConditionalPutClient {
         request: axum::http::Request<opendal::Buffer>,
     ) -> opendal::Result<axum::http::Response<HttpBody>> {
         let conditional_put = request.method() == axum::http::Method::PUT
-            && request
+            && (request
                 .headers()
-                .contains_key(axum::http::header::IF_NONE_MATCH);
+                .contains_key(axum::http::header::IF_NONE_MATCH)
+                || request.headers().contains_key(axum::http::header::IF_MATCH));
         let response = self.0.fetch(request).await?;
         // OpenDAL 0.58 S3 still maps both 304 and 412 to ConditionNotMatch.
         // A 304 PUT response cannot prove that our create precondition failed.
@@ -772,6 +773,57 @@ impl RemoteObjects {
         self.file_io.clone()
     }
 
+    pub(in crate::storage) async fn size(&self, uri: &str, budget: &Budget) -> Result<u64> {
+        let key = self.scope.key(uri)?;
+        let path = object_store::path::Path::parse(key).map_err(|_| scope_error())?;
+        let _transport = budget.reserve(READ_ADMISSION)?;
+        Ok(self
+            .query_store
+            .head(&path)
+            .await
+            .map_err(|_| read_error())?
+            .size)
+    }
+
+    pub(in crate::storage) async fn read_range(
+        &self,
+        uri: &str,
+        size: u64,
+        range: Range<u64>,
+        destination: &mut [u8],
+        budget: &Budget,
+    ) -> Result<()> {
+        let max_chunk = budget
+            .limits
+            .max_batch_bytes
+            .min(crate::storage::SNAPSHOT_MEMBER_CHUNK_BYTES);
+        if range.start >= range.end
+            || range.end > size
+            || range.end - range.start != destination.len() as u64
+            || destination.len() > max_chunk
+        {
+            return Err(mismatch());
+        }
+        let key = self.scope.key(uri)?;
+        let path = object_store::path::Path::parse(key).map_err(|_| scope_error())?;
+        let _transport = budget.reserve(READ_ADMISSION)?;
+        let response = self
+            .query_store
+            .get_opts(
+                &path,
+                object_store::GetOptions {
+                    range: Some(object_store::GetRange::Bounded(range.clone())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| read_error())?;
+        if response.range != range || response.meta.size != size {
+            return Err(mismatch());
+        }
+        Self::fill_metadata(response, destination).await
+    }
+
     /// Creates bounded metadata bytes without replacing an existing object.
     ///
     /// Admission charges the vector's capacity plus a payload-size allowance.
@@ -1084,6 +1136,273 @@ impl RemoteObjects {
                 })
             })
             .await
+    }
+
+    /// Reads an object's current size and `ETag` if present, returning `None` when absent.
+    pub async fn head_etag(
+        &self,
+        uri: &str,
+        budget: &Budget,
+    ) -> Result<Option<(u64, Option<String>)>> {
+        let key = self.scope.key(uri)?;
+        let _memory = budget.reserve(READ_ADMISSION)?;
+        match self.operator.stat(&key).await {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(mismatch());
+                }
+                Ok(Some((
+                    meta.content_length(),
+                    meta.etag().map(str::to_owned),
+                )))
+            }
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(read_error()),
+        }
+    }
+
+    /// Reads a bounded metadata/pointer object together with its authoritative `ETag`.
+    pub async fn read_bytes_with_etag(
+        &self,
+        uri: &str,
+        budget: &Budget,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        let key = self.scope.key(uri)?;
+        let meta = match self.operator.stat(&key).await {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(read_error()),
+        };
+        if !meta.is_file() {
+            return Err(mismatch());
+        }
+        let len = meta.content_length();
+        let size = usize::try_from(len).map_err(|_| {
+            Error::refusal(
+                "metadata_capacity",
+                "remote metadata exceeds addressable memory",
+            )
+        })?;
+        if size > budget.limits.max_metadata_bytes {
+            return Err(Error::refusal(
+                "metadata_capacity",
+                "remote metadata exceeds configured metadata allowance",
+            ));
+        }
+        let _memory = budget.reserve(size.saturating_mul(2).saturating_add(READ_ADMISSION))?;
+        let reader = self.operator.reader(&key).await.map_err(|_| read_error())?;
+        let buf = reader.read(0..len).await.map_err(|_| read_error())?;
+        let bytes = buf.to_vec();
+        if bytes.len() as u64 != len {
+            return Err(mismatch());
+        }
+        Ok(Some((bytes, meta.etag().map(str::to_owned))))
+    }
+
+    /// Conditionally writes bounded pointer or metadata bytes (`If-None-Match: "*"` when
+    /// `expected_etag` is `None`, or `If-Match: <etag>` when `Some`) and returns the new `ETag`.
+    pub async fn put_conditional_bytes(
+        &self,
+        uri: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        cache_control: Option<&str>,
+        expected_etag: Option<&str>,
+        budget: &Budget,
+    ) -> Result<String> {
+        let key = self.scope.key(uri)?;
+        if bytes.len() > budget.limits.max_metadata_bytes {
+            return Err(Error::refusal(
+                "capacity",
+                "remote metadata exceeds configured limit",
+            ));
+        }
+        let _memory = budget.reserve(bytes.len().saturating_mul(2).saturating_add(4096))?;
+        let mut op = self
+            .single_put
+            .write_with(&key, bytes)
+            .content_type(content_type);
+        if let Some(cc) = cache_control {
+            op = op.cache_control(cc);
+        }
+        if let Some(etag) = expected_etag {
+            op = op.if_match(etag);
+        } else {
+            op = op.if_not_exists(true);
+        }
+        let meta = op.await.map_err(write_error)?;
+        if let Some(etag) = meta.etag().filter(|value| !value.is_empty()) {
+            return Ok(etag.to_owned());
+        }
+        let stat_meta = self.operator.stat(&key).await.map_err(|_| read_error())?;
+        stat_meta
+            .etag()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Error::refusal(
+                    "remote_unconfirmed",
+                    "conditional remote write did not return an authoritative ETag",
+                )
+            })
+    }
+
+    /// Streams an existing remote object and checks byte length, BLAKE3, and SHA-256 digests.
+    pub async fn verify_if_present_with_sha256(
+        &self,
+        expected: &ObjectRef,
+        expected_sha256: &str,
+        budget: &Budget,
+    ) -> Result<Option<ObjectRef>> {
+        use sha2::{Digest as _, Sha256};
+
+        let key = self.scope.key(&expected.path)?;
+        let _memory = budget.reserve(READ_ADMISSION)?;
+        let metadata = match self.operator.stat(&key).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(read_error()),
+        };
+        if !metadata.is_file() || metadata.content_length() != expected.bytes {
+            return Err(mismatch());
+        }
+        let mut sha = Sha256::new();
+        let mut blake = blake3::Hasher::new();
+        let mut total = 0_u64;
+        if expected.bytes != 0 {
+            let reader = self.operator.reader(&key).await.map_err(|_| read_error())?;
+            let mut stream = reader
+                .into_stream(0..expected.bytes)
+                .await
+                .map_err(|_| read_error())?;
+            while let Some(buffer) = stream.try_next().await.map_err(|_| read_error())? {
+                total = total
+                    .checked_add(buffer.len() as u64)
+                    .ok_or_else(mismatch)?;
+                if total > expected.bytes {
+                    return Err(mismatch());
+                }
+                for slice in buffer {
+                    sha.update(&slice);
+                    blake.update(&slice);
+                }
+            }
+        }
+        if total != expected.bytes
+            || format!("{:x}", sha.finalize()) != expected_sha256
+            || blake.finalize().to_hex().as_str() != expected.digest
+        {
+            return Err(mismatch());
+        }
+        Ok(Some(expected.clone()))
+    }
+
+    /// Idempotently creates immutable bytes on remote storage if absent; returns `true` if
+    /// uploaded fresh, `false` if already present with identical size and digests.
+    pub async fn create_immutable_bytes_if_absent(
+        &self,
+        expected: &ObjectRef,
+        expected_sha256: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        cache_control: Option<&str>,
+        budget: &Budget,
+    ) -> Result<bool> {
+        if bytes.len() as u64 != expected.bytes
+            || crate::evidence::sha256_hex(&bytes) != expected_sha256
+            || blake3::hash(&bytes).to_hex().as_str() != expected.digest
+        {
+            return Err(source_changed());
+        }
+        if self
+            .verify_if_present_with_sha256(expected, expected_sha256, budget)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        match self
+            .put_conditional_bytes(
+                &expected.path,
+                bytes,
+                content_type,
+                cache_control,
+                None,
+                budget,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error) if matches!(error.code(), "remote_conflict" | "remote_unconfirmed") => {
+                if self
+                    .verify_if_present_with_sha256(expected, expected_sha256, budget)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Idempotently uploads an immutable local file if absent on remote storage; returns `true` if
+    /// uploaded fresh, `false` if already present with identical size and digests.
+    pub async fn upload_immutable_file_if_absent(
+        &self,
+        expected: &ObjectRef,
+        expected_sha256: &str,
+        source: PathBuf,
+        budget: &Budget,
+    ) -> Result<bool> {
+        if self
+            .verify_if_present_with_sha256(expected, expected_sha256, budget)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        match self.upload_file(expected, source, budget).await {
+            Ok(_) => {
+                if self
+                    .verify_if_present_with_sha256(expected, expected_sha256, budget)
+                    .await?
+                    .is_none()
+                {
+                    return Err(read_error());
+                }
+                Ok(true)
+            }
+            Err(error) if matches!(error.code(), "remote_conflict" | "remote_unconfirmed") => {
+                if self
+                    .verify_if_present_with_sha256(expected, expected_sha256, budget)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Removes one verified unreferenced orphan key inside this owned remote scope.
+    pub async fn delete_orphan_uri(&self, uri: &str, budget: &Budget) -> Result<bool> {
+        let key = self.scope.key(uri)?;
+        let _memory = budget.reserve(READ_ADMISSION)?;
+        match self.operator.stat(&key).await {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(mismatch());
+                }
+            }
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(read_error()),
+        }
+        self.operator.delete(&key).await.map_err(|_| read_error())?;
+        Ok(true)
     }
 
     pub(in crate::storage) fn validate_uri(path: &str) -> Result<()> {

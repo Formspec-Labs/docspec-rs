@@ -27,7 +27,7 @@ pub(in crate::engine) fn record_roots(
             &admitted.job,
             &admitted.initial_policy,
         ] {
-            let _verified = witness_bytes(witness, budget)?;
+            verify_witness_local(witness, budget)?;
             objects.push(witness.reference.clone());
         }
         let bytes = witness_bytes(&admitted.admitted_request, budget)?;
@@ -176,7 +176,7 @@ pub(in crate::engine) fn record_roots(
             serde_json::from_value(document["view_set"]["reference"].clone())?
         } else {
             let view: JobArtifactWitness = serde_json::from_value(document["view_set"].clone())?;
-            let _verified = witness_bytes(&view, budget)?;
+            verify_witness_local(&view, budget)?;
             if document["view_set_digest"] != view.reference.digest {
                 return Err(mismatch());
             }
@@ -334,7 +334,7 @@ pub(in crate::engine) fn record_roots(
         }
     } else if key.starts_with("job-policy/") {
         let decision: Decision = serde_json::from_str(json)?;
-        let _verified = witness_bytes(&decision.policy, budget)?;
+        verify_witness_local(&decision.policy, budget)?;
         // Accepted/decision audit bytes do not grant payload lifetime.
     } else if key.starts_with("job-active/") {
         let _: Id = serde_json::from_str(json)?;
@@ -346,8 +346,16 @@ pub(in crate::engine) fn record_roots(
     } else if key.starts_with("job-accepted/") {
         let accepted: qualification::Accepted = serde_json::from_str(json)?;
         qualification::validate_retained_acceptance(&accepted)?;
+        if let Some(body_reference) = &accepted.body_reference {
+            verify_witness_local(body_reference, budget)?;
+            objects.push(body_reference.reference.clone());
+        }
     } else if key.starts_with("job-selected/") {
         let _: qualification::Selected = serde_json::from_str(json)?;
+    } else if key.starts_with(publication::remote::REMOTE_INTENT_PREFIX) {
+        objects.extend(publication::remote::intent_roots(key, json, table, budget)?);
+    } else if key.starts_with(publication::remote::REMOTE_STATE_PREFIX) {
+        publication::remote::validate_state_record(key, json, budget)?;
     } else if !producer::retention_record(key, json, table, budget)? {
         return Err(mismatch());
     }
@@ -358,6 +366,47 @@ pub(in crate::engine) fn record_roots(
         }
     }
     Ok(Some(objects))
+}
+
+pub(super) fn witness_is_protected(
+    view: &View,
+    rows: &SnapshotRows,
+    witness: &JobArtifactWitness,
+    budget: &Budget,
+) -> Result<bool> {
+    let table = view.identifier().to_string();
+    let target = &witness.reference;
+    for (key, revision, json) in rows.prefix("job-") {
+        if crate::engine::retention::retirement::record_retired(rows, view, key, revision, budget)?
+        {
+            continue;
+        }
+        if key.starts_with("job-policy/") {
+            let decision: Decision = serde_json::from_str(json)?;
+            if &decision.policy.reference == target {
+                return Ok(true);
+            }
+            continue;
+        }
+        if key.starts_with("job-accepted/") {
+            let accepted: qualification::Accepted = serde_json::from_str(json)?;
+            if &accepted.policy.reference == target
+                || accepted
+                    .body_reference
+                    .as_ref()
+                    .is_some_and(|body| &body.reference == target)
+            {
+                return Ok(true);
+            }
+            continue;
+        }
+        if let Some(objects) = record_roots(key, json, &table, budget)?
+            && objects.iter().any(|object| object == target)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Deserialize)]

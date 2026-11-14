@@ -2944,3 +2944,189 @@ async fn managed_job_names_failing_step_output_and_query() {
         );
     }
 }
+
+#[tokio::test]
+async fn retain_job_bytes_above_inline_and_metadata_cap_streams_and_protects_record_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let mut bounds = limits();
+    bounds.max_metadata_bytes = 256 << 10;
+    bounds.memory_bytes = 16 << 20;
+    let host = root.path().join("host");
+    let engine = Engine::open(host.clone(), bounds.clone()).await.unwrap();
+    let owner = Id::new("native-job").unwrap();
+    let dir = root.path().join("retained-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Out-of-line witness > inline_witness_cap (64 KiB) AND > max_metadata_bytes (256 KiB)
+    let huge = vec![b'w'; 512 << 10];
+    let budget = &engine.inner.lifecycle.budget;
+    let huge_witness = engine
+        .retain_job_bytes(&owner, &dir, "huge.bin", huge.clone(), budget)
+        .await
+        .unwrap();
+    assert!(huge_witness.bytes_base64.is_empty());
+    verify_witness_local(&huge_witness, budget).unwrap();
+    assert_eq!(witness_bytes(&huge_witness, budget).unwrap().value, huge);
+
+    // 2. Real ManagedJob with > 64 KiB out-of-line job.json / request.json / manifest -> record_roots + resume_job
+    std::fs::write(
+        root.path().join("input.jsonl"),
+        b"{\"id\":1,\"amount\":10}\n{\"id\":2,\"amount\":20}\n",
+    )
+    .unwrap();
+    let sql_pad = format!("/* {} */ ", "q".repeat(70 * 1024));
+    let report_sql = "SELECT COUNT(*) - 2 AS invalid_rows FROM outputs.\"values\"";
+    let ManagedJobCommand::Prepare(mut prepare) =
+        request(root.path(), "op-oversized-meta", report_sql, None)
+    else {
+        unreachable!()
+    };
+    prepare.definition = format!("oversized-def-{}", "d".repeat(70 * 1024));
+    let mut job_val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&prepare.job.path).unwrap()).unwrap();
+    job_val["steps"][0]["sql"] = json!(format!("{sql_pad}SELECT id, amount FROM raw"));
+    prepare.job = artifact(prepare.job.path, &job_val);
+    let mut pol_val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&prepare.policy.path).unwrap()).unwrap();
+    pol_val["job_sha256"] = json!(prepare.job.sha256);
+    prepare.policy = artifact(prepare.policy.path, &pol_val);
+
+    let receipt = engine
+        .managed_job(ManagedJobCommand::Prepare(prepare.clone()))
+        .await
+        .unwrap();
+    assert!(receipt.admitted_request.bytes_base64.is_empty());
+    assert!(
+        receipt
+            .omitted_bodies
+            .contains(&"admitted_request".to_owned())
+    );
+
+    let view = engine.inner.lifecycle.open(&owner).await.unwrap();
+    let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
+    let op_key = "job-operation/op-oversized-meta";
+    let (_, _, op_json) = rows
+        .prefix("job-operation/")
+        .find(|(k, _, _)| *k == op_key)
+        .unwrap();
+    let roots = retention::record_roots(op_key, op_json, &view.identifier().to_string(), budget)
+        .unwrap()
+        .unwrap();
+    assert!(roots.contains(&receipt.admitted_request.reference));
+
+    // Re-running Prepare exercises resume_job on out-of-line witnesses without rewriting or failing.
+    let resumed = engine
+        .managed_job(ManagedJobCommand::Prepare(prepare))
+        .await
+        .unwrap();
+    assert_eq!(resumed.request_digest, receipt.request_digest);
+}
+
+#[tokio::test]
+async fn remote_publication_record_roots_protect_objects_and_reject_mismatches() {
+    use super::publication::remote::{
+        ExpectedRemotePointer, REMOTE_INTENT_PREFIX, REMOTE_STATE_PREFIX, RemotePublicationIntent,
+        RemotePublicationPhase, RemotePublicationState, SanitizedRemoteDestination,
+    };
+    use super::publication::{PublicationBytePin, PublicationPointerPin};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Engine::open(tmp.path().join("ws"), limits()).await.unwrap();
+    let owner = Id::new("remote-roots-ds").unwrap();
+    let op = Id::new("op-remote-root").unwrap();
+    let budget = &engine.inner.lifecycle.budget;
+    let table = crate::catalog::lifecycle_ident(&owner).to_string();
+
+    let protected_ref = ObjectRef {
+        owner: owner.clone(),
+        path: tmp
+            .path()
+            .join("protected-manifest.json")
+            .to_string_lossy()
+            .into_owned(),
+        digest: "a".repeat(64),
+        bytes: 42,
+    };
+    let intent = RemotePublicationIntent {
+        operation: op.clone(),
+        kind: "publish".into(),
+        source_operation: None,
+        dataset: owner.clone(),
+        request_digest: "b".repeat(64),
+        candidate: JobCandidateRef {
+            scheme: "urn:docspec:job-candidate".into(),
+            scheme_version: "1".into(),
+            dataset: owner.clone(),
+            operation: op.clone(),
+            manifest: protected_ref.clone(),
+        },
+        job_request_digest: "c".repeat(64),
+        policy_id: Id::new("policy-1").unwrap(),
+        accepted_qualification: "qual-1".into(),
+        epoch: 0,
+        destination: SanitizedRemoteDestination {
+            owned_prefix: "s3://bucket/owned".into(),
+            properties: BTreeMap::new(),
+            release_prefix: "releases".into(),
+            pointer_key: "current.json".into(),
+        },
+        release_id: "d".repeat(64),
+        catalog_artifacts: Vec::new(),
+        logical_tables: Vec::new(),
+        expected_pointer: ExpectedRemotePointer::Absent,
+        pointer_pin: PublicationPointerPin {
+            content_type: "application/json".into(),
+            cache_control: "no-store".into(),
+            bytes: PublicationBytePin {
+                size: 2,
+                sha256: "e".repeat(64),
+            },
+        },
+        pointer_sha256: "e".repeat(64),
+        pointer_size: 2,
+        protected_objects: vec![protected_ref.clone()],
+        protected_remote_uris: vec!["s3://bucket/owned/current.json".into()],
+    };
+    let intent_key = format!("{REMOTE_INTENT_PREFIX}{op}");
+    let intent_json = serde_json::to_string(&intent).unwrap();
+    let roots = retention::record_roots(&intent_key, &intent_json, &table, budget)
+        .unwrap()
+        .unwrap();
+    assert_eq!(roots, vec![protected_ref]);
+    assert!(
+        retention::record_roots(
+            &format!("{REMOTE_INTENT_PREFIX}other-op"),
+            &intent_json,
+            &table,
+            budget
+        )
+        .is_err()
+    );
+
+    let state = RemotePublicationState {
+        operation: op.clone(),
+        attempt_id: Id::new("attempt-1").unwrap(),
+        phase: RemotePublicationPhase::Committed,
+        committed_etag: Some("\"etag-1\"".into()),
+        reconciled: false,
+        uploaded_keys: Vec::new(),
+        reused_keys: Vec::new(),
+        protected_remote_uris: Vec::new(),
+        last_error_code: None,
+    };
+    let state_key = format!("{REMOTE_STATE_PREFIX}{op}");
+    let state_json = serde_json::to_string(&state).unwrap();
+    assert_eq!(
+        retention::record_roots(&state_key, &state_json, &table, budget).unwrap(),
+        Some(Vec::new())
+    );
+    assert!(
+        retention::record_roots(
+            &format!("{REMOTE_STATE_PREFIX}other-op"),
+            &state_json,
+            &table,
+            budget
+        )
+        .is_err()
+    );
+}

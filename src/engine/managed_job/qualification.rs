@@ -154,9 +154,12 @@ pub(super) struct Accepted {
     body: Body,
     identity: String,
     body_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     body_bytes_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) body_reference: Option<JobArtifactWitness>,
     native_record: NativeRecord,
-    policy: JobArtifactWitness,
+    pub(super) policy: JobArtifactWitness,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +320,20 @@ impl Engine {
         if encoded.len() > budget.limits.max_metadata_bytes {
             return Err(capacity());
         }
+        let (body_bytes_base64, body_reference) = if encoded.len() > inline_witness_cap(budget) {
+            let reference = self
+                .retain_job_bytes(
+                    dataset,
+                    &admitted.directory,
+                    &format!("acceptance-{policy_id}.json"),
+                    encoded.clone(),
+                    budget,
+                )
+                .await?;
+            (String::new(), Some(reference))
+        } else {
+            (STANDARD.encode(&encoded), None)
+        };
         let lock = self.lock(dataset).await;
         let _guard = lock.lock().await;
         let view = self.inner.lifecycle.open(dataset).await?;
@@ -346,7 +363,8 @@ impl Engine {
             body,
             identity: blake3::hash(&encoded).to_hex().to_string(),
             body_sha256: sha256(&encoded),
-            body_bytes_base64: STANDARD.encode(encoded),
+            body_bytes_base64,
+            body_reference,
             native_record: NativeRecord {
                 table: view.identifier().to_string(),
                 key: key.clone(),
@@ -511,12 +529,15 @@ impl Engine {
         let job_bytes = witness_bytes(&admitted.job, &self.inner.lifecycle.budget)?;
         let job: JobSpec = serde_json::from_slice(&job_bytes.value)?;
         resolved.validate(policy_id, &admitted.request.job.sha256, &job)?;
-        let witness = planned_witness(
-            dataset,
-            &admitted.directory,
-            &format!("policy-{policy_id}.json"),
-            &bytes.value,
-        );
+        let witness = self
+            .prepare_witness(
+                dataset,
+                &admitted.directory,
+                &format!("policy-{policy_id}.json"),
+                &bytes.value,
+                &self.inner.lifecycle.budget,
+            )
+            .await?;
         let decision = Decision {
             policy_id: policy_id.clone(),
             policy: witness,
@@ -570,9 +591,24 @@ fn validate_accepted(
     candidate: &JobCandidateRef,
     policy_id: &Id,
 ) -> Result<()> {
-    let bytes = STANDARD
-        .decode(&accepted.body_bytes_base64)
-        .map_err(|_| mismatch())?;
+    let bytes = if !accepted.body_bytes_base64.is_empty() {
+        STANDARD
+            .decode(&accepted.body_bytes_base64)
+            .map_err(|_| mismatch())?
+    } else if accepted.body_reference.is_some() {
+        serde_json::to_vec(&accepted.body)?
+    } else {
+        return Err(mismatch());
+    };
+    if let Some(reference) = &accepted.body_reference
+        && (!reference.bytes_base64.is_empty()
+            || reference.reference.owner != *dataset
+            || reference.reference.bytes != bytes.len() as u64
+            || reference.sha256 != accepted.body_sha256
+            || reference.reference.digest != accepted.identity)
+    {
+        return Err(mismatch());
+    }
     if accepted.body.dataset != *dataset
         || accepted.body.operation != *operation
         || accepted.body.request_digest != digest

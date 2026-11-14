@@ -1,7 +1,11 @@
 //! Keep affected native batches consistent with their declared logical metadata.
 // Rust guideline compliant 2026-02-21
 use arrow::{
-    datatypes::SchemaRef,
+    array::{
+        Array, ArrayRef, AsArray, FixedSizeListArray, LargeListArray, LargeListViewArray,
+        ListArray, ListViewArray, MapArray, StructArray,
+    },
+    datatypes::{DataType, Field, SchemaRef},
     record_batch::{RecordBatch, RecordBatchOptions},
 };
 use datafusion::{
@@ -252,24 +256,192 @@ struct MetadataExec {
     properties: Arc<PlanProperties>,
 }
 
+fn compatible_field(old: &Field, new: &Field) -> bool {
+    old.name() == new.name()
+        && compatible_data_type(old.data_type(), new.data_type())
+        && (!old.is_nullable() || new.is_nullable())
+}
+
+fn compatible_data_type(old: &DataType, new: &DataType) -> bool {
+    match (old, new) {
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| compatible_field(x, y))
+        }
+        (DataType::List(a), DataType::List(b))
+        | (DataType::LargeList(a), DataType::LargeList(b))
+        | (DataType::ListView(a), DataType::ListView(b))
+        | (DataType::LargeListView(a), DataType::LargeListView(b)) => compatible_field(a, b),
+        (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) => {
+            sa == sb && compatible_field(a, b)
+        }
+        (DataType::Map(a, sa), DataType::Map(b, sb)) => sa == sb && compatible_field(a, b),
+        _ => old == new,
+    }
+}
+
+fn adapt_array_to_type(array: ArrayRef, target: &DataType) -> Result<ArrayRef> {
+    if array.data_type() == target {
+        return Ok(array);
+    }
+    match (array.data_type(), target) {
+        (DataType::Struct(_), DataType::Struct(target_fields)) => {
+            let s = array.as_struct();
+            let adapted = s
+                .columns()
+                .iter()
+                .zip(target_fields.iter())
+                .map(|(col, field)| adapt_array_to_type(Arc::clone(col), field.data_type()))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new_with_length(
+                target_fields.clone(),
+                adapted,
+                s.nulls().cloned(),
+                s.len(),
+            )?))
+        }
+        (DataType::List(_), DataType::List(target_field)) => {
+            let list = array.as_list::<i32>();
+            let adapted = adapt_array_to_type(Arc::clone(list.values()), target_field.data_type())?;
+            Ok(Arc::new(ListArray::try_new(
+                Arc::clone(target_field),
+                list.offsets().clone(),
+                adapted,
+                list.nulls().cloned(),
+            )?))
+        }
+        (DataType::LargeList(_), DataType::LargeList(target_field)) => {
+            let list = array.as_list::<i64>();
+            let adapted = adapt_array_to_type(Arc::clone(list.values()), target_field.data_type())?;
+            Ok(Arc::new(LargeListArray::try_new(
+                Arc::clone(target_field),
+                list.offsets().clone(),
+                adapted,
+                list.nulls().cloned(),
+            )?))
+        }
+        (DataType::FixedSizeList(_, _), DataType::FixedSizeList(target_field, size)) => {
+            let list = array
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| {
+                    datafusion::common::DataFusionError::Internal(
+                        "Expected FixedSizeListArray during metadata adaptation".into(),
+                    )
+                })?;
+            let adapted = adapt_array_to_type(Arc::clone(list.values()), target_field.data_type())?;
+            Ok(Arc::new(FixedSizeListArray::try_new(
+                Arc::clone(target_field),
+                *size,
+                adapted,
+                list.nulls().cloned(),
+            )?))
+        }
+        (DataType::ListView(_), DataType::ListView(target_field)) => {
+            let view = array
+                .as_any()
+                .downcast_ref::<ListViewArray>()
+                .ok_or_else(|| {
+                    datafusion::common::DataFusionError::Internal(
+                        "Expected ListViewArray during metadata adaptation".into(),
+                    )
+                })?;
+            let adapted = adapt_array_to_type(Arc::clone(view.values()), target_field.data_type())?;
+            Ok(Arc::new(ListViewArray::try_new(
+                Arc::clone(target_field),
+                view.offsets().clone(),
+                view.sizes().clone(),
+                adapted,
+                view.nulls().cloned(),
+            )?))
+        }
+        (DataType::LargeListView(_), DataType::LargeListView(target_field)) => {
+            let view = array
+                .as_any()
+                .downcast_ref::<LargeListViewArray>()
+                .ok_or_else(|| {
+                    datafusion::common::DataFusionError::Internal(
+                        "Expected LargeListViewArray during metadata adaptation".into(),
+                    )
+                })?;
+            let adapted = adapt_array_to_type(Arc::clone(view.values()), target_field.data_type())?;
+            Ok(Arc::new(LargeListViewArray::try_new(
+                Arc::clone(target_field),
+                view.offsets().clone(),
+                view.sizes().clone(),
+                adapted,
+                view.nulls().cloned(),
+            )?))
+        }
+        (DataType::Map(_, _), DataType::Map(target_field, keys_sorted)) => {
+            let map = array.as_map();
+            let adapted_entries =
+                adapt_array_to_type(Arc::new(map.entries().clone()), target_field.data_type())?;
+            let entries = adapted_entries
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    datafusion::common::DataFusionError::Internal(
+                        "Map entries did not adapt to StructArray".into(),
+                    )
+                })?
+                .clone();
+            Ok(Arc::new(MapArray::try_new(
+                Arc::clone(target_field),
+                map.offsets().clone(),
+                entries,
+                map.nulls().cloned(),
+                *keys_sorted,
+            )?))
+        }
+        _ => internal_err!(
+            "Metadata adapter cannot convert {} to {}",
+            array.data_type(),
+            target
+        ),
+    }
+}
+
 impl MetadataExec {
     fn new(input: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Result<Self> {
         let old = input.schema();
         if old.fields().len() != schema.fields().len()
-            || old.fields().iter().zip(schema.fields()).any(|(a, b)| {
-                a.name() != b.name()
-                    || a.data_type() != b.data_type()
-                    || (a.is_nullable() && !b.is_nullable())
-            })
+            || old
+                .fields()
+                .iter()
+                .zip(schema.fields())
+                .any(|(a, b)| !compatible_field(a, b))
         {
             return internal_err!(
                 "Metadata adapter cannot change names, types, or tighten nullability"
             );
         }
-        let eq = input
+        let eq = match input
             .equivalence_properties()
             .clone()
-            .with_new_schema(schema)?;
+            .with_new_schema(schema.clone())
+        {
+            Ok(eq) => eq,
+            Err(_) => {
+                // Nested Field::metadata or nullability widening preserves Column
+                // orderings even when DataFusion's strict DataType equality rejects
+                // nested Field differences.
+                let orderings = input
+                    .equivalence_properties()
+                    .oeq_class()
+                    .iter()
+                    .filter(|lex| {
+                        lex.iter().all(|s| {
+                            (&*s.expr as &dyn std::any::Any)
+                                .downcast_ref::<Column>()
+                                .is_some()
+                        })
+                    })
+                    .cloned();
+                datafusion::physical_expr::EquivalenceProperties::new_with_orderings(
+                    schema, orderings,
+                )
+            }
+        };
         let properties = Arc::new(input.properties().as_ref().clone().with_eq_properties(eq));
         Ok(Self { input, properties })
     }
@@ -316,8 +488,15 @@ impl ExecutionPlan for MetadataExec {
     ) -> Result<SendableRecordBatchStream> {
         let schema = self.schema();
         let stream = self.input.execute(partition, context)?.map(move |batch| {
-            let (_, columns, rows) = batch?.into_parts();
-            // Move the column vector; retain every array and buffer unchanged.
+            let (_, mut columns, rows) = batch?.into_parts();
+            // Move flat column arrays unchanged; only re-wrap containers whose nested Field metadata differs.
+            for (column, target_field) in columns.iter_mut().zip(schema.fields().iter()) {
+                if column.data_type() != target_field.data_type() {
+                    let owned =
+                        std::mem::replace(column, Arc::new(arrow::array::NullArray::new(0)));
+                    *column = adapt_array_to_type(owned, target_field.data_type())?;
+                }
+            }
             RecordBatch::try_new_with_options(
                 schema.clone(),
                 columns,
@@ -577,5 +756,92 @@ mod tests {
                 ("origin".into(), "left".into())
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn metadata_adapter_allows_nested_field_metadata_and_nullability_widening() {
+        use arrow::array::{Int64Array, ListArray, StringArray, StructArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::Fields;
+        use datafusion::physical_plan::common::collect;
+
+        let inner_struct_old = Fields::from(vec![Field::new("id", DataType::Int64, false)]);
+        let inner_item_old = Arc::new(Field::new("item", DataType::Utf8, false));
+        let original = Arc::new(Schema::new(vec![
+            Field::new("nested", DataType::Struct(inner_struct_old.clone()), false),
+            Field::new("tags", DataType::List(inner_item_old), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            original.clone(),
+            vec![
+                Arc::new(StructArray::new(
+                    inner_struct_old,
+                    vec![Arc::new(Int64Array::from(vec![7, 8])) as ArrayRef],
+                    None,
+                )) as ArrayRef,
+                Arc::new(ListArray::new(
+                    Arc::new(Field::new("item", DataType::Utf8, false)),
+                    OffsetBuffer::new(vec![0, 1, 2].into()),
+                    Arc::new(StringArray::from(vec!["a", "b"])),
+                    None,
+                )) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let inner_struct_new =
+            Fields::from(vec![Field::new("id", DataType::Int64, true).with_metadata(
+                HashMap::from([("PARQUET:field_id".into(), "11".into())]),
+            )]);
+        let inner_item_new = Arc::new(
+            Field::new("item", DataType::Utf8, true)
+                .with_metadata(HashMap::from([("PARQUET:field_id".into(), "12".into())])),
+        );
+        let target = Arc::new(Schema::new(vec![
+            Field::new("nested", DataType::Struct(inner_struct_new), true)
+                .with_metadata(HashMap::from([("PARQUET:field_id".into(), "10".into())])),
+            Field::new("tags", DataType::List(inner_item_new), true),
+        ]));
+
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], original.clone(), None).unwrap();
+        let plan = MetadataExec::new(input, target.clone()).unwrap();
+        let task = crate::budget::Budget::new(crate::budget::Limits::default())
+            .unwrap()
+            .context()
+            .task_ctx();
+        let collected = collect(plan.execute(0, task).unwrap()).await.unwrap();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].schema(), target);
+        let struct_col = collected[0].column(0).as_struct();
+        assert_eq!(
+            struct_col
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+            &[7, 8]
+        );
+
+        // Incompatible nested field name or type must still be refused.
+        let wrong_name = Arc::new(Schema::new(vec![
+            Field::new(
+                "nested",
+                DataType::Struct(Fields::from(vec![Field::new(
+                    "other",
+                    DataType::Int64,
+                    false,
+                )])),
+                false,
+            ),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, false))),
+                false,
+            ),
+        ]));
+        let input2 = MemorySourceConfig::try_new_exec(&[vec![]], original, None).unwrap();
+        assert!(MetadataExec::new(input2, wrong_name).is_err());
     }
 }

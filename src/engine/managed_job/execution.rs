@@ -114,15 +114,22 @@ impl Engine {
             ("job.json", &admitted.job),
             ("policy-initial.json", &admitted.initial_policy),
         ] {
-            let bytes = witness_bytes(witness, &budget)?;
-            self.retain_job_bytes(
-                &request.dataset,
-                &admitted.directory,
-                name,
-                bytes.value.clone(),
-                &budget,
-            )
-            .await?;
+            if witness.bytes_base64.is_empty() {
+                self.inner
+                    .objects
+                    .verify_witness_streaming(witness, &budget)
+                    .await?;
+            } else {
+                let bytes = witness_bytes(witness, &budget)?;
+                self.retain_job_bytes(
+                    &request.dataset,
+                    &admitted.directory,
+                    name,
+                    bytes.value.clone(),
+                    &budget,
+                )
+                .await?;
+            }
         }
         let job_bytes = witness_bytes(&admitted.job, &budget)?;
         let spec: JobSpec = serde_json::from_slice(&job_bytes.value)?;
@@ -892,6 +899,48 @@ impl Engine {
                     None,
                 )
             };
+        let budget = &self.inner.lifecycle.budget;
+        let witness_cap = inline_witness_cap(budget);
+        let receipt_cap = inline_receipt_cap(budget);
+        let mut omitted_bodies = Vec::new();
+        let mut strip_witness = |name: &str, witness: &mut JobArtifactWitness| {
+            if witness.reference.bytes > witness_cap as u64 {
+                witness.bytes_base64.clear();
+                omitted_bodies.push(name.to_owned());
+            }
+        };
+        let mut outputs = outputs;
+        let mut reports = reports;
+        let mut result = result;
+        let mut completion_manifest = completion_manifest;
+        let mut admitted_request = admitted.admitted_request.clone();
+        let mut policy = decision.policy.clone();
+        if let Some(manifest) = completion_manifest.as_mut() {
+            strip_witness("completion_manifest", manifest);
+        }
+        strip_witness("admitted_request", &mut admitted_request);
+        strip_witness("policy", &mut policy);
+        if serde_json::to_vec(&outputs)?.len() > witness_cap {
+            outputs.clear();
+            omitted_bodies.push("outputs".to_owned());
+        }
+        if serde_json::to_vec(&reports)?.len() > witness_cap {
+            reports.clear();
+            omitted_bodies.push("reports".to_owned());
+        }
+        if let Some(value) = result.as_ref()
+            && serde_json::to_vec(value)?.len() > witness_cap
+        {
+            result = None;
+            omitted_bodies.push("result".to_owned());
+        }
+        let mut accepted_qualification = accepted.map(serde_json::to_value).transpose()?;
+        if let Some(value) = accepted_qualification.as_ref()
+            && serde_json::to_vec(value)?.len() > witness_cap
+        {
+            accepted_qualification = None;
+            omitted_bodies.push("accepted_qualification".to_owned());
+        }
         let mut receipt = ManagedJobReceipt {
             dataset: dataset.clone(),
             operation: operation.clone(),
@@ -915,7 +964,7 @@ impl Engine {
             view_set_digest,
             policy_id: policy_id.clone(),
             active_policy_id: active.clone(),
-            accepted_qualification: accepted.map(serde_json::to_value).transpose()?,
+            accepted_qualification,
             selection: if selected.is_some() {
                 "selected"
             } else {
@@ -925,12 +974,33 @@ impl Engine {
             completed_outputs: outputs,
             completed_reports: reports,
             completion_manifest,
-            admitted_request: admitted.admitted_request.clone(),
-            policy: decision.policy.clone(),
+            admitted_request,
+            policy,
             result,
+            omitted_bodies,
             input_custody,
             _memory: None,
         };
+        if serde_json::to_vec(&receipt)?.len() > receipt_cap {
+            if receipt.result.take().is_some() {
+                receipt.omitted_bodies.push("result".to_owned());
+            }
+            if !receipt.completed_reports.is_empty() {
+                receipt.completed_reports.clear();
+                receipt.omitted_bodies.push("reports".to_owned());
+            }
+            if !receipt.completed_outputs.is_empty() {
+                receipt.completed_outputs.clear();
+                receipt.omitted_bodies.push("outputs".to_owned());
+            }
+            if serde_json::to_vec(&receipt)?.len() > receipt_cap
+                && receipt.accepted_qualification.take().is_some()
+            {
+                receipt
+                    .omitted_bodies
+                    .push("accepted_qualification".to_owned());
+            }
+        }
         receipt._memory = Some(self.request_memory(&receipt)?);
         drop(input_custody_memory);
         Ok(receipt)
@@ -1207,19 +1277,37 @@ fn retain_phase_schema(
 }
 
 pub(super) fn read_retained(reference: &ObjectRef, budget: &Budget) -> Result<Held<Vec<u8>>> {
-    if reference.bytes > budget.limits.max_metadata_bytes as u64 {
-        return Err(capacity());
+    let size = usize::try_from(reference.bytes).map_err(|_| capacity())?;
+    let memory =
+        budget.reserve(size.saturating_add(crate::evidence::WITNESS_STREAM_CHUNK_BYTES))?;
+    let target = Path::new(&reference.path);
+    let meta = std::fs::symlink_metadata(target)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(Error::refusal(
+            "invalid_path",
+            "retained object path must be a regular non-symlink file",
+        ));
     }
-    let memory = budget.reserve((reference.bytes as usize).saturating_mul(32))?;
-    let file = File::open(&reference.path)?;
-    if file.metadata()?.len() != reference.bytes {
+    if meta.len() != reference.bytes {
         return Err(mismatch());
     }
-    let mut bytes = Vec::with_capacity(reference.bytes as usize);
-    file.take(reference.bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    let mut file = File::open(target)?;
+    let mut bytes = Vec::with_capacity(size);
+    let mut hasher = blake3::Hasher::new();
+    let mut chunk = vec![0_u8; crate::evidence::WITNESS_STREAM_CHUNK_BYTES];
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        if bytes.len() as u64 + read as u64 > reference.bytes {
+            return Err(mismatch());
+        }
+        hasher.update(&chunk[..read]);
+        bytes.extend_from_slice(&chunk[..read]);
+    }
     if bytes.len() as u64 != reference.bytes
-        || blake3::hash(&bytes).to_hex().as_str() != reference.digest
+        || hasher.finalize().to_hex().as_str() != reference.digest
     {
         return Err(mismatch());
     }
