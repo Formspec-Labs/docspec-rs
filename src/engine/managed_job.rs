@@ -186,13 +186,15 @@ impl ManagedJobCommand {
     }
 }
 
-/// Original native artifact bytes, independently readable by metadata-only consumers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct JobArtifactWitness {
-    pub reference: ObjectRef,
-    pub sha256: String,
-    pub bytes_base64: String,
+pub use crate::evidence::JobArtifactWitness;
+
+/// Maximum artifact size inlined as base64 in a job witness (16 MiB).
+/// Witnesses exceeding this cap (or half the configured metadata allowance) are returned
+/// by bounded ObjectRef reference under the native owner without duplicating base64 text.
+pub const INLINE_WITNESS_CAP: usize = 16 * 1024 * 1024;
+
+pub(crate) fn inline_witness_cap(budget: &Budget) -> usize {
+    (budget.limits.max_metadata_bytes / 2).min(INLINE_WITNESS_CAP)
 }
 
 /// Native retained result; computation and selection have independent status.
@@ -547,6 +549,16 @@ impl Engine {
         .await
     }
 
+    /// Reads and verifies artifact witness bytes, either from inline base64 or from the retained object.
+    ///
+    /// # Errors
+    /// Returns mismatch if digests differ, or capacity if metadata allowance is exceeded.
+    pub async fn read_job_witness(&self, witness: &JobArtifactWitness) -> Result<Vec<u8>> {
+        let budget = &self.inner.lifecycle.budget;
+        let held = witness_bytes(witness, budget)?;
+        Ok(held.value)
+    }
+
     async fn job_record<T: DeserializeOwned>(
         &self,
         dataset: &Id,
@@ -723,7 +735,11 @@ impl Engine {
             digest: blake3::hash(&bytes).to_hex().to_string(),
             bytes: bytes.len() as u64,
         };
-        let bytes_base64 = STANDARD.encode(&bytes);
+        let bytes_base64 = if bytes.len() > inline_witness_cap(budget) {
+            String::new()
+        } else {
+            STANDARD.encode(&bytes)
+        };
         self.inner
             .objects
             .create_candidate_metadata(&reference, bytes, budget, true)
@@ -1067,11 +1083,25 @@ fn read_artifact_sized(
     })
 }
 
-fn witness_bytes(witness: &JobArtifactWitness, budget: &Budget) -> Result<Held<Vec<u8>>> {
+pub(crate) fn witness_bytes(witness: &JobArtifactWitness, budget: &Budget) -> Result<Held<Vec<u8>>> {
     let size = usize::try_from(witness.reference.bytes).map_err(|_| capacity())?;
-    if size > budget.limits.max_metadata_bytes
-        || witness.bytes_base64.len() > size.div_ceil(3).saturating_mul(4)
-    {
+    if size > budget.limits.max_metadata_bytes {
+        return Err(capacity());
+    }
+    if witness.bytes_base64.is_empty() {
+        let Held { value: bytes, _memory } = execution::read_retained(&witness.reference, budget)?;
+        if bytes.len() != size
+            || sha256(&bytes) != witness.sha256
+            || blake3::hash(&bytes).to_hex().as_str() != witness.reference.digest
+        {
+            return Err(mismatch());
+        }
+        return Ok(Held {
+            value: bytes,
+            _memory,
+        });
+    }
+    if witness.bytes_base64.len() > size.div_ceil(3).saturating_mul(4) {
         return Err(capacity());
     }
     let memory = budget.reserve(size.saturating_mul(32))?;

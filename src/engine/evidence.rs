@@ -338,7 +338,11 @@ impl Engine {
             let request = OperationRequest::Evidence(spec.clone());
             for ((name, _), object) in request.inputs().iter().zip(&admission.outputs) {
                 context
-                    .register_parquet(name, &object.path, ParquetReadOptions::default())
+                    .register_parquet(
+                        name,
+                        &object.path,
+                        ParquetReadOptions::default().skip_metadata(false),
+                    )
                     .await?;
             }
             let (replacement, scope) = receipt_inputs(&context, spec.deletions.is_some()).await?;
@@ -805,7 +809,11 @@ async fn verify_replacement(
             .filter(|object| object.digest == input.digest)
             .ok_or_else(|| invalid("receipt input differs from its captured request"))?;
         context
-            .register_parquet(&name, &object.path, ParquetReadOptions::default())
+            .register_parquet(
+                &name,
+                &object.path,
+                ParquetReadOptions::default().skip_metadata(false),
+            )
             .await?;
     }
     let (replacement, scope) = receipt_inputs(&context, spec.deletions.is_some()).await?;

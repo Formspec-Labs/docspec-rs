@@ -240,7 +240,7 @@ impl Job {
             .register_parquet(
                 name,
                 path.to_string_lossy().as_ref(),
-                ParquetReadOptions::default(),
+                ParquetReadOptions::default().skip_metadata(false),
             )
             .await
             .map_err(|error| match &error {

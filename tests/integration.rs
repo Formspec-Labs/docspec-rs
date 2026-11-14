@@ -77,3 +77,6 @@ mod sql_components;
 mod sql_functions;
 mod sql_table_jobs;
 mod sql_tables;
+
+mod field_id_handoffs;
+mod large_witness_references;

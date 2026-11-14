@@ -1,6 +1,6 @@
 //! Receipt values associated with exact, stable source occurrences.
 
-use crate::model::{Id, InputSpec, NativeSnapshotRef, OperationId, TablePin};
+use crate::model::{Id, InputSpec, NativeSnapshotRef, ObjectRef, OperationId, TablePin};
 use serde::{Deserialize, Serialize};
 
 /// Native field containing the source occurrence's stable file identity.
@@ -9,6 +9,38 @@ pub const SOURCE_FILE: &str = "source_file";
 pub const SOURCE_ROW: &str = "source_row";
 /// Native field containing an opaque receipt value, including nested values.
 pub const EVIDENCE: &str = "evidence";
+
+/// Original native artifact bytes, independently readable by metadata-only consumers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobArtifactWitness {
+    pub reference: ObjectRef,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bytes_base64: String,
+}
+
+impl JobArtifactWitness {
+    /// Returns true if this witness holds inline base64 artifact bytes.
+    pub fn is_inline(&self) -> bool {
+        !self.bytes_base64.is_empty()
+    }
+
+    /// Returns the exact native object reference.
+    pub fn object_ref(&self) -> &ObjectRef {
+        &self.reference
+    }
+
+    /// Returns the SHA-256 digest of the artifact bytes.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// Returns the size in bytes of the referenced artifact.
+    pub fn size(&self) -> u64 {
+        self.reference.bytes
+    }
+}
 
 /// Replaces complete receipt groups for exact source occurrences.
 ///
