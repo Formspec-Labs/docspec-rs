@@ -365,20 +365,26 @@ impl Job {
         let reader = StreamReader::try_new(Cursor::new(bytes), None)?;
         let schema = reader.schema();
         let columns = super::query_result::ensure_distinct_columns(name, &schema)?;
-        let mut writer =
-            arrow::json::WriterBuilder::new()
-                .with_explicit_nulls(true)
-                .build::<_, arrow::json::writer::JsonArray>(MetadataBuffer::new(&self.budget));
+        let mut buffer = MetadataBuffer::new(&self.budget);
+        buffer.write_all(b"[")?;
+        let mut writer_started = false;
         let mut rows = 0u64;
         for batch in reader {
             let batch = batch?;
             rows = rows
                 .checked_add(batch.num_rows() as u64)
                 .ok_or_else(|| Error::refusal("capacity", "report row count overflow"))?;
-            writer.write(&batch)?;
+            for r_idx in 0..batch.num_rows() {
+                let row_val = super::query_result::encode_query_result_row(&batch, r_idx)?;
+                if writer_started {
+                    buffer.write_all(b",")?;
+                } else {
+                    writer_started = true;
+                }
+                serde_json::to_writer(&mut buffer, &row_val)?;
+            }
         }
-        writer.finish()?;
-        let buffer = writer.into_inner();
+        buffer.write_all(b"]")?;
         Ok((
             QueryResult::retained(
                 name,

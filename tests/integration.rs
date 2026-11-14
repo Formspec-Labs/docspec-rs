@@ -71,6 +71,7 @@ mod update_pruning;
 mod update_relationship;
 mod updates;
 
+mod exact_sql_transport;
 mod nested_writer;
 mod owner_and_nquads;
 mod owner_bounded_reads;
