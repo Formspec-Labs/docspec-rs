@@ -251,12 +251,16 @@ pub(crate) fn decimal_lexeme_from_raw(
     let sign = if neg && digits != "0" { "-" } else { "" };
     let exp = -i32::from(scale);
 
-    let text = if (-30..=0).contains(&exp) {
+    let text = if digits == "0" {
+        if exp < 0 {
+            format!("0.{}", "0".repeat((-exp) as usize))
+        } else {
+            "0".to_owned()
+        }
+    } else if (-30..=0).contains(&exp) {
         let s = (-exp) as usize;
         if s == 0 {
             format!("{sign}{digits}")
-        } else if digits == "0" {
-            format!("0.{}", "0".repeat(s))
         } else if digits.len() <= s {
             let zeros = "0".repeat(s - digits.len());
             format!("{sign}0.{zeros}{digits}")
@@ -1034,6 +1038,15 @@ mod tests {
         );
         assert_eq!(decimal_lexeme_from_raw("-42", 0).unwrap(), "-42");
         assert_eq!(decimal_lexeme_from_raw("123", -2).unwrap(), "1.23E+4");
+        assert_eq!(
+            decimal_lexeme_from_raw("0", 31).unwrap(),
+            format!("0.{}", "0".repeat(31))
+        );
+        assert_eq!(
+            decimal_lexeme_from_raw("0", 38).unwrap(),
+            format!("0.{}", "0".repeat(38))
+        );
+        assert_eq!(decimal_lexeme_from_raw("0", -2).unwrap(), "0");
     }
 
     #[test]
