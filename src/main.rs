@@ -135,8 +135,19 @@ enum Command {
     ManagedBuild(SpecArg),
     /// Execute, qualify, select or reconcile one retained complete native job.
     ManagedJob(SpecArg),
+    /// Read, stream, or verify an exact native retained job artifact witness.
+    ReadJobWitness {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        verify_only: bool,
+    },
     /// Freeze or inspect a local fixture publication intent.
     JobPublicationIntent(SpecArg),
+    /// Publish, restore, reconcile, verify readback, or prune orphans on a remote S3 CAS destination.
+    RemotePublication(SpecArg),
     /// Adopt exact producer-definition metadata under the local dataset authority.
     AdoptJobProducerDefinition(SpecArg),
     /// Stream an exact protected source version as Arrow IPC.
@@ -645,6 +656,7 @@ async fn async_main() -> anyhow::Result<()> {
             | Command::ManagedBuild(_)
             | Command::ManagedJob(_)
             | Command::JobPublicationIntent(_)
+            | Command::RemotePublication(_)
             | Command::AdoptJobProducerDefinition(_)
             | Command::ReadVersion(_)
     ) && cli.limits.is_none()
@@ -940,9 +952,72 @@ async fn execute_engine_command(
             }
             engine.shutdown().await?;
         }
+        Command::ReadJobWitness {
+            spec,
+            output,
+            verify_only,
+        } => {
+            use base64::Engine as _;
+
+            let witness: docspec::evidence::JobArtifactWitness = read_json(spec)?;
+            if verify_only {
+                engine.verify_job_witness(&witness).await?;
+                print_json(&serde_json::json!({
+                    "verified": true,
+                    "reference": witness.reference,
+                    "sha256": witness.sha256,
+                }))?;
+            } else if let Some(path) = output {
+                engine.stream_job_witness_to_path(&witness, &path).await?;
+                print_json(&serde_json::json!({
+                    "verified": true,
+                    "reference": witness.reference,
+                    "sha256": witness.sha256,
+                    "output": path,
+                }))?;
+            } else {
+                const MAX_STDOUT_RAW_BYTES: usize = 4 * 1024 * 1024;
+                if witness.reference.bytes > MAX_STDOUT_RAW_BYTES as u64 {
+                    return Err(docspec::Error::refusal(
+                        "metadata_capacity",
+                        "witness exceeds bounded stdout read cap; pass --output or --verify-only",
+                    )
+                    .into());
+                }
+                let bytes = engine.read_job_witness(&witness).await?;
+                if bytes.len() > MAX_STDOUT_RAW_BYTES {
+                    return Err(docspec::Error::refusal(
+                        "metadata_capacity",
+                        "witness exceeds bounded stdout read cap; pass --output or --verify-only",
+                    )
+                    .into());
+                }
+                let bytes_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                print_json(&serde_json::json!({
+                    "verified": true,
+                    "reference": witness.reference,
+                    "sha256": witness.sha256,
+                    "bytes_base64": bytes_base64,
+                }))?;
+            }
+            engine.shutdown().await?;
+        }
         Command::JobPublicationIntent(SpecArg { spec }) => {
             let bytes = read_job_metadata(spec, engine.limits().max_metadata_bytes)?;
             match engine.job_publication_intent_bytes(bytes).await {
+                Ok(result) => print_json(&result)?,
+                Err(error) => {
+                    print_json(
+                        &serde_json::json!({"status":"failed","error":{"code":error.code(),"message":error.message()}}),
+                    )?;
+                    return Err(error.into());
+                }
+            }
+            engine.shutdown().await?;
+        }
+        Command::RemotePublication(SpecArg { spec }) => {
+            let bytes = read_job_metadata(spec, engine.limits().max_metadata_bytes)?;
+            match engine.remote_publication_bytes(bytes).await {
                 Ok(result) => print_json(&result)?,
                 Err(error) => {
                     print_json(

@@ -403,10 +403,10 @@ async fn missing_field_id_in_one_file_retains_existing_without_inventing_new_ids
     job.register_parquet("partial_table", &dir).await.unwrap();
 
     let frame = job
-        .sql("SELECT annotated, plain FROM partial_table")
+        .sql("SELECT annotated, plain FROM partial_table ORDER BY annotated")
         .await
         .unwrap();
-    let observed = frame.schema();
+    let observed = frame.schema().clone();
 
     // Field annotated must retain its defined field ID "42"
     assert_eq!(
@@ -421,6 +421,77 @@ async fn missing_field_id_in_one_file_retains_existing_without_inventing_new_ids
         None,
         "plain field must not have an invented field_id"
     );
+
+    let batches = frame.collect().await.unwrap();
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 2);
+    for batch in &batches {
+        assert_eq!(
+            batch.schema().field(0).metadata().get("PARQUET:field_id"),
+            Some(&"42".to_string())
+        );
+        assert_eq!(
+            batch.schema().field(1).metadata().get("PARQUET:field_id"),
+            None
+        );
+    }
+
+    // End-to-end JobSpec emission through Parquet writer preserves the schema decision.
+    let out_path = root.path().join("partial_out.parquet");
+    let spec: JobSpec = serde_json::from_value(json!({
+        "scratch": root.path().join("job_scratch"),
+        "inputs": [{"kind": "parquet", "name": "partial_table", "path": dir}],
+        "steps": [],
+        "outputs": [{
+            "name": "out",
+            "path": out_path,
+            "sql": "SELECT annotated, plain FROM partial_table ORDER BY annotated",
+            "settings": {
+                "profile": "whole",
+                "row_group_rows": 16,
+                "order_by": [{"field": "annotated"}],
+                "columns": [],
+                "dictionary_columns": [],
+                "delta_columns": [],
+                "key_column": null,
+                "created_by": "field-id-test",
+                "footer_limit": 65536
+            }
+        }],
+        "queries": []
+    }))
+    .unwrap();
+    let result = spec.run(limits()).await.unwrap();
+    assert_eq!(result.outputs[0].file.rows, 2);
+
+    let file = File::open(&out_path).unwrap();
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+    let emitted_schema = reader.schema();
+    assert_eq!(
+        emitted_schema.field(0).metadata().get("PARQUET:field_id"),
+        Some(&"42".to_string())
+    );
+    assert_eq!(
+        emitted_schema.field(1).metadata().get("PARQUET:field_id"),
+        None
+    );
+    let emitted_batches: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
+    let annotated_vals: Vec<i64> = emitted_batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(annotated_vals, vec![10, 20]);
 }
 
 #[tokio::test]

@@ -9,6 +9,8 @@ use super::*;
 use crate::catalog::{SnapshotRows, View, history_row_bytes};
 use crate::engine::retention::{publication::publication_plan_limits, retirement::record_retired};
 
+pub mod remote;
+
 pub(crate) const INTENT_PREFIX: &str = "job-publication-intent/";
 pub(crate) const PAYLOAD_PREFIX: &str = "job-publication-payload/";
 

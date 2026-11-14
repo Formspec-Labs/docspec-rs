@@ -2,6 +2,80 @@
 
 use crate::model::{Id, InputSpec, NativeSnapshotRef, ObjectRef, OperationId, TablePin};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Fixed streaming buffer size for chunked out-of-line witness transfer and digest checks.
+pub(crate) const WITNESS_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Computes lowercase hex SHA-256 of an in-memory buffer.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Streams a reader in fixed [`WITNESS_STREAM_CHUNK_BYTES`] chunks while verifying exact byte
+/// count, SHA-256, and BLAKE3 digests, optionally mirroring verified chunks to a writer.
+pub(crate) fn stream_digests(
+    mut reader: impl std::io::Read,
+    mut writer: Option<&mut dyn std::io::Write>,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    expected_blake3: &str,
+) -> crate::Result<()> {
+    let mut chunk = vec![0u8; WITNESS_STREAM_CHUNK_BYTES];
+    let mut sha = Sha256::new();
+    let mut blake = blake3::Hasher::new();
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        total = total.checked_add(read as u64).ok_or_else(|| {
+            crate::Error::refusal("managed_job_identity", "witness size overflow")
+        })?;
+        if total > expected_bytes {
+            return Err(crate::Error::refusal(
+                "managed_job_identity",
+                "retained whole-job artifact size exceeds expected witness byte count",
+            ));
+        }
+        let slice = &chunk[..read];
+        sha.update(slice);
+        blake.update(slice);
+        if let Some(target) = writer.as_deref_mut() {
+            target.write_all(slice)?;
+        }
+    }
+    if let Some(target) = writer {
+        target.flush()?;
+    }
+    if total != expected_bytes
+        || format!("{:x}", sha.finalize()) != expected_sha256
+        || blake.finalize().to_hex().as_str() != expected_blake3
+    {
+        return Err(crate::Error::refusal(
+            "managed_job_identity",
+            "retained whole-job artifact digest or byte count differs from witness",
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies byte length, SHA-256, and BLAKE3 of a reader in bounded streaming memory.
+pub(crate) fn verify_reader_digests(
+    reader: impl std::io::Read,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    expected_blake3: &str,
+) -> crate::Result<()> {
+    stream_digests(
+        reader,
+        None,
+        expected_bytes,
+        expected_sha256,
+        expected_blake3,
+    )
+}
 
 /// Native field containing the source occurrence's stable file identity.
 pub const SOURCE_FILE: &str = "source_file";

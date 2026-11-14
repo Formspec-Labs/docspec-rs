@@ -14,6 +14,64 @@ pub(crate) enum Objects {
     Remote(super::remote::RemoteObjects),
 }
 
+struct StagedTempFile {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl StagedTempFile {
+    fn new_in(parent: &Path) -> std::io::Result<Self> {
+        let path = parent.join(format!(
+            ".docspec-witness-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn file(&self) -> &std::fs::File {
+        self.file.as_ref().expect("temp file open until persist")
+    }
+
+    fn file_mut(&mut self) -> &mut std::fs::File {
+        self.file.as_mut().expect("temp file open until persist")
+    }
+
+    fn persist_noclobber(mut self, target: &Path) -> std::io::Result<()> {
+        self.file.take();
+        std::fs::hard_link(&self.path, target)?;
+        let _ = std::fs::remove_file(&self.path);
+        self.path.clear();
+        Ok(())
+    }
+
+    fn persist_replace(mut self, target: &Path) -> std::io::Result<()> {
+        self.file.take();
+        std::fs::rename(&self.path, target)?;
+        self.path.clear();
+        Ok(())
+    }
+}
+
+impl Drop for StagedTempFile {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 impl Objects {
     pub(crate) fn try_for_path(path: &str) -> Result<Self> {
         #[cfg(feature = "remote")]
@@ -94,6 +152,260 @@ impl Objects {
 
     pub(crate) fn validate_retained_path(&self, path: &str) -> Result<()> {
         self.validate_path(path)
+    }
+
+    /// Writes an out-of-line witness artifact in bounded streaming chunks without capping at
+    /// `max_metadata_bytes` or reserving `32x` memory.
+    pub(crate) async fn create_out_of_line_witness(
+        &self,
+        expected: &ObjectRef,
+        expected_sha256: &str,
+        bytes: &[u8],
+        budget: &crate::budget::Budget,
+        resuming: bool,
+    ) -> Result<()> {
+        use std::io::Write as _;
+
+        self.validate_retained_path(&expected.path)?;
+        if bytes.len() as u64 != expected.bytes
+            || crate::evidence::sha256_hex(bytes) != expected_sha256
+            || blake3::hash(bytes).to_hex().as_str() != expected.digest
+        {
+            return Err(Error::refusal(
+                "managed_job_identity",
+                "witness artifact bytes differ from expected reference",
+            ));
+        }
+        let _memory =
+            budget.reserve(crate::evidence::WITNESS_STREAM_CHUNK_BYTES.saturating_mul(4))?;
+        match self {
+            Self::Local => {
+                let target = Path::new(&expected.path);
+                let parent = target.parent().ok_or_else(|| {
+                    Error::refusal("invalid_path", "witness path requires a parent directory")
+                })?;
+                std::fs::create_dir_all(parent)?;
+                match std::fs::symlink_metadata(target) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                            return Err(Error::refusal(
+                                "invalid_path",
+                                "witness target is a symlink or special file",
+                            ));
+                        }
+                        if !resuming {
+                            return Err(Error::refusal(
+                                "managed_job_identity",
+                                "witness target already exists",
+                            ));
+                        }
+                        let file = std::fs::File::open(target)?;
+                        crate::evidence::verify_reader_digests(
+                            file,
+                            expected.bytes,
+                            expected_sha256,
+                            &expected.digest,
+                        )?;
+                        return Ok(());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+                let mut temp = StagedTempFile::new_in(parent)?;
+                crate::evidence::stream_digests(
+                    bytes,
+                    Some(temp.file_mut()),
+                    expected.bytes,
+                    expected_sha256,
+                    &expected.digest,
+                )?;
+                temp.file().sync_all()?;
+                match temp.persist_noclobber(target) {
+                    Ok(()) => Ok(()),
+                    Err(err) if resuming && err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(target)?;
+                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                            return Err(Error::refusal(
+                                "invalid_path",
+                                "witness target is a symlink or special file",
+                            ));
+                        }
+                        let file = std::fs::File::open(target)?;
+                        crate::evidence::verify_reader_digests(
+                            file,
+                            expected.bytes,
+                            expected_sha256,
+                            &expected.digest,
+                        )
+                    }
+                    Err(err) => Err(err.into()),
+                }
+            }
+            #[cfg(feature = "remote")]
+            Self::Remote(objects) => {
+                if resuming && let Some(found) = objects.verify_if_present(expected, budget).await?
+                {
+                    if &found != expected {
+                        return Err(Error::refusal(
+                            "managed_job_identity",
+                            "retained remote witness identity differs",
+                        ));
+                    }
+                    return Ok(());
+                }
+                let temp_dir = std::env::temp_dir();
+                let mut temp = StagedTempFile::new_in(&temp_dir)?;
+                for chunk in bytes.chunks(crate::evidence::WITNESS_STREAM_CHUNK_BYTES) {
+                    temp.file_mut().write_all(chunk)?;
+                }
+                temp.file_mut().flush()?;
+                let uploaded = objects
+                    .upload_file(expected, temp.path().to_path_buf(), budget)
+                    .await?;
+                if &uploaded != expected {
+                    return Err(Error::refusal(
+                        "managed_job_identity",
+                        "uploaded remote witness identity differs",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Atomically streams a retained witness to `output` with bounded chunks and full digest verification.
+    pub(crate) async fn write_witness_to_path(
+        &self,
+        witness: &crate::evidence::JobArtifactWitness,
+        output: &Path,
+        budget: &crate::budget::Budget,
+    ) -> Result<()> {
+        let parent = output.parent().ok_or_else(|| {
+            Error::refusal("invalid_path", "output path requires a parent directory")
+        })?;
+        std::fs::create_dir_all(parent)?;
+        let mut temp = StagedTempFile::new_in(parent)?;
+        self.stream_witness_to_writer(witness, temp.file_mut(), budget)
+            .await?;
+        temp.file().sync_all()?;
+        temp.persist_replace(output)?;
+        Ok(())
+    }
+
+    /// Streams an out-of-line witness artifact in bounded chunks, verifying size, SHA-256, and
+    /// BLAKE3 before completion.
+    pub(crate) async fn stream_witness_to_writer(
+        &self,
+        witness: &crate::evidence::JobArtifactWitness,
+        writer: &mut (dyn std::io::Write + Send),
+        budget: &crate::budget::Budget,
+    ) -> Result<()> {
+        self.validate_retained_path(&witness.reference.path)?;
+        let _memory =
+            budget.reserve(crate::evidence::WITNESS_STREAM_CHUNK_BYTES.saturating_mul(4))?;
+        match self {
+            Self::Local => {
+                let target = Path::new(&witness.reference.path);
+                let meta = std::fs::symlink_metadata(target)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(Error::refusal(
+                        "invalid_path",
+                        "witness source is a symlink or special file",
+                    ));
+                }
+                if meta.len() != witness.reference.bytes {
+                    return Err(Error::refusal(
+                        "managed_job_identity",
+                        "retained whole-job artifact size differs from witness",
+                    ));
+                }
+                let file = std::fs::File::open(target)?;
+                crate::evidence::stream_digests(
+                    file,
+                    Some(writer),
+                    witness.reference.bytes,
+                    &witness.sha256,
+                    &witness.reference.digest,
+                )
+            }
+            #[cfg(feature = "remote")]
+            Self::Remote(objects) => {
+                use sha2::{Digest as _, Sha256};
+
+                let remote_size = objects.size(&witness.reference.path, budget).await?;
+                if remote_size != witness.reference.bytes {
+                    return Err(Error::refusal(
+                        "managed_job_identity",
+                        "remote witness size differs from expected byte count",
+                    ));
+                }
+                let chunk_cap = crate::evidence::WITNESS_STREAM_CHUNK_BYTES
+                    .min(budget.limits.max_batch_bytes)
+                    .clamp(1, crate::storage::SNAPSHOT_MEMBER_CHUNK_BYTES);
+                let mut chunk = vec![0u8; chunk_cap];
+                let mut sha = Sha256::new();
+                let mut blake = blake3::Hasher::new();
+                let mut offset = 0u64;
+                while offset < witness.reference.bytes {
+                    let take = usize::try_from(witness.reference.bytes - offset)
+                        .unwrap_or(chunk_cap)
+                        .min(chunk_cap);
+                    objects
+                        .read_range(
+                            &witness.reference.path,
+                            witness.reference.bytes,
+                            offset..(offset + take as u64),
+                            &mut chunk[..take],
+                            budget,
+                        )
+                        .await?;
+                    let slice = &chunk[..take];
+                    sha.update(slice);
+                    blake.update(slice);
+                    writer.write_all(slice)?;
+                    offset += take as u64;
+                }
+                writer.flush()?;
+                if format!("{:x}", sha.finalize()) != witness.sha256
+                    || blake.finalize().to_hex().as_str() != witness.reference.digest
+                {
+                    return Err(Error::refusal(
+                        "managed_job_identity",
+                        "remote witness digest differs from expected reference",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Verifies an external witness artifact in constant streaming memory.
+    pub(crate) async fn verify_witness_streaming(
+        &self,
+        witness: &crate::evidence::JobArtifactWitness,
+        budget: &crate::budget::Budget,
+    ) -> Result<()> {
+        let mut sink = std::io::sink();
+        self.stream_witness_to_writer(witness, &mut sink, budget)
+            .await
+    }
+
+    /// Reads an out-of-line witness artifact into memory without applying `max_metadata_bytes`
+    /// or `32x` inline DOM expansion reserves.
+    pub(crate) async fn read_witness_bytes(
+        &self,
+        witness: &crate::evidence::JobArtifactWitness,
+        budget: &crate::budget::Budget,
+    ) -> Result<Vec<u8>> {
+        let size = usize::try_from(witness.reference.bytes).map_err(|_| {
+            Error::refusal("metadata_capacity", "witness exceeds addressable memory")
+        })?;
+        let _memory =
+            budget.reserve(size.saturating_add(crate::evidence::WITNESS_STREAM_CHUNK_BYTES))?;
+        let mut out = Vec::with_capacity(size);
+        self.stream_witness_to_writer(witness, &mut out, budget)
+            .await?;
+        Ok(out)
     }
 
     // Return the same configured table and admitted inventory to consumers.

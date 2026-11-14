@@ -26,7 +26,7 @@ pub(in crate::engine::managed_job) fn admission_roots(
                 if witness.sha256 != record.sha256 || witness.reference.bytes != record.size {
                     return Err(mismatch());
                 }
-                let _verified = witness_bytes(witness, budget)?;
+                verify_witness_local(witness, budget)?;
                 objects.push(witness.reference.clone());
             }
             Ok(objects)
