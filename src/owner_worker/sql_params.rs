@@ -93,6 +93,42 @@ fn compare_numeric_lexemes(left: &str, right: &str) -> Option<Ordering> {
     Some(if a.neg { pos_cmp.reverse() } else { pos_cmp })
 }
 
+fn parse_non_underflowing_f64(lex: &str) -> Result<f64, BridgeError> {
+    let parsed_f = lex
+        .parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| {
+            BridgeError::new(
+                "invalid_parameters",
+                "Numeric recipe parameter exceeds finite IEEE-754 bounds.",
+                400,
+            )
+        })?;
+    let is_canon_zero = parse_canonical_decimal(lex).is_some_and(|c| c.sig.is_empty());
+    if parsed_f == 0.0 && !is_canon_zero {
+        return Err(BridgeError::new(
+            "invalid_parameters",
+            "Numeric recipe parameter underflows finite IEEE-754 bounds.",
+            400,
+        ));
+    }
+    Ok(parsed_f)
+}
+
+fn integer_fits_i64(value: &Value, raw_lexeme: Option<&str>) -> bool {
+    if let Some(lex) = raw_lexeme {
+        return valid_integer_lexeme(lex) && lex.parse::<i64>().is_ok();
+    }
+    if value.is_i64() {
+        return true;
+    }
+    if let Some(u) = value.as_u64() {
+        return i64::try_from(u).is_ok();
+    }
+    false
+}
+
 fn value_numeric_lexeme(value: &Value, raw_override: Option<&str>) -> Option<String> {
     if let Some(raw) = raw_override
         && valid_json_number(raw)
@@ -219,19 +255,16 @@ pub fn normalize_incoming_parameters(
             lexemes.entry(k.clone()).or_insert_with(|| num_str.clone());
             if let Ok(parsed_i) = num_str.parse::<i64>() {
                 params.insert(k.clone(), Value::Number(parsed_i.into()));
-            } else if let Ok(parsed_f) = num_str.parse::<f64>()
-                && parsed_f.is_finite()
-                && let Some(num) = serde_json::Number::from_f64(parsed_f)
-            {
-                params.insert(k.clone(), Value::Number(num));
-            } else if let Ok(num) = serde_json::from_str::<serde_json::Number>(num_str) {
-                params.insert(k.clone(), Value::Number(num));
             } else {
-                return Err(BridgeError::new(
-                    "invalid_parameters",
-                    format!("Numeric parameter {k:?} exceeds finite bounds."),
-                    400,
-                ));
+                let parsed_f = parse_non_underflowing_f64(num_str)?;
+                let num = serde_json::Number::from_f64(parsed_f).ok_or_else(|| {
+                    BridgeError::new(
+                        "invalid_parameters",
+                        format!("Numeric parameter {k:?} exceeds finite bounds."),
+                        400,
+                    )
+                })?;
+                params.insert(k.clone(), Value::Number(num));
             }
         } else {
             params.insert(k.clone(), v.clone());
@@ -446,9 +479,7 @@ fn parameter_scalar_value(
             "boolean"
         } else if value.is_string() {
             "string"
-        } else if raw_lexeme.is_some_and(valid_integer_lexeme)
-            || (raw_lexeme.is_none() && (value.is_i64() || value.is_u64()))
-        {
+        } else if integer_fits_i64(value, raw_lexeme) {
             "integer"
         } else if value.is_number() || raw_lexeme.is_some() {
             "number"
@@ -462,7 +493,9 @@ fn parameter_scalar_value(
     } else if allowed_types.contains(&"boolean") && check_single_type("boolean", value, raw_lexeme)
     {
         "boolean"
-    } else if allowed_types.contains(&"integer") && check_single_type("integer", value, raw_lexeme)
+    } else if allowed_types.contains(&"integer")
+        && (integer_fits_i64(value, raw_lexeme) || !allowed_types.contains(&"number"))
+        && check_single_type("integer", value, raw_lexeme)
     {
         "integer"
     } else if allowed_types.contains(&"number") && check_single_type("number", value, raw_lexeme) {
@@ -581,17 +614,7 @@ fn parameter_scalar_value(
                     scale as i8,
                 ));
             }
-            let parsed_f = lex
-                .parse::<f64>()
-                .ok()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| {
-                    BridgeError::new(
-                        "invalid_parameters",
-                        "Numeric recipe parameter exceeds finite IEEE-754 bounds.",
-                        400,
-                    )
-                })?;
+            let parsed_f = parse_non_underflowing_f64(&lex)?;
             Ok(ScalarValue::Float64(Some(parsed_f)))
         }
         "string" => {
