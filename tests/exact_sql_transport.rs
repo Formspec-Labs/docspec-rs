@@ -327,11 +327,19 @@ fn sql_params_reject_underflow_and_promote_large_untyped_integers() {
 
     assert!(matches!(
         bound_map.get("_ddk_p1"),
-        Some(ScalarValue::Decimal128(Some(9_223_372_036_854_775_808), 19, 0))
+        Some(ScalarValue::Decimal128(
+            Some(9_223_372_036_854_775_808),
+            19,
+            0
+        ))
     ));
     assert!(matches!(
         bound_map.get("_ddk_p2"),
-        Some(ScalarValue::Decimal128(Some(-9_223_372_036_854_775_809), 19, 0))
+        Some(ScalarValue::Decimal128(
+            Some(-9_223_372_036_854_775_809),
+            19,
+            0
+        ))
     ));
     assert!(matches!(
         bound_map.get("_ddk_p3"),
@@ -341,10 +349,9 @@ fn sql_params_reject_underflow_and_promote_large_untyped_integers() {
 
 #[tokio::test]
 async fn zero_decimal_high_scale_renders_fixed_point_in_exact_json() {
-    let rows = run_sql_query(
-        "SELECT CAST('0.0000000000000000000000000000000' AS DECIMAL(38, 31)) AS z31",
-    )
-    .await;
+    let rows =
+        run_sql_query("SELECT CAST('0.0000000000000000000000000000000' AS DECIMAL(38, 31)) AS z31")
+            .await;
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0]["z31"],
@@ -377,9 +384,11 @@ fn owner_worker_run_query_exact_decimal256_and_underflow_rpc() {
     let parquet_path = data_dir.join("ledger.parquet");
     {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let batch =
-            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1_i64]))])
-                .unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1_i64]))],
+        )
+        .unwrap();
         let file = File::create(&parquet_path).unwrap();
         let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
         writer.write(&batch).unwrap();
@@ -513,7 +522,10 @@ fn owner_worker_run_query_exact_decimal256_and_underflow_rpc() {
     assert_eq!(row["big_dec"], json!({"$number": dec50}));
     assert_eq!(row["dec_sum"], json!({"$number": "0.30"}));
     assert_eq!(row["net_dec"], json!({"$number": "-0.05"}));
-    assert_eq!(row["z31"], json!({"$number": format!("0.{}", "0".repeat(31))}));
+    assert_eq!(
+        row["z31"],
+        json!({"$number": format!("0.{}", "0".repeat(31))})
+    );
 
     let bad_resp = rpc(json!({
         "id": 3,
@@ -534,7 +546,10 @@ fn owner_worker_run_query_exact_decimal256_and_underflow_rpc() {
             }
         }
     }));
-    assert_eq!(bad_resp["ok"], false, "underflow parameter must be rejected");
+    assert_eq!(
+        bad_resp["ok"], false,
+        "underflow parameter must be rejected"
+    );
     assert_eq!(bad_resp["error"]["status"], 400);
     assert_eq!(bad_resp["error"]["code"], "invalid_parameters");
 

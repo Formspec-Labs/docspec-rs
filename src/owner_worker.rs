@@ -958,12 +958,21 @@ fn load_and_admit_parquet_meta(
         )));
     }
 
-    let transport = usize::try_from(len.min(2 << 20))
-        .map_err(|_| map_job_error(crate::Error::refusal("capacity", "metadata transport limit")))?;
+    let transport = usize::try_from(len.min(2 << 20)).map_err(|_| {
+        map_job_error(crate::Error::refusal(
+            "capacity",
+            "metadata transport limit",
+        ))
+    })?;
     let initial_charge = footer_len
         .checked_mul(16)
         .and_then(|size| size.checked_add(transport))
-        .ok_or_else(|| map_job_error(crate::Error::refusal("capacity", "metadata capacity overflow")))?;
+        .ok_or_else(|| {
+            map_job_error(crate::Error::refusal(
+                "capacity",
+                "metadata capacity overflow",
+            ))
+        })?;
     let _footer_permit = budget.reserve(initial_charge).map_err(map_job_error)?;
 
     let mut encoded = vec![0u8; footer_len];
@@ -986,24 +995,29 @@ fn load_and_admit_parquet_meta(
 
     let mut index_min = u64::MAX;
     let mut index_max = 0u64;
-    for col in footer_meta
-        .row_groups()
-        .iter()
-        .flat_map(|rg| rg.columns())
-    {
+    for col in footer_meta.row_groups().iter().flat_map(|rg| rg.columns()) {
         for (off, len_opt) in [
             (col.column_index_offset(), col.column_index_length()),
             (col.offset_index_offset(), col.offset_index_length()),
         ] {
             if let (Some(o), Some(l)) = (off, len_opt) {
                 let start = u64::try_from(o).map_err(|_| {
-                    map_job_error(crate::Error::refusal("invalid_parquet", "negative page index offset"))
+                    map_job_error(crate::Error::refusal(
+                        "invalid_parquet",
+                        "negative page index offset",
+                    ))
                 })?;
                 let span = u64::try_from(l).map_err(|_| {
-                    map_job_error(crate::Error::refusal("invalid_parquet", "negative page index length"))
+                    map_job_error(crate::Error::refusal(
+                        "invalid_parquet",
+                        "negative page index length",
+                    ))
                 })?;
                 let end = start.checked_add(span).ok_or_else(|| {
-                    map_job_error(crate::Error::refusal("invalid_parquet", "page index range overflow"))
+                    map_job_error(crate::Error::refusal(
+                        "invalid_parquet",
+                        "page index range overflow",
+                    ))
                 })?;
                 if end > footer_start {
                     return Err(map_job_error(crate::Error::refusal(
@@ -1017,8 +1031,12 @@ fn load_and_admit_parquet_meta(
         }
     }
     if index_max > index_min {
-        let index_span = usize::try_from(index_max - index_min)
-            .map_err(|_| map_job_error(crate::Error::refusal("metadata_capacity", "index span overflow")))?;
+        let index_span = usize::try_from(index_max - index_min).map_err(|_| {
+            map_job_error(crate::Error::refusal(
+                "metadata_capacity",
+                "index span overflow",
+            ))
+        })?;
         if footer_len.saturating_add(index_span) > budget.limits.max_metadata_bytes {
             return Err(map_job_error(crate::Error::refusal(
                 "metadata_capacity",
@@ -1118,10 +1136,8 @@ fn read_single_parquet_slice(
         }
     };
 
-    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
-        file,
-        cached_meta.arrow_meta.clone(),
-    );
+    let builder =
+        ParquetRecordBatchReaderBuilder::new_with_metadata(file, cached_meta.arrow_meta.clone());
     let metadata = cached_meta.arrow_meta.metadata();
     let num_total_rgs = cached_meta.total_row_groups;
     sink.telemetry.total_row_groups = sink
@@ -1469,9 +1485,7 @@ impl OwnerWorker {
                 if expected_sha != p_sha {
                     return Err(BridgeError::new(
                         "integrity_mismatch",
-                        format!(
-                            "Parquet shard SHA-256 disagrees with catalog version {ver_id:?}."
-                        ),
+                        format!("Parquet shard SHA-256 disagrees with catalog version {ver_id:?}."),
                         409,
                     ));
                 }
@@ -2482,7 +2496,8 @@ impl OwnerWorker {
 
             let shard_start = expected_cursor;
             expected_cursor = expected_cursor.saturating_add(num_rows);
-            let overlaps_window = !(expected_cursor <= target_start || shard_start >= requested_end);
+            let overlaps_window =
+                !(expected_cursor <= target_start || shard_start >= requested_end);
             if !overlaps_window || kept_open_files >= MAX_KEPT_OPEN_SHARDS {
                 opened_file = None;
             } else if opened_file.is_some() {
@@ -2536,8 +2551,7 @@ impl OwnerWorker {
                 "telemetry": empty_telemetry,
                 "engine": self.engine_info,
             });
-            let retained_record =
-                self.retain_json_receipt("read-receipt", &receipt_payload)?;
+            let retained_record = self.retain_json_receipt("read-receipt", &receipt_payload)?;
             let mut response = Map::new();
             response.insert("rows".to_owned(), Value::Array(Vec::new()));
             response.insert("rowPositions".to_owned(), Value::Array(Vec::new()));
@@ -2983,7 +2997,9 @@ impl OwnerWorker {
         Ok((vec![file_path], Value::Object(entry)))
     }
 
-    fn revalidate_catalog_and_lock(&mut self) -> Result<(PathBuf, Value, PathBuf, Value), BridgeError> {
+    fn revalidate_catalog_and_lock(
+        &mut self,
+    ) -> Result<(PathBuf, Value, PathBuf, Value), BridgeError> {
         if let (Some(lock_path), Some(lock_sha)) =
             (self.lock_path.clone(), self.lock_sha256.clone())
         {
@@ -3071,8 +3087,8 @@ impl OwnerWorker {
                 let _scratch_guard = ScratchDirGuard {
                     path: scratch_dir.clone(),
                 };
-                let job =
-                    crate::job::Job::new(limits.clone(), scratch_dir.clone()).map_err(map_job_error)?;
+                let job = crate::job::Job::new(limits.clone(), scratch_dir.clone())
+                    .map_err(map_job_error)?;
                 let exact_max_bytes = limits.max_batch_bytes.min(exact::MAX_EXACT_PAGE_BYTES);
 
                 for (idx, (input_name, shard_paths, disclosed_cols)) in
@@ -3092,11 +3108,18 @@ impl OwnerWorker {
                 let plan_lines = if run_explain {
                     let explain_sql = format!("EXPLAIN {bound_sql}");
                     let frame = job.sql(&explain_sql).await.map_err(map_job_error)?;
-                    let batches = frame.collect().await.map_err(|df_err| map_job_error(crate::Error::from(df_err)))?;
+                    let batches = frame
+                        .collect()
+                        .await
+                        .map_err(|df_err| map_job_error(crate::Error::from(df_err)))?;
                     let mut lines = Vec::new();
                     for batch in batches {
                         for r in 0..batch.num_rows() {
-                            let val = exact::encode_batch_row(&batch, r, &mut ExactBudget::admitted(job.budget().clone(), exact_max_bytes))?;
+                            let val = exact::encode_batch_row(
+                                &batch,
+                                r,
+                                &mut ExactBudget::admitted(job.budget().clone(), exact_max_bytes),
+                            )?;
                             if let Some(plan_str) = val.get("plan").and_then(Value::as_str) {
                                 lines.push(plan_str.to_owned());
                             } else {
@@ -3243,8 +3266,7 @@ impl OwnerWorker {
         let request_admitted = parse_admitted_flag(params, false);
 
         // Re-verify stat-cached SHA-256 of lockPath and catalogPath
-        let (catalog_dir, catalog_doc, lock_dir, lock_doc) =
-            self.revalidate_catalog_and_lock()?;
+        let (catalog_dir, catalog_doc, lock_dir, lock_doc) = self.revalidate_catalog_and_lock()?;
 
         let recipe_doc = catalog_doc
             .get("recipes")
@@ -3721,7 +3743,9 @@ impl OwnerWorker {
             .get("sql")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| BridgeError::new("invalid_request", "sql query string is required.", 400))?;
+            .ok_or_else(|| {
+                BridgeError::new("invalid_request", "sql query string is required.", 400)
+            })?;
         if u64::try_from(sql_text.len()).unwrap_or(u64::MAX) > SQL_COMPANION_MAX_BYTES {
             return Err(BridgeError::new(
                 "request_budget",
@@ -3772,8 +3796,7 @@ impl OwnerWorker {
             })?;
 
         let started = Instant::now();
-        let (catalog_dir, catalog_doc, lock_dir, lock_doc) =
-            self.revalidate_catalog_and_lock()?;
+        let (catalog_dir, catalog_doc, lock_dir, lock_doc) = self.revalidate_catalog_and_lock()?;
 
         let allowed_tables: BTreeSet<String> = input_specs.keys().cloned().collect();
         let (clean_sql, referenced_tables_lower) =
@@ -3811,13 +3834,16 @@ impl OwnerWorker {
                     409,
                 )
             })?;
-            let ver_id = spec.get("versionId").and_then(Value::as_str).ok_or_else(|| {
-                BridgeError::new(
-                    "native_scope_refused",
-                    format!("Table {table_alias:?} requires an explicit versionId binding."),
-                    409,
-                )
-            })?;
+            let ver_id = spec
+                .get("versionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    BridgeError::new(
+                        "native_scope_refused",
+                        format!("Table {table_alias:?} requires an explicit versionId binding."),
+                        409,
+                    )
+                })?;
             let ver_doc = versions_by_id.get(ver_id).copied().ok_or_else(|| {
                 BridgeError::new(
                     "native_scope_refused",

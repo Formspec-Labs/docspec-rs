@@ -165,11 +165,7 @@ pub(crate) fn validate_readonly_sql(
         ));
     }
     let statements = Parser::parse_sql(&GenericDialect {}, trimmed).map_err(|err| {
-        BridgeError::new(
-            "invalid_request",
-            format!("Invalid SQL syntax: {err}"),
-            400,
-        )
+        BridgeError::new("invalid_request", format!("Invalid SQL syntax: {err}"), 400)
     })?;
     if statements.len() != 1 || !matches!(statements[0], Statement::Query(_)) {
         return Err(BridgeError::new(

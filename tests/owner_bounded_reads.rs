@@ -989,7 +989,10 @@ fn test_admitted_version_refuses_unpinned_wrong_version_and_prevents_cache_poiso
             }
         }),
     );
-    assert_eq!(unpinned_resp["ok"], false, "unpinned admitted read must fail");
+    assert_eq!(
+        unpinned_resp["ok"], false,
+        "unpinned admitted read must fail"
+    );
 
     // 2. Pinned shard under wrong versionId MUST be refused.
     let wrong_ver_resp = send_rpc(
@@ -1026,7 +1029,10 @@ fn test_admitted_version_refuses_unpinned_wrong_version_and_prevents_cache_poiso
             }
         }),
     );
-    assert_eq!(forged_resp["ok"], false, "forged sha with skipRehash must fail");
+    assert_eq!(
+        forged_resp["ok"], false,
+        "forged sha with skipRehash must fail"
+    );
 
     // 4. Even if lock had a stale/forged digest and admittedVersion: true used it via lock-only admission,
     // digest_cache MUST NOT be poisoned for subsequent non-admitted calls!
@@ -1045,7 +1051,10 @@ fn test_admitted_version_refuses_unpinned_wrong_version_and_prevents_cache_poiso
             }
         }),
     );
-    assert_eq!(admitted_forged["ok"], true, "lock-pinned admitted read should pass: {admitted_forged}");
+    assert_eq!(
+        admitted_forged["ok"], true,
+        "lock-pinned admitted read should pass: {admitted_forged}"
+    );
 
     let non_admitted_after = send_rpc(
         &mut stdin,
@@ -1126,7 +1135,8 @@ fn test_large_2048_shard_read_page_oob_receipts_zero_row_groups_and_missing_offs
         let mut pre_in = child.stdin.take().unwrap();
         let mut pre_out = std::io::BufReader::new(child.stdout.take().unwrap());
         let big_pad = "x".repeat(300 * 1024);
-        let pre_req = format!("{{\"id\":1,\"method\":\"ping\",\"params\":{{\"pad\":\"{big_pad}\"}}}}\n");
+        let pre_req =
+            format!("{{\"id\":1,\"method\":\"ping\",\"params\":{{\"pad\":\"{big_pad}\"}}}}\n");
         pre_in.write_all(pre_req.as_bytes()).unwrap();
         pre_in.flush().unwrap();
         let mut line = String::new();
@@ -1191,7 +1201,8 @@ fn test_large_2048_shard_read_page_oob_receipts_zero_row_groups_and_missing_offs
         let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).unwrap();
         for start in [0_i64, 10_i64, 20_i64] {
             let ids: Vec<i64> = (start..start + 10).collect();
-            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))]).unwrap();
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))])
+                .unwrap();
             writer.write(&batch).unwrap();
             writer.flush().unwrap();
         }
@@ -1225,7 +1236,12 @@ fn test_large_2048_shard_read_page_oob_receipts_zero_row_groups_and_missing_offs
     }
     for (p, sha, len, vid) in [
         (&empty_parquet, &empty_sha, empty_len, "urn:ver:empty:1"),
-        (&interior_empty_rg_parquet, &interior_sha, interior_len, "urn:ver:int0:1"),
+        (
+            &interior_empty_rg_parquet,
+            &interior_sha,
+            interior_len,
+            "urn:ver:int0:1",
+        ),
         (&no_oi_parquet, &no_oi_sha, no_oi_len, "urn:ver:nooi:1"),
     ] {
         lock_outputs.push(json!({
@@ -1257,8 +1273,13 @@ fn test_large_2048_shard_read_page_oob_receipts_zero_row_groups_and_missing_offs
         "files": lock_outputs
     });
 
-    let (mut child, mut stdin, mut stdout) =
-        spawn_test_worker(&catalog_dir, &data_dir, Some(&receipts_dir), &catalog_doc, &lock_doc);
+    let (mut child, mut stdin, mut stdout) = spawn_test_worker(
+        &catalog_dir,
+        &data_dir,
+        Some(&receipts_dir),
+        &catalog_doc,
+        &lock_doc,
+    );
 
     // 1. 2,048-shard RPC (>256 KiB JSONL line) succeeds cleanly post-init & reads bounded window.
     let many_resp = send_rpc(
@@ -1276,7 +1297,10 @@ fn test_large_2048_shard_read_page_oob_receipts_zero_row_groups_and_missing_offs
             }
         }),
     );
-    assert_eq!(many_resp["ok"], true, "2048-shard read_page failed: {many_resp}");
+    assert_eq!(
+        many_resp["ok"], true,
+        "2048-shard read_page failed: {many_resp}"
+    );
     assert_eq!(many_resp["result"]["total"], 4096);
     assert_eq!(many_resp["result"]["rowPositions"], json!([1, 2, 3, 4]));
     assert_eq!(many_resp["result"]["hasMore"], true);
@@ -1301,7 +1325,9 @@ fn test_large_2048_shard_read_page_oob_receipts_zero_row_groups_and_missing_offs
     assert_eq!(oob_resp["result"]["hasMore"], false);
     assert_eq!(oob_resp["result"]["telemetry"]["rowGroupsRead"], 0);
     assert_eq!(oob_resp["result"]["telemetry"]["rowsDecoded"], 0);
-    let rec_path = oob_resp["result"]["record"]["path"].as_str().expect("retained receipt path on OOB");
+    let rec_path = oob_resp["result"]["record"]["path"]
+        .as_str()
+        .expect("retained receipt path on OOB");
     assert!(Path::new(rec_path).is_file());
 
     // 3. Interior 0-row row group is skipped without row misalignment.
@@ -1318,7 +1344,10 @@ fn test_large_2048_shard_read_page_oob_receipts_zero_row_groups_and_missing_offs
             }
         }),
     );
-    assert_eq!(int0_resp["ok"], true, "interior 0-row RG failed: {int0_resp}");
+    assert_eq!(
+        int0_resp["ok"], true,
+        "interior 0-row RG failed: {int0_resp}"
+    );
     assert_eq!(int0_resp["result"]["total"], 10);
     assert_eq!(int0_resp["result"]["rowPositions"], json!([4, 5, 6]));
     let int_ids: Vec<&Value> = int0_resp["result"]["rows"]
@@ -1327,7 +1356,14 @@ fn test_large_2048_shard_read_page_oob_receipts_zero_row_groups_and_missing_offs
         .iter()
         .map(|r| &r["id"])
         .collect();
-    assert_eq!(int_ids, vec![&json!({"$number": "4"}), &json!({"$number": "5"}), &json!({"$number": "6"})]);
+    assert_eq!(
+        int_ids,
+        vec![
+            &json!({"$number": "4"}),
+            &json!({"$number": "5"}),
+            &json!({"$number": "6"})
+        ]
+    );
 
     // 4. Missing offset index falls back cleanly while still pruning/tracking telemetry.
     let no_oi_resp = send_rpc(
@@ -1343,8 +1379,14 @@ fn test_large_2048_shard_read_page_oob_receipts_zero_row_groups_and_missing_offs
             }
         }),
     );
-    assert_eq!(no_oi_resp["ok"], true, "missing-offset-index read failed: {no_oi_resp}");
-    assert_eq!(no_oi_resp["result"]["rowPositions"], json!([12, 13, 14, 15]));
+    assert_eq!(
+        no_oi_resp["ok"], true,
+        "missing-offset-index read failed: {no_oi_resp}"
+    );
+    assert_eq!(
+        no_oi_resp["result"]["rowPositions"],
+        json!([12, 13, 14, 15])
+    );
     assert_eq!(no_oi_resp["result"]["telemetry"]["rowGroupsRead"], 1);
     assert_eq!(no_oi_resp["result"]["telemetry"]["totalRowGroups"], 3);
 
@@ -1456,7 +1498,10 @@ fn test_multi_shard_admitted_run_query_and_bounded_run_sql_with_explain() {
     assert_eq!(rq_ok["ok"], true, "multi-shard run_query failed: {rq_ok}");
     // s1 ids >= 5: 5..10 (5 rows, sum=35); s2 ids >= 5: 5..15 (10 rows, sum=95) => n=15, total_id=130
     assert_eq!(rq_ok["result"]["rows"][0]["n"], json!({"$number": "15"}));
-    assert_eq!(rq_ok["result"]["rows"][0]["total_id"], json!({"$number": "130"}));
+    assert_eq!(
+        rq_ok["result"]["rows"][0]["total_id"],
+        json!({"$number": "130"})
+    );
 
     // 2. Partial single-shard input on multi-shard representation MUST fail!
     let rq_partial = send_rpc(
@@ -1477,7 +1522,10 @@ fn test_multi_shard_admitted_run_query_and_bounded_run_sql_with_explain() {
             }
         }),
     );
-    assert_eq!(rq_partial["ok"], false, "partial shard input must be refused");
+    assert_eq!(
+        rq_partial["ok"], false,
+        "partial shard input must be refused"
+    );
 
     // 3. run_sql with WITH + disclosed columns + EXPLAIN succeeds across multiple shards.
     let sql_ok = send_rpc(
@@ -1531,7 +1579,10 @@ fn test_multi_shard_admitted_run_query_and_bounded_run_sql_with_explain() {
             }
         }),
     );
-    assert_eq!(sql_withheld["ok"], false, "withheld column selection must fail");
+    assert_eq!(
+        sql_withheld["ok"], false,
+        "withheld column selection must fail"
+    );
 
     // 5. Mutating SQL / DDL / raw internal table reference MUST be refused!
     for (idx, bad_sql) in [
