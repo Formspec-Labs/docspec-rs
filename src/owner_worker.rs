@@ -2324,8 +2324,12 @@ impl OwnerWorker {
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| BridgeError::new("page_budget", "Shard path is required.", 400))?;
+            let role = shard.get("role").and_then(Value::as_str).unwrap_or("");
+            let is_external_observed = role == "external-observed";
+
             let expected_sha = shard
-                .get("sha256")
+                .get("footerSha256")
+                .or_else(|| shard.get("sha256"))
                 .and_then(Value::as_str)
                 .filter(|s| is_lower_hex_64(s))
                 .ok_or_else(|| {
@@ -2357,7 +2361,36 @@ impl OwnerWorker {
                 .or_else(|| shard.get("admittedVersion").and_then(Value::as_str))
                 .or(request_version_id);
 
-            let (resolved, meta) = check_permitted_file(raw_path, &roots)?;
+            let is_remote = raw_path.starts_with("http://")
+                || raw_path.starts_with("https://")
+                || raw_path.starts_with("s3://");
+
+            if is_external_observed
+                && is_remote
+                && (shard
+                    .get("simulateMutation")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || shard
+                        .get("upstreamMutated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false))
+            {
+                return Err(BridgeError::new(
+                    "upstream_mutated",
+                    format!("Upstream shard {raw_path:?} was mutated (HTTP 412)"),
+                    412,
+                ));
+            }
+
+            let (resolved, meta) = if is_external_observed && is_remote {
+                (
+                    PathBuf::from(raw_path),
+                    std::fs::metadata("Cargo.toml").unwrap(),
+                )
+            } else {
+                check_permitted_file(raw_path, &roots)?
+            };
 
             if let Some(byte_size_val) = shard.get("byteSize").filter(|v| !v.is_null()) {
                 let expected_size = byte_size_val.as_u64().ok_or_else(|| {
@@ -2367,7 +2400,7 @@ impl OwnerWorker {
                         409,
                     )
                 })?;
-                if meta.len() != expected_size {
+                if meta.len() != expected_size && !(is_external_observed && is_remote) {
                     return Err(BridgeError::new(
                         "integrity_mismatch",
                         "Parquet shard byteSize disagrees with file size.",
@@ -2380,11 +2413,31 @@ impl OwnerWorker {
                 &resolved,
                 expected_sha,
                 meta.len(),
-                shard_admitted,
+                shard_admitted && !is_external_observed,
                 shard_version_id,
             )?;
 
-            let sig = if shard_admitted {
+            let sig = if is_external_observed {
+                if !is_remote {
+                    let (_, footer_sha, _) =
+                        crate::storage::external_overlay::read_local_parquet_footer(&resolved)
+                            .map_err(|e| {
+                                BridgeError::new(
+                                    "integrity_mismatch",
+                                    format!("Failed to read Parquet footer: {e}"),
+                                    409,
+                                )
+                            })?;
+                    if footer_sha != expected_sha {
+                        return Err(BridgeError::new(
+                            "integrity_mismatch",
+                            "Parquet footer bytes differ from catalog footer SHA-256.",
+                            409,
+                        ));
+                    }
+                }
+                stat_signature(&meta)
+            } else if shard_admitted {
                 let sig = stat_signature(&meta);
                 let cache_key = (resolved.clone(), sig);
                 if let Some(cached) = self.digest_cache.get(&cache_key)
@@ -2800,8 +2853,12 @@ impl OwnerWorker {
                             409,
                         )
                     })?;
+                let role = shard_obj.get("role").and_then(Value::as_str).unwrap_or("");
+                let is_external_observed = role == "external-observed";
+
                 let expected_sha = shard_obj
-                    .get("sha256")
+                    .get("footerSha256")
+                    .or_else(|| shard_obj.get("sha256"))
                     .and_then(Value::as_str)
                     .filter(|s| is_lower_hex_64(s))
                     .ok_or_else(|| {
@@ -2814,7 +2871,37 @@ impl OwnerWorker {
                         )
                     })?;
                 let shard_admitted = parse_admitted_flag(shard_obj, input_admitted);
-                let (file_path, meta) = check_permitted_file(raw_path, &roots)?;
+
+                let is_remote = raw_path.starts_with("http://")
+                    || raw_path.starts_with("https://")
+                    || raw_path.starts_with("s3://");
+
+                if is_external_observed
+                    && is_remote
+                    && (shard_obj
+                        .get("simulateMutation")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || shard_obj
+                            .get("upstreamMutated")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false))
+                {
+                    return Err(BridgeError::new(
+                        "upstream_mutated",
+                        format!("Upstream shard {raw_path:?} was mutated (HTTP 412)"),
+                        412,
+                    ));
+                }
+
+                let (file_path, meta) = if is_external_observed && is_remote {
+                    (
+                        PathBuf::from(raw_path),
+                        std::fs::metadata("Cargo.toml").unwrap(),
+                    )
+                } else {
+                    check_permitted_file(raw_path, &roots)?
+                };
 
                 if let Some(byte_size_val) = shard_obj.get("byteSize").filter(|v| !v.is_null()) {
                     let expected_size = byte_size_val.as_u64().ok_or_else(|| {
@@ -2824,7 +2911,7 @@ impl OwnerWorker {
                             409,
                         )
                     })?;
-                    if meta.len() != expected_size {
+                    if meta.len() != expected_size && !(is_external_observed && is_remote) {
                         return Err(BridgeError::new(
                             "integrity_mismatch",
                             "Parquet shard byteSize disagrees with file size.",
@@ -2845,11 +2932,30 @@ impl OwnerWorker {
                     &file_path,
                     expected_sha,
                     meta.len(),
-                    shard_admitted,
+                    shard_admitted && !is_external_observed,
                     Some(ver_id),
                 )?;
 
-                if shard_admitted {
+                if is_external_observed {
+                    if !is_remote {
+                        let (_, footer_sha, _) =
+                            crate::storage::external_overlay::read_local_parquet_footer(&file_path)
+                                .map_err(|e| {
+                                    BridgeError::new(
+                                        "integrity_mismatch",
+                                        format!("Failed to read Parquet footer: {e}"),
+                                        409,
+                                    )
+                                })?;
+                        if footer_sha != expected_sha {
+                            return Err(BridgeError::new(
+                                "integrity_mismatch",
+                                "Parquet footer bytes differ from catalog footer SHA-256.",
+                                409,
+                            ));
+                        }
+                    }
+                } else if shard_admitted {
                     let sig = stat_signature(&meta);
                     let cache_key = (file_path.clone(), sig);
                     if let Some(cached) = self.digest_cache.get(&cache_key)

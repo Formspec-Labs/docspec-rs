@@ -104,6 +104,10 @@ required-features = ["remote"]
 name = "r2_candidate_probe"
 required-features = ["remote"]
 
+[[example]]
+name = "overlay_hardware_probes"
+required-features = ["remote"]
+
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

@@ -35,6 +35,7 @@ pub(crate) use pinned::{
 pub(crate) use pinned::{
     open_local_pin_observed, open_pin_admitted, open_snapshot, open_snapshot_with_io_admitted,
 };
+pub mod external_overlay;
 #[cfg(feature = "remote")]
 pub mod remote;
 pub(crate) mod removal;

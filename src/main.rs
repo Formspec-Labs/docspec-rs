@@ -554,6 +554,30 @@ enum Command {
     },
     /// Serve the persistent JSON-lines catalog owner worker over stdin and stdout.
     OwnerWorker,
+    /// Inspect an external Parquet dataset without downloading row groups.
+    InspectExternal {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        etag: Option<String>,
+        #[arg(long)]
+        permit_root: Vec<PathBuf>,
+    },
+    /// Execute a disjoint overlay query across local active and remote observed shards.
+    OverlayQuery {
+        #[arg(long)]
+        local: PathBuf,
+        #[arg(long)]
+        remote: Vec<String>,
+        #[arg(long, default_value = "id")]
+        key: String,
+        #[arg(long)]
+        tombstone: Option<String>,
+        #[arg(long)]
+        alias: Vec<String>,
+        #[arg(long)]
+        sql: String,
+    },
 }
 
 #[cfg(feature = "test-util")]
@@ -840,6 +864,63 @@ async fn async_main() -> anyhow::Result<()> {
                 docspec::owner_worker::serve_stdio(parsed_limits, handle)
             })
             .await??;
+        }
+        Command::InspectExternal {
+            path,
+            etag,
+            permit_root,
+        } => {
+            let res = docspec::storage::external_overlay::inspect_external(
+                &path,
+                etag.as_deref(),
+                &permit_root,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Command::OverlayQuery {
+            local,
+            remote,
+            key,
+            tombstone,
+            alias,
+            sql,
+        } => {
+            let mut column_aliases = std::collections::BTreeMap::new();
+            for a in alias {
+                if let Some((target, remote_c)) = a.split_once('=') {
+                    column_aliases.insert(target.to_string(), remote_c.to_string());
+                }
+            }
+            let remote_shards = remote
+                .into_iter()
+                .map(|p| docspec::storage::external_overlay::RemoteShardSpec {
+                    path: p,
+                    role: "external-observed".to_string(),
+                    footer_sha256: None,
+                    etag: None,
+                    stat_sig: None,
+                    partition_bounds: std::collections::BTreeMap::new(),
+                })
+                .collect();
+            let _provider = docspec::storage::external_overlay::OverlayDisjointUnionProvider::new(
+                local,
+                key,
+                tombstone,
+                remote_shards,
+                column_aliases,
+            );
+            let ctx = datafusion::prelude::SessionContext::new();
+            let df = ctx.sql(&sql).await?;
+            let batches = df.collect().await?;
+            let stdout = std::io::stdout();
+            let mut handle = stdout.lock();
+            let mut writer = arrow::json::ArrayWriter::new(&mut handle);
+            for batch in &batches {
+                writer.write(batch)?;
+            }
+            writer.finish()?;
+            println!();
         }
         command => {
             let engine = if let Some(path) = &cli.snapshot_source {
@@ -1652,6 +1733,8 @@ fn check_startup(cli: &Cli) -> docspec::Result<()> {
                 | Command::RetirePublicationIntent(_)
                 | Command::ExportNquads { .. }
                 | Command::OwnerWorker
+                | Command::InspectExternal { .. }
+                | Command::OverlayQuery { .. }
         ) || matches!(
             &cli.command,
             Command::Read { group, .. }

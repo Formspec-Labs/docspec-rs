@@ -79,6 +79,7 @@ fn subcommand_positional_flags(cmd: &str) -> &'static [&'static str] {
         "changes" => &["--before", "--after", "--output"],
         "invalidate" => &["--dataset", "--reason"],
         "verify" => &["--release"],
+        "inspect-external" => &["--path"],
         _ => &[],
     }
 }
