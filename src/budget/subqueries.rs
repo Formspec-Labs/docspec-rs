@@ -60,5 +60,6 @@ pub(super) fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.push(Arc::new(
         super::portable_aggregates::PortableRowAggregateArguments,
     ));
+    rules.push(Arc::new(super::schema_metadata::Planner));
     rules
 }

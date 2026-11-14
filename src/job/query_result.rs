@@ -148,7 +148,9 @@ pub(crate) fn encode_query_result_cell(
             let a = array
                 .as_any()
                 .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| Error::refusal("data_format", format!("downcast failed for {dtype}")))?;
+                .ok_or_else(|| {
+                    Error::refusal("data_format", format!("downcast failed for {dtype}"))
+                })?;
             Ok(Value::Bool(a.value(index)))
         }
         DataType::Int8 => {
@@ -189,7 +191,14 @@ pub(crate) fn encode_query_result_cell(
             if v.is_nan() {
                 Ok(Value::String("NaN".to_owned()))
             } else if v.is_infinite() {
-                Ok(Value::String(if v.is_sign_positive() { "Infinity" } else { "-Infinity" }.to_owned()))
+                Ok(Value::String(
+                    if v.is_sign_positive() {
+                        "Infinity"
+                    } else {
+                        "-Infinity"
+                    }
+                    .to_owned(),
+                ))
             } else if let Some(n) = serde_json::Number::from_f64(v as f64) {
                 Ok(Value::Number(n))
             } else {
@@ -202,7 +211,14 @@ pub(crate) fn encode_query_result_cell(
             if v.is_nan() {
                 Ok(Value::String("NaN".to_owned()))
             } else if v.is_infinite() {
-                Ok(Value::String(if v.is_sign_positive() { "Infinity" } else { "-Infinity" }.to_owned()))
+                Ok(Value::String(
+                    if v.is_sign_positive() {
+                        "Infinity"
+                    } else {
+                        "-Infinity"
+                    }
+                    .to_owned(),
+                ))
             } else if let Some(n) = serde_json::Number::from_f64(v as f64) {
                 Ok(Value::Number(n))
             } else {
@@ -215,7 +231,14 @@ pub(crate) fn encode_query_result_cell(
             if v.is_nan() {
                 Ok(Value::String("NaN".to_owned()))
             } else if v.is_infinite() {
-                Ok(Value::String(if v.is_sign_positive() { "Infinity" } else { "-Infinity" }.to_owned()))
+                Ok(Value::String(
+                    if v.is_sign_positive() {
+                        "Infinity"
+                    } else {
+                        "-Infinity"
+                    }
+                    .to_owned(),
+                ))
             } else if let Some(n) = serde_json::Number::from_f64(v) {
                 Ok(Value::Number(n))
             } else {
@@ -224,14 +247,20 @@ pub(crate) fn encode_query_result_cell(
         }
         DataType::Decimal128(_, scale) => {
             let a = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
-            let lex = crate::owner_worker::exact::decimal_lexeme_from_raw(&a.value(index).to_string(), *scale)
-                .map_err(|e| Error::refusal("data_format", e.to_string()))?;
+            let lex = crate::owner_worker::exact::decimal_lexeme_from_raw(
+                &a.value(index).to_string(),
+                *scale,
+            )
+            .map_err(|e| Error::refusal("data_format", e.to_string()))?;
             Ok(json!({ "$number": lex }))
         }
         DataType::Decimal256(_, scale) => {
             let a = array.as_any().downcast_ref::<Decimal256Array>().unwrap();
-            let lex = crate::owner_worker::exact::decimal_lexeme_from_raw(&a.value(index).to_string(), *scale)
-                .map_err(|e| Error::refusal("data_format", e.to_string()))?;
+            let lex = crate::owner_worker::exact::decimal_lexeme_from_raw(
+                &a.value(index).to_string(),
+                *scale,
+            )
+            .map_err(|e| Error::refusal("data_format", e.to_string()))?;
             Ok(json!({ "$number": lex }))
         }
         DataType::Utf8 => {
@@ -257,7 +286,10 @@ pub(crate) fn encode_query_result_cell(
             Ok(json!({ "type": "binary", "encoding": "base64", "value": b64 }))
         }
         DataType::FixedSizeBinary(_) => {
-            let a = array.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap();
+            let a = array
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
             let b64 = base64::engine::general_purpose::STANDARD.encode(a.value(index));
             Ok(json!({ "type": "binary", "encoding": "base64", "value": b64 }))
         }
@@ -281,20 +313,54 @@ pub(crate) fn encode_query_result_cell(
         }
         DataType::Timestamp(unit, tz) => {
             let raw = match unit {
-                TimeUnit::Second => array.as_any().downcast_ref::<TimestampSecondArray>().unwrap().value(index),
-                TimeUnit::Millisecond => array.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap().value(index),
-                TimeUnit::Microsecond => array.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(index),
-                TimeUnit::Nanosecond => array.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap().value(index),
+                TimeUnit::Second => array
+                    .as_any()
+                    .downcast_ref::<TimestampSecondArray>()
+                    .unwrap()
+                    .value(index),
+                TimeUnit::Millisecond => array
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap()
+                    .value(index),
+                TimeUnit::Microsecond => array
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .value(index),
+                TimeUnit::Nanosecond => array
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .unwrap()
+                    .value(index),
             };
-            let formatted = crate::owner_worker::exact::format_epoch_timestamp(raw, *unit, tz.as_deref())
-                .map_err(|e| Error::refusal("data_format", e.to_string()))?;
+            let formatted =
+                crate::owner_worker::exact::format_epoch_timestamp(raw, *unit, tz.as_deref())
+                    .map_err(|e| Error::refusal("data_format", e.to_string()))?;
             Ok(Value::String(formatted))
         }
         DataType::Time32(unit) => {
             let raw = match unit {
-                TimeUnit::Second => i64::from(array.as_any().downcast_ref::<Time32SecondArray>().unwrap().value(index)),
-                TimeUnit::Millisecond => i64::from(array.as_any().downcast_ref::<Time32MillisecondArray>().unwrap().value(index)),
-                _ => return Err(Error::refusal("data_format", format!("unsupported time32 unit {unit:?}"))),
+                TimeUnit::Second => i64::from(
+                    array
+                        .as_any()
+                        .downcast_ref::<Time32SecondArray>()
+                        .unwrap()
+                        .value(index),
+                ),
+                TimeUnit::Millisecond => i64::from(
+                    array
+                        .as_any()
+                        .downcast_ref::<Time32MillisecondArray>()
+                        .unwrap()
+                        .value(index),
+                ),
+                _ => {
+                    return Err(Error::refusal(
+                        "data_format",
+                        format!("unsupported time32 unit {unit:?}"),
+                    ));
+                }
             };
             let formatted = crate::owner_worker::exact::format_time_of_day(raw, *unit)
                 .map_err(|e| Error::refusal("data_format", e.to_string()))?;
@@ -302,9 +368,22 @@ pub(crate) fn encode_query_result_cell(
         }
         DataType::Time64(unit) => {
             let raw = match unit {
-                TimeUnit::Microsecond => array.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(index),
-                TimeUnit::Nanosecond => array.as_any().downcast_ref::<Time64NanosecondArray>().unwrap().value(index),
-                _ => return Err(Error::refusal("data_format", format!("unsupported time64 unit {unit:?}"))),
+                TimeUnit::Microsecond => array
+                    .as_any()
+                    .downcast_ref::<Time64MicrosecondArray>()
+                    .unwrap()
+                    .value(index),
+                TimeUnit::Nanosecond => array
+                    .as_any()
+                    .downcast_ref::<Time64NanosecondArray>()
+                    .unwrap()
+                    .value(index),
+                _ => {
+                    return Err(Error::refusal(
+                        "data_format",
+                        format!("unsupported time64 unit {unit:?}"),
+                    ));
+                }
             };
             let formatted = crate::owner_worker::exact::format_time_of_day(raw, *unit)
                 .map_err(|e| Error::refusal("data_format", e.to_string()))?;
@@ -312,10 +391,26 @@ pub(crate) fn encode_query_result_cell(
         }
         DataType::Duration(unit) => {
             let raw = match unit {
-                TimeUnit::Second => array.as_any().downcast_ref::<DurationSecondArray>().unwrap().value(index),
-                TimeUnit::Millisecond => array.as_any().downcast_ref::<DurationMillisecondArray>().unwrap().value(index),
-                TimeUnit::Microsecond => array.as_any().downcast_ref::<DurationMicrosecondArray>().unwrap().value(index),
-                TimeUnit::Nanosecond => array.as_any().downcast_ref::<DurationNanosecondArray>().unwrap().value(index),
+                TimeUnit::Second => array
+                    .as_any()
+                    .downcast_ref::<DurationSecondArray>()
+                    .unwrap()
+                    .value(index),
+                TimeUnit::Millisecond => array
+                    .as_any()
+                    .downcast_ref::<DurationMillisecondArray>()
+                    .unwrap()
+                    .value(index),
+                TimeUnit::Microsecond => array
+                    .as_any()
+                    .downcast_ref::<DurationMicrosecondArray>()
+                    .unwrap()
+                    .value(index),
+                TimeUnit::Nanosecond => array
+                    .as_any()
+                    .downcast_ref::<DurationNanosecondArray>()
+                    .unwrap()
+                    .value(index),
             };
             Ok(json!({ "$number": raw.to_string() }))
         }
@@ -419,10 +514,7 @@ pub(crate) fn encode_query_result_cell(
     }
 }
 
-pub(crate) fn encode_query_result_row(
-    batch: &RecordBatch,
-    row_idx: usize,
-) -> Result<Value> {
+pub(crate) fn encode_query_result_row(batch: &RecordBatch, row_idx: usize) -> Result<Value> {
     let schema = batch.schema();
     let fields = schema.fields();
     let mut map = Map::with_capacity(fields.len());

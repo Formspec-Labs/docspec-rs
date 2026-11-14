@@ -58,8 +58,7 @@ fn exact_decimal_parameter_0_10_and_trailing_zeros_preserve_scale_and_type() {
     let (params, lexemes) = normalize_incoming_parameters(&raw_p, &Map::new()).unwrap();
 
     let sql = "SELECT :rate, :zero, :milli, :exact_ledger, :negative, :exp_num";
-    let (rewritten, bound) =
-        prepare_sql_parameters(sql, &params, &lexemes, None, None).unwrap();
+    let (rewritten, bound) = prepare_sql_parameters(sql, &params, &lexemes, None, None).unwrap();
 
     assert!(rewritten.starts_with("SELECT "));
 
@@ -133,8 +132,7 @@ fn exact_decimal256_and_overflow_refusal() {
 
     let (params, lexemes) = normalize_incoming_parameters(&raw_p, &Map::new()).unwrap();
     let sql = "SELECT :big_dec";
-    let (_rewritten, bound) =
-        prepare_sql_parameters(sql, &params, &lexemes, None, None).unwrap();
+    let (_rewritten, bound) = prepare_sql_parameters(sql, &params, &lexemes, None, None).unwrap();
 
     let bound_map: BTreeMap<String, ScalarValue> = bound.into_iter().collect();
     match bound_map.get("_ddk_p1").unwrap() {
@@ -165,8 +163,7 @@ async fn parameter_arithmetic_in_datafusion_preserves_exact_decimal_precision() 
 
     let (params, lexemes) = normalize_incoming_parameters(&raw_p, &Map::new()).unwrap();
     let sql = "SELECT :a + :b AS sum_ab";
-    let (rewritten, bound) =
-        prepare_sql_parameters(sql, &params, &lexemes, None, None).unwrap();
+    let (rewritten, bound) = prepare_sql_parameters(sql, &params, &lexemes, None, None).unwrap();
 
     let ctx = SessionContext::new();
     let df = ctx

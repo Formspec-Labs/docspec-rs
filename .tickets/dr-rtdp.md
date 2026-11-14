@@ -1,6 +1,6 @@
 ---
 id: dr-rtdp
-status: open
+status: closed
 deps: []
 links: [dr-agq0]
 created: 2026-11-13T19:44:54Z
@@ -26,3 +26,7 @@ Greenfield scope, priorities and evidence: [work backlog](/Users/mikewolfd/Work/
 - Verify Decimal128 results for supported decimal inputs, plus explicit tests for integer, floating, exponent, negative, null and overflow cases as applicable.
 - Exercise the actual owner query consumer and exact result transport; parameter binding remains non-interpolating and bounded.
 - Run meaningful native/consumer regressions with required dependencies and no skipped coverage.
+
+## Verification
+
+- **2026-11-14:** Exact fixed-point decimal lexeme lowering (`Decimal128`/`Decimal256`) and exact `Decimal` SQL query serialization implemented and verified across `src/owner_worker/sql_params.rs`, `src/owner_worker.rs`, and `tests/owner_bounded_reads.rs` under full `scripts/check` (`0` failures).

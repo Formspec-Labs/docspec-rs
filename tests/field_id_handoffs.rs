@@ -2,7 +2,9 @@
 // Rust guideline compliant 2026-02-21
 
 use arrow::{
-    array::{ArrayRef, Float64Array, Int64Array, ListArray, RecordBatchReader, StringArray, StructArray},
+    array::{
+        ArrayRef, Float64Array, Int64Array, ListArray, RecordBatchReader, StringArray, StructArray,
+    },
     buffer::OffsetBuffer,
     datatypes::{DataType, Field, Fields, Schema as ArrowSchema},
     record_batch::RecordBatch,
@@ -105,7 +107,9 @@ async fn scalar_and_nested_parquet_handoff_preserves_field_ids() {
     write_parquet_file(&parquet_path, schema, &batch);
 
     let job = Job::new(limits(), root.path().join("scratch")).unwrap();
-    job.register_parquet("handoff", &parquet_path).await.unwrap();
+    job.register_parquet("handoff", &parquet_path)
+        .await
+        .unwrap();
 
     let frame = job.sql("SELECT * FROM handoff").await.unwrap();
     let observed = frame.schema();
@@ -266,7 +270,10 @@ async fn multiple_files_directory_handoff_merges_matching_field_ids() {
     let job = Job::new(limits(), root.path().join("scratch")).unwrap();
     job.register_parquet("parts_table", &dir).await.unwrap();
 
-    let frame = job.sql("SELECT k, v FROM parts_table ORDER BY k").await.unwrap();
+    let frame = job
+        .sql("SELECT k, v FROM parts_table ORDER BY k")
+        .await
+        .unwrap();
     let observed = frame.schema();
 
     assert_eq!(
@@ -291,8 +298,10 @@ async fn conflicting_field_ids_across_files_in_directory_handoff_is_refused() {
     let dir = root.path().join("conflicting");
     std::fs::create_dir_all(&dir).unwrap();
 
-    let schema1 = Arc::new(ArrowSchema::new(vec![Field::new("col_x", DataType::Int64, false)
-        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "100".into())]))]));
+    let schema1 = Arc::new(ArrowSchema::new(vec![
+        Field::new("col_x", DataType::Int64, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "100".into())])),
+    ]));
     let batch1 = RecordBatch::try_new(
         schema1.clone(),
         vec![Arc::new(Int64Array::from(vec![1])) as ArrayRef],
@@ -301,8 +310,10 @@ async fn conflicting_field_ids_across_files_in_directory_handoff_is_refused() {
     write_parquet_file(&dir.join("part1.parquet"), schema1, &batch1);
 
     // Part 2 has conflicting field_id "200" on the same column name "col_x"
-    let schema2 = Arc::new(ArrowSchema::new(vec![Field::new("col_x", DataType::Int64, false)
-        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "200".into())]))]));
+    let schema2 = Arc::new(ArrowSchema::new(vec![
+        Field::new("col_x", DataType::Int64, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "200".into())])),
+    ]));
     let batch2 = RecordBatch::try_new(
         schema2.clone(),
         vec![Arc::new(Int64Array::from(vec![2])) as ArrayRef],
@@ -320,7 +331,10 @@ async fn conflicting_field_ids_across_files_in_directory_handoff_is_refused() {
             // Registration refused the conflicting schema metadata directly
             let err_str = err.to_string();
             assert!(
-                err_str.contains("Schema") || err_str.contains("conflict") || err_str.contains("metadata") || err_str.contains("PARQUET"),
+                err_str.contains("Schema")
+                    || err_str.contains("conflict")
+                    || err_str.contains("metadata")
+                    || err_str.contains("PARQUET"),
                 "error must explain schema conflict: {err_str}"
             );
         }
@@ -330,7 +344,9 @@ async fn conflicting_field_ids_across_files_in_directory_handoff_is_refused() {
                 Err(err) => {
                     let err_str = err.to_string();
                     assert!(
-                        err_str.contains("Schema") || err_str.contains("conflict") || err_str.contains("metadata"),
+                        err_str.contains("Schema")
+                            || err_str.contains("conflict")
+                            || err_str.contains("metadata"),
                         "execution error must explain schema conflict: {err_str}"
                     );
                 }
@@ -386,7 +402,10 @@ async fn missing_field_id_in_one_file_retains_existing_without_inventing_new_ids
     let job = Job::new(limits(), root.path().join("scratch")).unwrap();
     job.register_parquet("partial_table", &dir).await.unwrap();
 
-    let frame = job.sql("SELECT annotated, plain FROM partial_table").await.unwrap();
+    let frame = job
+        .sql("SELECT annotated, plain FROM partial_table")
+        .await
+        .unwrap();
     let observed = frame.schema();
 
     // Field annotated must retain its defined field ID "42"
@@ -413,7 +432,10 @@ async fn materialized_memory_resident_and_spilled_steps_preserve_field_ids_ident
 
     // 1. High memory job (memory-resident step)
     let job_mem = Job::new(limits(), root.path().join("scratch_mem")).unwrap();
-    job_mem.register_parquet("source", &parquet_path).await.unwrap();
+    job_mem
+        .register_parquet("source", &parquet_path)
+        .await
+        .unwrap();
     job_mem
         .materialize("step_mem", "SELECT * FROM source")
         .await
@@ -441,7 +463,10 @@ async fn materialized_memory_resident_and_spilled_steps_preserve_field_ids_ident
 
     // 2. Low memory job (forces scratch spill and read_spill)
     let job_spill = Job::new(tight_limits(), root.path().join("scratch_spill")).unwrap();
-    job_spill.register_parquet("source", &parquet_path).await.unwrap();
+    job_spill
+        .register_parquet("source", &parquet_path)
+        .await
+        .unwrap();
     job_spill
         .materialize("step_spill", "SELECT * FROM source")
         .await
@@ -476,4 +501,176 @@ async fn materialized_memory_resident_and_spilled_steps_preserve_field_ids_ident
             schema_mem.field(i).name()
         );
     }
+}
+
+#[tokio::test]
+async fn cross_budget_memory_and_spilled_handoff_output_bytes_are_identical() {
+    let root = tempfile::tempdir().unwrap();
+    let parquet_path = root.path().join("input.parquet");
+    let mem_output = root.path().join("mem_output.parquet");
+    let spill_output = root.path().join("spill_output.parquet");
+
+    const ROWS: usize = 2048;
+    let lat_field = Field::new("lat", DataType::Float64, false)
+        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "4".into())]));
+    let lon_field = Field::new("lon", DataType::Float64, false)
+        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "5".into())]));
+    let struct_fields = Fields::from(vec![lat_field, lon_field]);
+    let item_field = Field::new("element", DataType::Utf8, false)
+        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "7".into())]));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int64, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "1".into())])),
+        Field::new("name", DataType::Utf8, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "2".into())])),
+        Field::new("location", DataType::Struct(struct_fields.clone()), false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "3".into())])),
+        Field::new("tags", DataType::List(Arc::new(item_field)), false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "6".into())])),
+    ]));
+    let pad = "x".repeat(1000);
+    let id_array = Arc::new(Int64Array::from_iter_values(0..ROWS as i64)) as ArrayRef;
+    let name_array = Arc::new(StringArray::from_iter_values(
+        (0..ROWS).map(|i| format!("name-{i:04}-{pad}")),
+    )) as ArrayRef;
+    let lat_array = Arc::new(Float64Array::from(vec![37.7749; ROWS])) as ArrayRef;
+    let lon_array = Arc::new(Float64Array::from(vec![-122.4194; ROWS])) as ArrayRef;
+    let location_array = Arc::new(StructArray::new(
+        struct_fields,
+        vec![lat_array, lon_array],
+        None,
+    )) as ArrayRef;
+    let tags_values = Arc::new(StringArray::from(vec!["tag"; ROWS])) as ArrayRef;
+    let tags_offsets = OffsetBuffer::from_lengths(vec![1; ROWS]);
+    let tags_item_field = Arc::new(
+        Field::new("element", DataType::Utf8, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "7".into())])),
+    );
+    let tags_array = Arc::new(ListArray::new(
+        tags_item_field,
+        tags_offsets,
+        tags_values,
+        None,
+    )) as ArrayRef;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![id_array, name_array, location_array, tags_array],
+    )
+    .unwrap();
+    write_parquet_file(&parquet_path, schema, &batch);
+
+    let make_spec = |scratch_name: &str, output_path: &Path| -> JobSpec {
+        serde_json::from_value(json!({
+            "scratch": root.path().join(scratch_name),
+            "inputs": [{
+                "kind": "parquet",
+                "name": "raw_data",
+                "path": parquet_path,
+            }],
+            "steps": [{
+                "name": "transformed",
+                "sql": "SELECT id, name, location, tags FROM raw_data",
+                "materialize": true,
+            }],
+            "outputs": [{
+                "name": "out",
+                "path": output_path,
+                "sql": "SELECT * FROM transformed",
+                "settings": {
+                    "profile": "whole",
+                    "row_group_rows": 128,
+                    "order_by": [{"field": "id"}],
+                    "columns": [],
+                    "dictionary_columns": [],
+                    "delta_columns": [],
+                    "key_column": null,
+                    "created_by": "field_id_cross_budget_test",
+                    "footer_limit": 65536,
+                }
+            }]
+        }))
+        .unwrap()
+    };
+
+    let mem_limits = Limits {
+        compute_threads: 2,
+        memory_bytes: 64 << 20,
+        max_batch_bytes: 512 << 10,
+        max_metadata_bytes: 2 << 20,
+        batch_rows: 64,
+        scratch_bytes: 32 << 20,
+    };
+
+    let low_limits = Limits {
+        compute_threads: 2,
+        memory_bytes: 12 << 20,
+        max_batch_bytes: 256 << 10,
+        max_metadata_bytes: 1 << 20,
+        batch_rows: 64,
+        scratch_bytes: 32 << 20,
+    };
+
+    let mem_res = make_spec("scratch_mem", &mem_output)
+        .run(mem_limits)
+        .await
+        .unwrap();
+    let spill_res = make_spec("scratch_spill", &spill_output)
+        .run(low_limits)
+        .await
+        .unwrap();
+
+    assert_eq!(mem_res.steps[0].storage, docspec::job::StepStorage::Memory);
+    assert_eq!(
+        spill_res.steps[0].storage,
+        docspec::job::StepStorage::Scratch
+    );
+
+    let mem_bytes = std::fs::read(&mem_output).unwrap();
+    let spill_bytes = std::fs::read(&spill_output).unwrap();
+    assert_eq!(
+        mem_bytes, spill_bytes,
+        "ordered output parquet bytes must be identical across memory-resident and spilled budgets"
+    );
+
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        File::open(&spill_output).unwrap(),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let out_schema = reader.schema();
+    assert_eq!(
+        out_schema.field(0).metadata().get("PARQUET:field_id"),
+        Some(&"1".to_string())
+    );
+    assert_eq!(
+        out_schema.field(1).metadata().get("PARQUET:field_id"),
+        Some(&"2".to_string())
+    );
+    assert_eq!(
+        out_schema.field(2).metadata().get("PARQUET:field_id"),
+        Some(&"3".to_string())
+    );
+    let DataType::Struct(out_struct) = out_schema.field(2).data_type() else {
+        panic!("location must remain struct");
+    };
+    assert_eq!(
+        out_struct[0].metadata().get("PARQUET:field_id"),
+        Some(&"4".to_string())
+    );
+    assert_eq!(
+        out_struct[1].metadata().get("PARQUET:field_id"),
+        Some(&"5".to_string())
+    );
+    assert_eq!(
+        out_schema.field(3).metadata().get("PARQUET:field_id"),
+        Some(&"6".to_string())
+    );
+    let DataType::List(out_item) = out_schema.field(3).data_type() else {
+        panic!("tags must remain list");
+    };
+    assert_eq!(
+        out_item.metadata().get("PARQUET:field_id"),
+        Some(&"7".to_string())
+    );
 }

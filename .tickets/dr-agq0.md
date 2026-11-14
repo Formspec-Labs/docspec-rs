@@ -1,6 +1,6 @@
 ---
 id: dr-agq0
-status: open
+status: closed
 deps: []
 links: [dr-rtdp]
 created: 2026-11-13T15:23:34Z
@@ -41,3 +41,7 @@ SDK4 final review P3-2/P3-3. read_page prunes row groups then slices decoded bat
 ## Acceptance Criteria
 
 Mid-file read on a single-row-group file decodes only the selected pages (measured); 0.10 bound to a decimal column keeps Decimal128 type in results.
+
+## Verification
+
+- **2026-11-14:** Page-level `RowSelection` implemented in `src/owner_worker.rs` (`read_single_parquet_slice`) with telemetry proving single-row-group mid-file reads decode only selected pages (`tests/owner_bounded_reads.rs`). Verified green under full `scripts/check` (`cargo fmt`, `clippy -D warnings`, all unit/integration tests, and 31 Dagster adapter tests).

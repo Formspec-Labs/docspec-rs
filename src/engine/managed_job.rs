@@ -1083,13 +1083,19 @@ fn read_artifact_sized(
     })
 }
 
-pub(crate) fn witness_bytes(witness: &JobArtifactWitness, budget: &Budget) -> Result<Held<Vec<u8>>> {
+pub(crate) fn witness_bytes(
+    witness: &JobArtifactWitness,
+    budget: &Budget,
+) -> Result<Held<Vec<u8>>> {
     let size = usize::try_from(witness.reference.bytes).map_err(|_| capacity())?;
     if size > budget.limits.max_metadata_bytes {
         return Err(capacity());
     }
     if witness.bytes_base64.is_empty() {
-        let Held { value: bytes, _memory } = execution::read_retained(&witness.reference, budget)?;
+        let Held {
+            value: bytes,
+            _memory,
+        } = execution::read_retained(&witness.reference, budget)?;
         if bytes.len() != size
             || sha256(&bytes) != witness.sha256
             || blake3::hash(&bytes).to_hex().as_str() != witness.reference.digest

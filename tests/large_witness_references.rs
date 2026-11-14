@@ -143,7 +143,10 @@ async fn tampered_sha256_digest_is_rejected() {
     witness.sha256 = "0000000000000000000000000000000000000000000000000000000000000000".into();
 
     let result = engine.read_job_witness(&witness).await;
-    assert!(result.is_err(), "read_job_witness must reject tampered sha256");
+    assert!(
+        result.is_err(),
+        "read_job_witness must reject tampered sha256"
+    );
 }
 
 #[tokio::test]
@@ -169,10 +172,14 @@ async fn tampered_blake3_digest_is_rejected() {
     };
 
     // Corrupt BLAKE3 digest
-    witness.reference.digest = "0000000000000000000000000000000000000000000000000000000000000000".into();
+    witness.reference.digest =
+        "0000000000000000000000000000000000000000000000000000000000000000".into();
 
     let result = engine.read_job_witness(&witness).await;
-    assert!(result.is_err(), "read_job_witness must reject tampered blake3");
+    assert!(
+        result.is_err(),
+        "read_job_witness must reject tampered blake3"
+    );
 }
 
 #[tokio::test]
@@ -201,7 +208,10 @@ async fn tampered_file_content_is_rejected() {
     std::fs::write(&artifact_path, b"tampered data bytes!").unwrap();
 
     let result = engine.read_job_witness(&witness).await;
-    assert!(result.is_err(), "read_job_witness must reject modified file contents");
+    assert!(
+        result.is_err(),
+        "read_job_witness must reject modified file contents"
+    );
 }
 
 #[tokio::test]
@@ -214,7 +224,11 @@ async fn missing_retained_object_file_returns_error() {
     let witness = JobArtifactWitness {
         reference: ObjectRef {
             owner: Id::new("test-owner").unwrap(),
-            path: root.path().join("nonexistent_file.bin").to_string_lossy().into_owned(),
+            path: root
+                .path()
+                .join("nonexistent_file.bin")
+                .to_string_lossy()
+                .into_owned(),
             digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
             bytes: 100,
         },
@@ -223,7 +237,10 @@ async fn missing_retained_object_file_returns_error() {
     };
 
     let result = engine.read_job_witness(&witness).await;
-    assert!(result.is_err(), "read_job_witness must error on missing file");
+    assert!(
+        result.is_err(),
+        "read_job_witness must error on missing file"
+    );
 }
 
 #[tokio::test]

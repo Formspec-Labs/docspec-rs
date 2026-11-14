@@ -54,9 +54,7 @@ fn write_test_parquet(
 
     let ids: Vec<i64> = (0..row_count as i64).collect();
     let labels: Vec<String> = (0..row_count).map(|i| format!("row-{i:06}")).collect();
-    let amounts: Vec<i128> = (0..row_count as i128)
-        .map(|i| i * 10000 + 5000)
-        .collect();
+    let amounts: Vec<i128> = (0..row_count as i128).map(|i| i * 10000 + 5000).collect();
 
     let batch = RecordBatch::try_new(
         schema.clone(),
@@ -104,14 +102,16 @@ fn spawn_test_worker(
     let catalog_sha = sha256_hex(&catalog_bytes);
 
     let mut lock_doc_obj = lock_doc.clone();
-    if let Some(files) = lock_doc_obj.get_mut("files").and_then(Value::as_array_mut) {
-        if !files.iter().any(|e| e.get("role").and_then(Value::as_str) == Some("catalog")) {
-            files.push(json!({
-                "path": "catalog.ddk.json",
-                "role": "catalog",
-                "sha256": catalog_sha,
-            }));
-        }
+    if let Some(files) = lock_doc_obj.get_mut("files").and_then(Value::as_array_mut)
+        && !files
+            .iter()
+            .any(|e| e.get("role").and_then(Value::as_str) == Some("catalog"))
+    {
+        files.push(json!({
+            "path": "catalog.ddk.json",
+            "role": "catalog",
+            "sha256": catalog_sha,
+        }));
     }
 
     let lock_path = catalog_dir.join("catalog.lock.json");
@@ -344,10 +344,7 @@ fn test_owner_row_group_pruning_and_boundary_spans() {
     assert_eq!(page1["result"]["telemetry"]["totalRowGroups"], 5);
     assert_eq!(page1["result"]["telemetry"]["rowsDecoded"], 20);
     assert_eq!(page1["result"]["rows"].as_array().unwrap().len(), 20);
-    assert_eq!(
-        page1["result"]["rowPositions"].as_array().unwrap()[0],
-        2400
-    );
+    assert_eq!(page1["result"]["rowPositions"].as_array().unwrap()[0], 2400);
     assert_eq!(
         page1["result"]["rowPositions"].as_array().unwrap()[19],
         2419
@@ -380,10 +377,7 @@ fn test_owner_row_group_pruning_and_boundary_spans() {
     assert_eq!(page2["result"]["telemetry"]["rowsDecoded"], 20);
     let rows2 = page2["result"]["rows"].as_array().unwrap();
     assert_eq!(rows2.len(), 20);
-    assert_eq!(
-        page2["result"]["rowPositions"].as_array().unwrap()[0],
-        1990
-    );
+    assert_eq!(page2["result"]["rowPositions"].as_array().unwrap()[0], 1990);
     assert_eq!(
         page2["result"]["rowPositions"].as_array().unwrap()[19],
         2009
@@ -771,7 +765,10 @@ fn test_owner_read_page_receipt_retention() {
     assert_eq!(page_resp["ok"], true);
     let res = &page_resp["result"];
     let record = &res["record"];
-    assert!(record.is_object(), "record must be present when retainReceiptsDir is configured");
+    assert!(
+        record.is_object(),
+        "record must be present when retainReceiptsDir is configured"
+    );
     let receipt_path_str = record["path"].as_str().unwrap();
     let receipt_sha_str = record["sha256"].as_str().unwrap();
 

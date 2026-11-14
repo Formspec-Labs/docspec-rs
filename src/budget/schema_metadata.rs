@@ -18,7 +18,7 @@ use datafusion::{
         logical_plan::{Extension, Union, UserDefinedLogicalNode, UserDefinedLogicalNodeCore},
         physical_planning_context::PhysicalPlanningContext,
     },
-    optimizer::analyzer::AnalyzerRule,
+    optimizer::{OptimizerConfig, OptimizerRule, analyzer::AnalyzerRule},
     physical_expr::{PhysicalSortExpr, expressions::Column},
     physical_plan::{
         ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
@@ -152,6 +152,22 @@ impl AnalyzerRule for Planner {
     }
     fn analyze(&self, plan: LogicalPlan, _options: &ConfigOptions) -> Result<LogicalPlan> {
         normalize(plan, false)
+    }
+}
+
+impl OptimizerRule for Planner {
+    fn name(&self) -> &str {
+        "schema_metadata"
+    }
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        plan.rewrite_with_subqueries(&mut Reconcile {
+            wrap: false,
+            input_schemas: Vec::new(),
+        })
     }
 }
 
@@ -534,5 +550,32 @@ mod tests {
         ] {
             assert!(MetadataExec::new(input.clone(), Arc::new(Schema::new(vec![field]))).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn optimized_union_after_cast_simplification_matches_executed_metadata() {
+        let context = crate::budget::Budget::new(crate::budget::Limits::default())
+            .unwrap()
+            .context();
+        let (left, _) = batch(Some(7), "left");
+        context.register_batch("left_input", left).unwrap();
+        let frame = context
+            .sql(
+                "SELECT arrow_cast(x, 'Utf8') AS label FROM left_input \
+                 UNION ALL SELECT arrow_cast('lit', 'LargeUtf8') AS label",
+            )
+            .await
+            .unwrap();
+        let (state, plan) = frame.clone().into_parts();
+        let optimized = state.optimize(&plan).unwrap().schema().as_arrow().clone();
+        let actual = frame.execute_stream().await.unwrap().schema();
+        assert_eq!(optimized, *actual);
+        assert_eq!(
+            actual.field(0).metadata(),
+            &HashMap::from([
+                ("common".into(), "unit".into()),
+                ("origin".into(), "left".into())
+            ])
+        );
     }
 }

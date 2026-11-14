@@ -43,3 +43,7 @@ Full item-to-owner mapping and preserved pre-update records: [ticket update repo
 **2026-11-12T01:18:00Z**
 
 Managed-job step reopen field-ID preservation (`Job::reopen_retained` setting `execution.parquet.skip_metadata = false` and declaring managed SQL steps from `plan::declared_schema`) landed on `dx/one-line` at `8db7ebb` (`ct-exlx`, Stage 1a: 28/28 CT fixture exports byte-identical between plain and managed jobs). Keep `def-9ise` open for `JobInput::Parquet` external input handoffs (`Job::register_parquet`) and the cross-budget byte-identity question.
+
+**2026-11-14T14:22:00Z**
+
+Native `Job::register_parquet` (`skip_metadata(false)`), `read_spill` (`skip_metadata = false`), post-simplification `OptimizerRule for schema_metadata::Planner` metadata reconciliation, and integration tests (`tests/field_id_handoffs.rs` including `cross_budget_memory_and_spilled_handoff_output_bytes_are_identical`, conflicting-ID refusal, missing-ID retention, and `tests/job_preparation.rs`) landed and passed full `scripts/check`. Keep `def-9ise` open solely for offline CT 50-body phased qualification (outside `congressional-tech` hands-off boundary here).

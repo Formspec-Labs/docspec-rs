@@ -148,7 +148,10 @@ async fn multiple_scalar_counter_schemas_match_optimized_native_report_ipc_witho
         .as_arrow()
         .clone();
     let union_actual = union_frame.execute_stream().await.unwrap().schema();
-    let union_expected = Schema::new(vec![Field::new("label", DataType::LargeUtf8, false)]);
+    let union_expected = Schema::new(vec![
+        Field::new("label", DataType::LargeUtf8, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "2".into())])),
+    ]);
     assert_ne!(
         union_unoptimized, union_expected,
         "the independent fixture must distinguish pre-optimization inference"

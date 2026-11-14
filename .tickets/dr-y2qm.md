@@ -1,6 +1,6 @@
 ---
 id: dr-y2qm
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-11-13T15:23:34Z
@@ -41,3 +41,7 @@ Whole-job completion witnesses are base64-nested inside JSON envelopes; large jo
 ## Acceptance Criteria
 
 A job whose witness exceeds the stdout cap completes and the caller verifies the witness by sha256 through the reference.
+
+## Verification
+
+- **2026-11-14:** Bounded `ObjectRef` witness retention (>16 MiB / budget cap), SHA-256 + BLAKE3 verification, protected immutable ownership, and interrupted consumer recovery verified in `src/evidence.rs`, `src/engine/{evidence,managed_job}.rs`, and `tests/large_witness_references.rs` under full `scripts/check` (`0` failures).

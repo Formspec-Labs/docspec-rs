@@ -164,10 +164,7 @@ pub fn normalize_incoming_parameters(
         }
         match param_val {
             Value::Number(n) => {
-                let raw_f = s
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite());
+                let raw_f = s.parse::<f64>().ok().filter(|f| f.is_finite());
                 let param_f = n.as_f64().filter(|f| f.is_finite());
                 let consistent = match (raw_f, param_f) {
                     (Some(rf), Some(pf)) => {
@@ -555,15 +552,16 @@ fn parameter_scalar_value(
                     ));
                 }
                 let digits_str = format!("{int_part}{frac_part}");
-                if precision <= 38 && scale <= 38 {
-                    if let Ok(mag) = digits_str.parse::<i128>() {
-                        let signed = if neg && mag != 0 { -mag } else { mag };
-                        return Ok(ScalarValue::Decimal128(
-                            Some(signed),
-                            precision as u8,
-                            scale as i8,
-                        ));
-                    }
+                if precision <= 38
+                    && scale <= 38
+                    && let Ok(mag) = digits_str.parse::<i128>()
+                {
+                    let signed = if neg && mag != 0 { -mag } else { mag };
+                    return Ok(ScalarValue::Decimal128(
+                        Some(signed),
+                        precision as u8,
+                        scale as i8,
+                    ));
                 }
                 let mag = arrow::datatypes::i256::from_string(&digits_str).ok_or_else(|| {
                     BridgeError::new(
@@ -1094,8 +1092,12 @@ mod tests {
         // 12345.6700 has scale=4, precision=9
         assert_eq!(bound[4].1, ScalarValue::Decimal128(Some(123456700), 9, 4));
         // 50-digit decimal binds as Decimal256(50, 10)
-        let expected_i256 = i256::from_string("12345678901234567890123456789012345678901234567890").unwrap();
-        assert_eq!(bound[5].1, ScalarValue::Decimal256(Some(expected_i256), 50, 10));
+        let expected_i256 =
+            i256::from_string("12345678901234567890123456789012345678901234567890").unwrap();
+        assert_eq!(
+            bound[5].1,
+            ScalarValue::Decimal256(Some(expected_i256), 50, 10)
+        );
         // Exponent number binds as Float64
         assert_eq!(bound[6].1, ScalarValue::Float64(Some(0.0015)));
         // Null binds as ScalarValue::Null
