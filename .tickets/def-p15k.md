@@ -1,6 +1,6 @@
 ---
 id: def-p15k
-status: in_progress
+status: open
 deps: []
 links: []
 created: 2026-10-27T04:40:15Z
@@ -29,3 +29,8 @@ Build-profile contract 97b86f6 and binding df52da3 qualify locally: the full loc
 **2026-10-30T20:17:52Z**
 
 All local M1 probe contracts and uncapped R2 file-size layout changes (b368968 / 0167510) are on main. Remains in_progress solely for owner-gated live Basin/R2 probe execution.
+
+**2026-11-14T12:35:00Z**
+
+Reconciliation: Status reconciled from in_progress to open. All local M1 probe implementation, build profile contracts, and layout changes are complete on main (90c1fa0, 612e201, b368968, 0167510, eb40c54). Execution on live Basin/R2 remains owner-gated.
+

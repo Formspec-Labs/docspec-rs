@@ -1,6 +1,6 @@
 ---
 id: dec-aiq8
-status: in_progress
+status: closed
 deps: []
 links: []
 created: 2026-10-28T02:34:42Z
@@ -32,3 +32,19 @@ Concrete retained upstream route: apache/datafusion PR21882 SpillFile/TempFileFa
 **2026-10-28T04:39:42Z**
 
 Run4 route decision: no common pre-write extension exists in locked DataFusion53.1.0. DiskManager::create_tmp_file returns concrete RefCountedTempFile; native IPC opens its path directly in physical-plan/src/spill/in_progress_spill_file.rs:75-93 and updates usage only after schema/header, batch and footer writes. update_disk_usage at execution/src/disk_manager.rs:401-430 subtracts old then adds new usage and checks afterward. A pool-derived remaining-disk guarantee cannot fit unchanged settings: native pool is7GiB for configured14GiB process memory versus3GiB full-narrow scratch (audit6GiB); one live admitted allocation can exceed all remaining scratch, and retained spill output is not bounded by current pool occupancy. Required dependency is a compatible backport of PR21882 SpillFile/SpillWriter/TempFileFactory plus pre-write shared reservation and I/O-failure rollback, or Iceberg-compatible upgrade containing those APIs. iceberg-datafusion0.10.1 pins DF53.1/Parquet58, so DF55 is not a drop-in direct dependency bump. Keep ticket OPEN; no permission decision is needed or requested. Existing custom scratch mutex cannot guard native path writers.
+
+**2026-11-14T12:50:00Z**
+
+Reconciliation: Status closed. All acceptance criteria are satisfied on main (46fe5bd / 98a2d54). The blocking dependency on upstream DataFusion pre-write spill reservation and cleanup was resolved by upgrading to DataFusion 55.2 and arrow/parquet 59 (commit fcb5bf2ed1249830965a8dfe1776e3a42f4d4073), where DataFusion's SpillFile writer charges the shared scratch limit and refuses a write before physical I/O occurs, refunding the refused charge. The focused scratch tests pass cleanly:
+- `budget::tests::scratch_writers_share_remaining_capacity ... ok`
+- `budget::tests::scratch_writes_refuse_before_effect_and_reuse_capacity_after_drop ... ok`
+- `budget::tests::native_spill_overrun_is_refused_without_a_phantom_charge ... ok`
+- `job::materialized::tests::scratch_batches_do_not_reacquire_retained_memory ... ok`
+- `engine::worker::tests::cold_reopen_reclaims_private_scratch_aliases_after_process_death ... ok`
+- `engine::managed_job::tests::s3_source::compacted_donor_superseded_files_do_not_exhaust_receiver_scratch_budget ... ok`
+- `engine::remote_startup_tests::fair_spill_pool_512mb_stress_test_completes_and_cleans_scratch ... ok`
+- `sql_jobs::released_names_keep_existing_frames_and_free_scratch_at_last_use ... ok`
+- `sql_jobs::scratch_quota_is_shared_and_files_live_as_long_as_frames ... ok`
+- `sql_job_cli::invalid_names_refuse_before_opening_inputs_or_scratch ... ok`
+- `job_preparation::all_named_exports_and_reports_are_inferred_with_no_payload_or_scratch ... ok`
+

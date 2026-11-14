@@ -1,6 +1,6 @@
 ---
 id: def-h6g9
-status: in_progress
+status: open
 deps: []
 links: []
 created: 2026-10-28T00:25:07Z
@@ -26,3 +26,8 @@ Final code gate passes with isolated process-memory test registered as explicit 
 **2026-10-28T12:07:40Z**
 
 Run4 view hardening: measured raw caption width averages463/max593bytes versus670MB sort reservation. Candidate unused StringView backing, not allocation attribution. Contract0702c9c predates behavior; seven alignment tests now PASS including retained admission, null headers, and >2GiB logical sharing. Add native pre-sort reproduction before qualifying operator seam. Existing historical wide-memory done-when remains open.
+
+**2026-11-14T12:35:00Z**
+
+Reconciliation: Status reconciled from in_progress to open. Wide 24GB reproduction remains explicitly owner-deferred until the first E2 release; narrow 14GiB audit and isolated view memory bounds passed (commits 385c4c6, 3b46a67, 22e44ef). Ticket is not actively running.
+
