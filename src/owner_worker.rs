@@ -5,8 +5,8 @@
 //! in-process DataFusion SQL recipe queries (`run_query`) in `ddk-exact-json-v1`
 //! format without external Python or DuckDB processes.
 
-mod exact;
-mod sql_params;
+pub mod exact;
+pub mod sql_params;
 
 use crate::budget::{Budget, Limits};
 use arrow::datatypes::SchemaRef;

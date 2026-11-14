@@ -20,8 +20,8 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
-pub(super) const MAX_EXACT_NODES: usize = 300_000;
-pub(super) const MAX_EXACT_DEPTH: usize = 48;
+pub(crate) const MAX_EXACT_NODES: usize = 300_000;
+pub(crate) const MAX_EXACT_DEPTH: usize = 48;
 pub(super) const MAX_EXACT_STRING_BYTES: usize = 1_000_000;
 pub(super) const MAX_EXACT_PAGE_BYTES: usize = 16 << 20;
 pub(super) const MAX_EXACT_NUMBER_LEN: usize = 1024;
@@ -29,14 +29,14 @@ const NODE_OVERHEAD_BYTES: usize = 32;
 
 /// Structured protocol error mapped to `{ code, message, status }` on stdout.
 #[derive(Debug, Clone)]
-pub(super) struct BridgeError {
+pub struct BridgeError {
     pub code: &'static str,
     pub message: String,
     pub status: u16,
 }
 
 impl BridgeError {
-    pub(super) fn new(code: &'static str, message: impl Into<String>, status: u16) -> Self {
+    pub fn new(code: &'static str, message: impl Into<String>, status: u16) -> Self {
         Self {
             code,
             message: message.into(),
@@ -238,7 +238,7 @@ fn exact_number(lexeme: String, budget: &mut ExactBudget) -> Result<Value, Bridg
 
 /// Formats an unscaled integer string and Arrow Decimal `scale` into the exact
 /// fixed-point or scientific lexeme produced by `docspec-owner-bridge.py:_decimal_lexeme`.
-pub(super) fn decimal_lexeme_from_raw(
+pub(crate) fn decimal_lexeme_from_raw(
     raw_unscaled: &str,
     scale: i8,
 ) -> Result<String, BridgeError> {
@@ -345,7 +345,7 @@ fn float_lexeme_f64(value: f64) -> Result<String, BridgeError> {
 
 /// Howard Hinnant's civil-from-days proleptic Gregorian calendar conversion.
 /// Input `days` is days since `1970-01-01`.
-fn civil_from_days(days: i64) -> Result<(i32, u32, u32), BridgeError> {
+pub(crate) fn civil_from_days(days: i64) -> Result<(i32, u32, u32), BridgeError> {
     let z = days.checked_add(719_468).ok_or_else(|| {
         BridgeError::new(
             "owner_unsupported_type",
@@ -400,7 +400,7 @@ fn format_fraction(rem: i64, digits: usize) -> String {
     }
 }
 
-pub(super) fn format_epoch_timestamp(
+pub(crate) fn format_epoch_timestamp(
     raw: i64,
     unit: TimeUnit,
     tz: Option<&str>,
@@ -434,7 +434,7 @@ pub(super) fn format_epoch_timestamp(
     ))
 }
 
-pub(super) fn format_time_of_day(raw: i64, unit: TimeUnit) -> Result<String, BridgeError> {
+pub(crate) fn format_time_of_day(raw: i64, unit: TimeUnit) -> Result<String, BridgeError> {
     let (scale, digits) = unit_scale_and_digits(unit);
     let day_ticks = 86_400_i64.saturating_mul(scale);
     if raw < 0 || raw >= day_ticks {
@@ -527,7 +527,7 @@ fn downcast_err(data_type: &DataType) -> BridgeError {
     )
 }
 
-fn unwrap_dictionary(
+pub(crate) fn unwrap_dictionary(
     mut array: &dyn Array,
     mut index: usize,
 ) -> Result<Option<(&dyn Array, usize)>, BridgeError> {
@@ -658,24 +658,60 @@ pub(super) fn encode_array_value(
                 .as_any()
                 .downcast_ref::<Float16Array>()
                 .ok_or_else(|| downcast_err(dtype))?;
-            let lex = float_lexeme_f32(a.value(index).to_f32())?;
-            exact_number(lex, budget)
+            let v = a.value(index).to_f32();
+            if v.is_nan() {
+                encode_string("NaN", budget)
+            } else if v.is_infinite() {
+                let s = if v.is_sign_positive() {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                };
+                encode_string(s, budget)
+            } else {
+                let lex = float_lexeme_f32(v)?;
+                exact_number(lex, budget)
+            }
         }
         DataType::Float32 => {
             let a = array
                 .as_any()
                 .downcast_ref::<Float32Array>()
                 .ok_or_else(|| downcast_err(dtype))?;
-            let lex = float_lexeme_f32(a.value(index))?;
-            exact_number(lex, budget)
+            let v = a.value(index);
+            if v.is_nan() {
+                encode_string("NaN", budget)
+            } else if v.is_infinite() {
+                let s = if v.is_sign_positive() {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                };
+                encode_string(s, budget)
+            } else {
+                let lex = float_lexeme_f32(v)?;
+                exact_number(lex, budget)
+            }
         }
         DataType::Float64 => {
             let a = array
                 .as_any()
                 .downcast_ref::<Float64Array>()
                 .ok_or_else(|| downcast_err(dtype))?;
-            let lex = float_lexeme_f64(a.value(index))?;
-            exact_number(lex, budget)
+            let v = a.value(index);
+            if v.is_nan() {
+                encode_string("NaN", budget)
+            } else if v.is_infinite() {
+                let s = if v.is_sign_positive() {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                };
+                encode_string(s, budget)
+            } else {
+                let lex = float_lexeme_f64(v)?;
+                exact_number(lex, budget)
+            }
         }
         DataType::Utf8 => {
             let a = array

@@ -130,11 +130,11 @@ fn values_equal_for_schema(actual: &Value, actual_lex: Option<&str>, expected: &
 }
 
 /// Normalized parameter map paired with exact raw numeric lexemes.
-pub(super) type NormalizedParameters = (BTreeMap<String, Value>, BTreeMap<String, String>);
+pub type NormalizedParameters = (BTreeMap<String, Value>, BTreeMap<String, String>);
 
 /// Normalizes incoming `parameters` and `rawNumericParameters`, extracting any
 /// `{ "$number": "<lex>" }` wrappers and verifying consistency between both maps.
-pub(super) fn normalize_incoming_parameters(
+pub fn normalize_incoming_parameters(
     raw_params: &Map<String, Value>,
     raw_numeric: &Map<String, Value>,
 ) -> Result<NormalizedParameters, BridgeError> {
@@ -167,23 +167,14 @@ pub(super) fn normalize_incoming_parameters(
                 let raw_f = s
                     .parse::<f64>()
                     .ok()
-                    .filter(|f| f.is_finite())
-                    .ok_or_else(|| {
-                        BridgeError::new(
-                            "invalid_parameters",
-                            format!("rawNumericParameters[{k:?}] exceeds finite bounds."),
-                            400,
-                        )
-                    })?;
-                let param_f = n.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
-                    BridgeError::new(
-                        "invalid_parameters",
-                        format!("Numeric parameter {k:?} exceeds finite bounds."),
-                        400,
-                    )
-                })?;
-                let consistent = raw_f == param_f
-                    || ((raw_f - param_f).abs() <= raw_f.abs() * (2.0 * f64::EPSILON));
+                    .filter(|f| f.is_finite());
+                let param_f = n.as_f64().filter(|f| f.is_finite());
+                let consistent = match (raw_f, param_f) {
+                    (Some(rf), Some(pf)) => {
+                        rf == pf || ((rf - pf).abs() <= rf.abs() * (2.0 * f64::EPSILON))
+                    }
+                    _ => compare_numeric_lexemes(s, &n.to_string()) == Some(Ordering::Equal),
+                };
                 if !consistent {
                     return Err(BridgeError::new(
                         "invalid_parameters",
@@ -236,6 +227,8 @@ pub(super) fn normalize_incoming_parameters(
                 && let Some(num) = serde_json::Number::from_f64(parsed_f)
             {
                 params.insert(k.clone(), Value::Number(num));
+            } else if let Ok(num) = serde_json::from_str::<serde_json::Number>(num_str) {
+                params.insert(k.clone(), Value::Number(num));
             } else {
                 return Err(BridgeError::new(
                     "invalid_parameters",
@@ -274,7 +267,7 @@ fn check_single_type(type_name: &str, val: &Value, raw_lex: Option<&str>) -> boo
 }
 
 /// Validates recipe `parameters` against the recipe's JSON Schema object.
-pub(super) fn validate_parameters_schema(
+pub fn validate_parameters_schema(
     parameters: &BTreeMap<String, Value>,
     raw_lexemes: &BTreeMap<String, String>,
     schema: Option<&Value>,
@@ -554,22 +547,41 @@ fn parameter_scalar_value(
                 let scale = frac_part.len();
                 let int_sig_len = int_part.trim_start_matches('0').len();
                 let precision = (int_sig_len + scale).max(scale).max(1);
-                if precision <= 38 && scale <= 38 {
-                    let digits_str = format!("{int_part}{frac_part}");
-                    let mag = digits_str.parse::<i128>().map_err(|_| {
-                        BridgeError::new(
-                            "invalid_parameters",
-                            "Decimal recipe parameter exceeds 128-bit precision.",
-                            400,
-                        )
-                    })?;
-                    let signed = if neg && mag != 0 { -mag } else { mag };
-                    return Ok(ScalarValue::Decimal128(
-                        Some(signed),
-                        precision as u8,
-                        scale as i8,
+                if precision > 76 || scale > 76 {
+                    return Err(BridgeError::new(
+                        "invalid_parameters",
+                        "Decimal recipe parameter exceeds 256-bit precision.",
+                        400,
                     ));
                 }
+                let digits_str = format!("{int_part}{frac_part}");
+                if precision <= 38 && scale <= 38 {
+                    if let Ok(mag) = digits_str.parse::<i128>() {
+                        let signed = if neg && mag != 0 { -mag } else { mag };
+                        return Ok(ScalarValue::Decimal128(
+                            Some(signed),
+                            precision as u8,
+                            scale as i8,
+                        ));
+                    }
+                }
+                let mag = arrow::datatypes::i256::from_string(&digits_str).ok_or_else(|| {
+                    BridgeError::new(
+                        "invalid_parameters",
+                        "Decimal recipe parameter exceeds 256-bit precision.",
+                        400,
+                    )
+                })?;
+                let signed = if neg && mag != arrow::datatypes::i256::ZERO {
+                    -mag
+                } else {
+                    mag
+                };
+                return Ok(ScalarValue::Decimal256(
+                    Some(signed),
+                    precision as u8,
+                    scale as i8,
+                ));
             }
             let parsed_f = lex
                 .parse::<f64>()
@@ -677,7 +689,7 @@ impl<'a> LocationCursor<'a> {
 /// Tokenizes `sql_text` with DataFusion's `GenericDialect`, strips an optional trailing
 /// semicolon without mutating literals or comments, and rewrites `?`, `$1..$N`, `:name`,
 /// and `$name` tokens into native DataFusion `ScalarValue` parameter bindings.
-pub(super) fn prepare_sql_parameters(
+pub fn prepare_sql_parameters(
     sql_text: &str,
     parameters: &BTreeMap<String, Value>,
     raw_lexemes: &BTreeMap<String, String>,
@@ -1021,5 +1033,94 @@ mod tests {
         assert!(
             prepare_sql_parameters("SELECT :big", &p_big, &l_big, Some(&int_schema), None).is_err()
         );
+    }
+
+    #[test]
+    fn exact_decimal_and_numeric_parameters_preserve_scale_and_refuse_overflow() {
+        use arrow::datatypes::i256;
+
+        let num_schema = json!({
+            "type": "object",
+            "properties": {
+                "d_tenth": { "type": "number" },
+                "d_zero_scale": { "type": "number" },
+                "d_thousandth": { "type": "number" },
+                "d_neg_scale": { "type": "number" },
+                "d_large_scale": { "type": "number" },
+                "d_256": { "type": "number" },
+                "f_exp": { "type": "number" },
+                "n_null": {}
+            }
+        });
+
+        let dec_50 = format!("1234567890123456789012345678901234567890.{}", "1234567890");
+        let (params, lexemes) = normalize_incoming_parameters(
+            json!({
+                "d_tenth": { "$number": "0.10" },
+                "d_zero_scale": { "$number": "0.00" },
+                "d_thousandth": { "$number": "0.100" },
+                "d_neg_scale": { "$number": "-0.0050" },
+                "d_large_scale": { "$number": "12345.6700" },
+                "d_256": { "$number": dec_50 },
+                "f_exp": { "$number": "1.5e-3" },
+                "n_null": null
+            })
+            .as_object()
+            .unwrap(),
+            &Map::new(),
+        )
+        .unwrap();
+
+        validate_parameters_schema(&params, &lexemes, Some(&num_schema)).unwrap();
+
+        let (_, bound) = prepare_sql_parameters(
+            "SELECT :d_tenth, :d_zero_scale, :d_thousandth, :d_neg_scale, :d_large_scale, :d_256, :f_exp, :n_null",
+            &params,
+            &lexemes,
+            Some(&num_schema),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(bound.len(), 8);
+        // 0.10 has scale=2, precision=2
+        assert_eq!(bound[0].1, ScalarValue::Decimal128(Some(10), 2, 2));
+        // 0.00 has scale=2, precision=2
+        assert_eq!(bound[1].1, ScalarValue::Decimal128(Some(0), 2, 2));
+        // 0.100 has scale=3, precision=3
+        assert_eq!(bound[2].1, ScalarValue::Decimal128(Some(100), 3, 3));
+        // -0.0050 has scale=4, precision=4
+        assert_eq!(bound[3].1, ScalarValue::Decimal128(Some(-50), 4, 4));
+        // 12345.6700 has scale=4, precision=9
+        assert_eq!(bound[4].1, ScalarValue::Decimal128(Some(123456700), 9, 4));
+        // 50-digit decimal binds as Decimal256(50, 10)
+        let expected_i256 = i256::from_string("12345678901234567890123456789012345678901234567890").unwrap();
+        assert_eq!(bound[5].1, ScalarValue::Decimal256(Some(expected_i256), 50, 10));
+        // Exponent number binds as Float64
+        assert_eq!(bound[6].1, ScalarValue::Float64(Some(0.0015)));
+        // Null binds as ScalarValue::Null
+        assert_eq!(bound[7].1, ScalarValue::Null);
+
+        // Precision > 76 is explicitly refused with 400
+        let dec_80 = "9".repeat(80);
+        let (p_overflow, l_overflow) = normalize_incoming_parameters(
+            json!({"too_big": { "$number": format!("{dec_80}.0") }})
+                .as_object()
+                .unwrap(),
+            &Map::new(),
+        )
+        .unwrap();
+        let big_schema = json!({"type": "object", "properties": {"too_big": {"type": "number"}}});
+        let err = prepare_sql_parameters(
+            "SELECT :too_big",
+            &p_overflow,
+            &l_overflow,
+            Some(&big_schema),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_parameters");
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("256-bit"));
     }
 }
