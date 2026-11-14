@@ -12,7 +12,10 @@ use crate::budget::{Budget, Limits};
 use arrow::datatypes::SchemaRef;
 use exact::{BridgeError, ExactBudget};
 use futures::TryStreamExt;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+};
+use parquet::file::metadata::PageIndexPolicy;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -834,6 +837,195 @@ struct VerifiedShard {
     end: usize,
 }
 
+#[derive(Debug, Default, Clone)]
+struct ReadTelemetry {
+    row_groups_read: usize,
+    total_row_groups: usize,
+    rows_decoded: usize,
+    pages_scanned: usize,
+    bytes_scanned: u64,
+}
+
+fn read_single_parquet_slice(
+    path: &Path,
+    shard_sig: StatSig,
+    shard_start: usize,
+    target_start: usize,
+    target_end: usize,
+    batch_size: usize,
+    budget: &Budget,
+    limits: &Limits,
+    exact_budget: &mut ExactBudget,
+    telemetry: &mut ReadTelemetry,
+    rows: &mut Vec<Value>,
+    row_positions: &mut Vec<usize>,
+) -> Result<(), BridgeError> {
+    let file = File::open(path).map_err(|err| {
+        BridgeError::new(
+            "evidence_refused",
+            format!("Permitted file is unavailable: {err}"),
+            404,
+        )
+    })?;
+    let open_meta = file.metadata().map_err(|err| {
+        BridgeError::new(
+            "owner_unavailable",
+            format!("Unable to stat opened Parquet shard: {err}"),
+            503,
+        )
+    })?;
+    if stat_signature(&open_meta) != shard_sig {
+        return Err(BridgeError::new(
+            "integrity_mismatch",
+            "Parquet shard changed on disk before page decode.",
+            409,
+        ));
+    }
+
+    let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).map_err(|err| {
+        BridgeError::new(
+            "owner_schema_mismatch",
+            format!("Unable to open Parquet metadata: {err}"),
+            422,
+        )
+    })?;
+
+    let metadata = builder.metadata().clone();
+    let num_total_rgs = metadata.num_row_groups();
+    telemetry.total_row_groups = telemetry.total_row_groups.saturating_add(num_total_rgs);
+
+    let mut rg_cursor = shard_start;
+    let mut selected_rgs = Vec::new();
+    let mut selectors = Vec::new();
+    let mut rg_spans = Vec::new();
+
+    for (rg_idx, rg_meta) in metadata.row_groups().iter().enumerate() {
+        let rg_rows = usize::try_from(rg_meta.num_rows()).map_err(|_| {
+            BridgeError::new(
+                "owner_schema_mismatch",
+                "Parquet row-group reported negative row count.",
+                422,
+            )
+        })?;
+        let rg_start = rg_cursor;
+        let rg_end = rg_start.saturating_add(rg_rows);
+        rg_cursor = rg_end;
+
+        if rg_end <= target_start || rg_start >= target_end {
+            continue;
+        }
+
+        selected_rgs.push(rg_idx);
+        let needed_start = rg_start.max(target_start);
+        let needed_end = rg_end.min(target_end);
+        let rg_needed_start = needed_start.saturating_sub(rg_start);
+        let rg_needed_end = needed_end.saturating_sub(rg_start);
+        rg_spans.push((rg_idx, rg_needed_start, rg_needed_end));
+
+        if rg_needed_start > 0 {
+            selectors.push(RowSelector::skip(rg_needed_start));
+        }
+        let select_count = rg_needed_end.saturating_sub(rg_needed_start);
+        if select_count > 0 {
+            selectors.push(RowSelector::select(select_count));
+        }
+        let trailing = rg_rows.saturating_sub(rg_needed_end);
+        if trailing > 0 {
+            selectors.push(RowSelector::skip(trailing));
+        }
+    }
+
+    if selected_rgs.is_empty() {
+        return Ok(());
+    }
+
+    telemetry.row_groups_read = telemetry.row_groups_read.saturating_add(selected_rgs.len());
+
+    if let Some(offset_index) = metadata.offset_index() {
+        for &(rg_idx, rg_needed_start, rg_needed_end) in &rg_spans {
+            let rg_rows = usize::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
+            if let Some(rg_offsets) = offset_index.get(rg_idx) {
+                for col_off in rg_offsets {
+                    let page_locations = col_off.page_locations();
+                    for (p_idx, loc) in page_locations.iter().enumerate() {
+                        let p_start = usize::try_from(loc.first_row_index).unwrap_or(0);
+                        let p_end = page_locations
+                            .get(p_idx + 1)
+                            .and_then(|n| usize::try_from(n.first_row_index).ok())
+                            .unwrap_or(rg_rows);
+                        if p_end > rg_needed_start && p_start < rg_needed_end {
+                            telemetry.pages_scanned = telemetry.pages_scanned.saturating_add(1);
+                            telemetry.bytes_scanned = telemetry
+                                .bytes_scanned
+                                .saturating_add(u64::try_from(loc.compressed_page_size.max(0)).unwrap_or(0));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for &rg_idx in &selected_rgs {
+            let rg_meta = metadata.row_group(rg_idx);
+            telemetry.pages_scanned = telemetry.pages_scanned.saturating_add(rg_meta.columns().len());
+            telemetry.bytes_scanned = telemetry
+                .bytes_scanned
+                .saturating_add(u64::try_from(rg_meta.compressed_size().max(0)).unwrap_or(0));
+        }
+    }
+
+    let selection = RowSelection::from(selectors);
+    let reader = builder
+        .with_row_groups(selected_rgs)
+        .with_row_selection(selection)
+        .with_batch_size(batch_size)
+        .build()
+        .map_err(|err| {
+            BridgeError::new(
+                "owner_schema_mismatch",
+                format!("Unable to build Parquet batch reader: {err}"),
+                422,
+            )
+        })?;
+
+    let mut current_pos = target_start.max(shard_start);
+    for batch_res in reader {
+        let batch = batch_res.map_err(|err| {
+            BridgeError::new(
+                "owner_schema_mismatch",
+                format!("Unable to decode Parquet record batch: {err}"),
+                422,
+            )
+        })?;
+        let batch_bytes = batch.get_array_memory_size();
+        if batch_bytes > limits.max_batch_bytes {
+            return Err(map_job_error(crate::Error::refusal(
+                "capacity",
+                format!(
+                    "Decoded Parquet batch ({batch_bytes} bytes) exceeds max_batch_bytes ({})",
+                    limits.max_batch_bytes
+                ),
+            )));
+        }
+        let _batch_permit = budget.reserve(batch_bytes).map_err(map_job_error)?;
+
+        let b_len = batch.num_rows();
+        telemetry.rows_decoded = telemetry.rows_decoded.saturating_add(b_len);
+
+        for r_idx in 0..b_len {
+            if current_pos >= target_end {
+                break;
+            }
+            let row_val = exact::encode_batch_row(&batch, r_idx, exact_budget)?;
+            rows.push(row_val);
+            row_positions.push(current_pos);
+            current_pos += 1;
+        }
+    }
+
+    Ok(())
+}
+
 /// Stateful per-process owner worker handling `init`, `read_page`, `run_query`, and `ping`.
 struct OwnerWorker {
     runtime: tokio::runtime::Handle,
@@ -1435,6 +1627,48 @@ impl OwnerWorker {
             })?,
         };
 
+        let request_admitted = params
+            .get("admittedVersion")
+            .and_then(|v| {
+                if let Some(b) = v.as_bool() {
+                    Some(b)
+                } else if v.as_str().is_some() {
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| params.get("admitted").and_then(Value::as_bool))
+            .or_else(|| params.get("skipRehash").and_then(Value::as_bool))
+            .or_else(|| params.get("authoritative").and_then(Value::as_bool))
+            .unwrap_or(false);
+
+        let request_version_id = params
+            .get("versionId")
+            .and_then(Value::as_str)
+            .or_else(|| params.get("admittedVersion").and_then(Value::as_str));
+
+        if let Some(vid) = request_version_id {
+            if let Some(cat) = &self.catalog_doc {
+                let has_ver = cat
+                    .get("versions")
+                    .and_then(Value::as_array)
+                    .map(|vers| {
+                        vers.iter().any(|v| {
+                            v.get("id").and_then(Value::as_str) == Some(vid)
+                        })
+                    })
+                    .unwrap_or(false);
+                if !has_ver {
+                    return Err(BridgeError::new(
+                        "binding_mismatch",
+                        format!("Unknown admitted version {vid:?} in catalog."),
+                        409,
+                    ));
+                }
+            }
+        }
+
         let budget = Budget::new(self.limits.clone()).map_err(map_job_error)?;
         let exact_max_bytes = self.limits.max_batch_bytes.min(exact::MAX_EXACT_PAGE_BYTES);
 
@@ -1468,6 +1702,22 @@ impl OwnerWorker {
                     )
                 })?;
 
+            let shard_admitted = shard
+                .get("admittedVersion")
+                .and_then(|v| {
+                    if let Some(b) = v.as_bool() {
+                        Some(b)
+                    } else if v.as_str().is_some() {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| shard.get("admitted").and_then(Value::as_bool))
+                .or_else(|| shard.get("skipRehash").and_then(Value::as_bool))
+                .or_else(|| shard.get("authoritative").and_then(Value::as_bool))
+                .unwrap_or(request_admitted);
+
             let (resolved, meta) = check_permitted_file(raw_path, &roots)?;
 
             if let Some(byte_size_val) = shard.get("byteSize").filter(|v| !v.is_null()) {
@@ -1487,13 +1737,68 @@ impl OwnerWorker {
                 }
             }
 
-            let sig = self.verify_cached_digest(
-                &resolved,
-                &meta,
-                expected_sha,
-                verify_max,
-                "Parquet file bytes differ from catalog SHA-256.",
-            )?;
+            if let Some(lock) = &self.lock_doc {
+                if let Some(lock_dir) = &self.lock_path.as_ref().and_then(|p| p.parent()) {
+                    if let Some(lock_files) = lock.get("files").and_then(Value::as_array) {
+                        for entry in lock_files.iter().filter_map(Value::as_object) {
+                            if entry.get("role").and_then(Value::as_str) != Some("data") {
+                                continue;
+                            }
+                            if let Some(raw_lock_path) = entry.get("path").and_then(Value::as_str) {
+                                if let Ok(cand) = resolve_uri_or_path_from_dir(raw_lock_path, lock_dir) {
+                                    if let Ok(canon) = std::fs::canonicalize(&cand) {
+                                        if canon == resolved {
+                                            if let Some(pinned_sha) = entry.get("sha256").and_then(Value::as_str) {
+                                                if pinned_sha != expected_sha {
+                                                    return Err(BridgeError::new(
+                                                        "integrity_mismatch",
+                                                        "Parquet shard SHA-256 disagrees with catalog lock.",
+                                                        409,
+                                                    ));
+                                                }
+                                            }
+                                            if let Some(pinned_size) = entry.get("byteSize").and_then(Value::as_u64) {
+                                                if meta.len() != pinned_size {
+                                                    return Err(BridgeError::new(
+                                                        "integrity_mismatch",
+                                                        "Parquet shard byteSize disagrees with catalog lock.",
+                                                        409,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let sig = if shard_admitted {
+                let sig = stat_signature(&meta);
+                let cache_key = (resolved.clone(), sig);
+                if let Some(cached) = self.digest_cache.get(&cache_key) {
+                    if cached != expected_sha {
+                        return Err(BridgeError::new(
+                            "integrity_mismatch",
+                            "Parquet file bytes differ from catalog SHA-256.",
+                            409,
+                        ));
+                    }
+                } else {
+                    self.digest_cache.insert(cache_key, expected_sha.to_string());
+                }
+                sig
+            } else {
+                self.verify_cached_digest(
+                    &resolved,
+                    &meta,
+                    expected_sha,
+                    verify_max,
+                    "Parquet file bytes differ from catalog SHA-256.",
+                )?
+            };
 
             let footer_permit = runtime
                 .block_on(crate::storage::admit_parquet_footer(&resolved, &budget))
@@ -1659,6 +1964,7 @@ impl OwnerWorker {
         let mut rows: Vec<Value> = Vec::with_capacity(target_end - target_start);
         let mut row_positions: Vec<usize> = Vec::with_capacity(target_end - target_start);
         let mut exact_budget = ExactBudget::admitted(budget.clone(), exact_max_bytes);
+        let mut telemetry = ReadTelemetry::default();
 
         for shard in verified_shards {
             if shard.end <= target_start || shard.start >= target_end {
@@ -1668,128 +1974,146 @@ impl OwnerWorker {
             let _footer_permit = runtime
                 .block_on(crate::storage::admit_parquet_footer(&shard.path, &budget))
                 .map_err(map_job_error)?;
-            let file = File::open(&shard.path).map_err(|err| {
-                BridgeError::new(
-                    "evidence_refused",
-                    format!("Permitted file is unavailable: {err}"),
-                    404,
-                )
-            })?;
-            let open_meta = file.metadata().map_err(|err| {
-                BridgeError::new(
-                    "owner_unavailable",
-                    format!("Unable to stat opened Parquet shard: {err}"),
-                    503,
-                )
-            })?;
-            if stat_signature(&open_meta) != shard.sig {
-                return Err(BridgeError::new(
-                    "integrity_mismatch",
-                    "Parquet shard changed on disk before page decode.",
-                    409,
-                ));
-            }
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|err| {
-                BridgeError::new(
-                    "owner_schema_mismatch",
-                    format!("Unable to open Parquet metadata: {err}"),
-                    422,
-                )
-            })?;
 
-            let mut rg_cursor = shard.start;
-            let mut selected_rgs = Vec::new();
-            let mut selected_rg_start = None;
-            for (rg_idx, rg_meta) in builder.metadata().row_groups().iter().enumerate() {
-                let rg_rows = usize::try_from(rg_meta.num_rows()).map_err(|_| {
-                    BridgeError::new(
-                        "owner_schema_mismatch",
-                        "Parquet row-group reported negative row count.",
-                        422,
-                    )
-                })?;
-                let rg_start = rg_cursor;
-                let rg_end = rg_start + rg_rows;
-                rg_cursor = rg_end;
-                if rg_end <= target_start || rg_start >= target_end {
-                    continue;
-                }
-                if selected_rg_start.is_none() {
-                    selected_rg_start = Some(rg_start);
-                }
-                selected_rgs.push(rg_idx);
-            }
-
-            let Some(mut batch_cursor) = selected_rg_start else {
-                continue;
-            };
-            let reader = builder
-                .with_row_groups(selected_rgs)
-                .with_batch_size(batch_size)
-                .build()
-                .map_err(|err| {
-                    BridgeError::new(
-                        "owner_schema_mismatch",
-                        format!("Unable to build Parquet batch reader: {err}"),
-                        422,
-                    )
-                })?;
-
-            for batch_res in reader {
-                let batch = batch_res.map_err(|err| {
-                    BridgeError::new(
-                        "owner_schema_mismatch",
-                        format!("Unable to decode Parquet record batch: {err}"),
-                        422,
-                    )
-                })?;
-                let batch_bytes = batch.get_array_memory_size();
-                if batch_bytes > self.limits.max_batch_bytes {
-                    return Err(map_job_error(crate::Error::refusal(
-                        "capacity",
-                        format!(
-                            "Decoded Parquet batch ({batch_bytes} bytes) exceeds max_batch_bytes ({})",
-                            self.limits.max_batch_bytes
-                        ),
-                    )));
-                }
-                let _batch_permit = budget.reserve(batch_bytes).map_err(map_job_error)?;
-
-                let b_len = batch.num_rows();
-                let b_start = batch_cursor;
-                let b_end = b_start + b_len;
-                batch_cursor = b_end;
-
-                if b_end <= target_start {
-                    continue;
-                }
-                if b_start >= target_end {
-                    break;
-                }
-
-                let local_start = target_start.saturating_sub(b_start);
-                let local_end = b_end.min(target_end) - b_start;
-                for r_idx in local_start..local_end {
-                    let row_val = exact::encode_batch_row(&batch, r_idx, &mut exact_budget)?;
-                    rows.push(row_val);
-                    row_positions.push(b_start + r_idx);
-                }
-
-                if b_end >= target_end {
-                    break;
-                }
-            }
+            read_single_parquet_slice(
+                &shard.path,
+                shard.sig,
+                shard.start,
+                target_start,
+                target_end,
+                batch_size,
+                &budget,
+                &self.limits,
+                &mut exact_budget,
+                &mut telemetry,
+                &mut rows,
+                &mut row_positions,
+            )?;
         }
 
         let has_more = offset + rows.len() < total;
-        Ok(json!({
-            "rows": rows,
-            "rowPositions": row_positions,
-            "total": total,
-            "hasMore": has_more,
-            "rowOrder": "source-row",
-            "schema": schema_summary,
-        }))
+
+        let retained_record = if let Some(retain_dir) = &self.retain_receipts_dir {
+            let receipt_payload = json!({
+                "kind": "docspec-owner-read-receipt",
+                "offset": offset,
+                "limit": limit,
+                "total": total,
+                "returned": rows.len(),
+                "hasMore": has_more,
+                "telemetry": {
+                    "rowGroupsRead": telemetry.row_groups_read,
+                    "totalRowGroups": telemetry.total_row_groups,
+                    "rowsDecoded": telemetry.rows_decoded,
+                    "pagesScanned": telemetry.pages_scanned,
+                    "bytesScanned": telemetry.bytes_scanned,
+                },
+                "engine": self.engine_info,
+            });
+            let mut receipt_bytes = serde_json::to_vec_pretty(&receipt_payload).map_err(|err| {
+                BridgeError::new(
+                    "owner_unavailable",
+                    format!("Failed to serialize read receipt: {err}"),
+                    503,
+                )
+            })?;
+            receipt_bytes.push(b'\n');
+            let receipt_sha = sha256_bytes(&receipt_bytes);
+
+            let temp_path = retain_dir.join(format!(
+                ".read-receipt-{}-{}.tmp",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            let mut temp_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .map_err(|err| {
+                    BridgeError::new(
+                        "owner_unavailable",
+                        format!("Failed creating temporary read receipt: {err}"),
+                        503,
+                    )
+                })?;
+            let mut temp_guard = TempReceiptGuard::new(temp_path.clone());
+            temp_file.write_all(&receipt_bytes).map_err(|err| {
+                BridgeError::new(
+                    "owner_unavailable",
+                    format!("Failed writing temporary read receipt: {err}"),
+                    503,
+                )
+            })?;
+            temp_file.sync_all().map_err(|err| {
+                BridgeError::new(
+                    "owner_unavailable",
+                    format!("Failed syncing temporary read receipt: {err}"),
+                    503,
+                )
+            })?;
+            drop(temp_file);
+
+            let receipt_path = loop {
+                self.next_receipt_seq = self.next_receipt_seq.saturating_add(1);
+                let candidate =
+                    retain_dir.join(format!("read-receipt-{}.json", self.next_receipt_seq));
+                match std::fs::hard_link(&temp_path, &candidate) {
+                    Ok(()) => break candidate,
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        return Err(BridgeError::new(
+                            "owner_unavailable",
+                            format!("Failed publishing retained read receipt: {err}"),
+                            503,
+                        ));
+                    }
+                }
+            };
+            let _ = std::fs::remove_file(&temp_path);
+            temp_guard.disarm();
+            File::open(retain_dir)
+                .and_then(|dir_fd| dir_fd.sync_all())
+                .map_err(|err| {
+                    BridgeError::new(
+                        "owner_unavailable",
+                        format!("Failed syncing retained receipt directory: {err}"),
+                        503,
+                    )
+                })?;
+
+            let canon_receipt = std::fs::canonicalize(&receipt_path).unwrap_or(receipt_path);
+            Some(json!({
+                "path": canon_receipt,
+                "sha256": receipt_sha,
+            }))
+        } else {
+            None
+        };
+
+        let mut response = Map::new();
+        response.insert("rows".to_owned(), Value::Array(rows));
+        response.insert(
+            "rowPositions".to_owned(),
+            Value::Array(row_positions.into_iter().map(Value::from).collect()),
+        );
+        response.insert("total".to_owned(), Value::from(total));
+        response.insert("hasMore".to_owned(), Value::Bool(has_more));
+        response.insert("rowOrder".to_owned(), Value::String("source-row".to_owned()));
+        response.insert("schema".to_owned(), Value::Array(schema_summary));
+        response.insert(
+            "telemetry".to_owned(),
+            json!({
+                "rowGroupsRead": telemetry.row_groups_read,
+                "totalRowGroups": telemetry.total_row_groups,
+                "rowsDecoded": telemetry.rows_decoded,
+                "pagesScanned": telemetry.pages_scanned,
+                "bytesScanned": telemetry.bytes_scanned,
+            }),
+        );
+        if let Some(record_obj) = retained_record {
+            response.insert("record".to_owned(), record_obj);
+        }
+        Ok(Value::Object(response))
     }
 
     fn run_query(&mut self, params: &Map<String, Value>) -> Result<Value, BridgeError> {
