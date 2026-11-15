@@ -1032,6 +1032,25 @@ async fn remote_cas_refuses_intervening_successor_conflict_without_overwrite() {
         .pointer_body("race-bucket/owned/current.json")
         .unwrap();
     assert_eq!(still_bytes, competing_bytes);
+
+    // Verify superseded attempt's uploaded objects are recognized as orphans and pruned.
+    let superseded_orphan = &b2.all_remote_keys[0];
+    assert!(harness.object_exists(&format!("race-bucket/owned/{superseded_orphan}")));
+    let pruned = run_pub(
+        &engine,
+        &json!({
+            "action": "prune_orphans",
+            "dataset": "cas-race",
+            "destination": dest,
+            "candidate_keys": [superseded_orphan],
+            "apply": true,
+            "refuse_protected": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pruned["deleted_keys"], json!([superseded_orphan]));
+    assert!(!harness.object_exists(&format!("race-bucket/owned/{superseded_orphan}")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

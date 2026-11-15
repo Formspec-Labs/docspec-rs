@@ -567,8 +567,8 @@ enum Command {
     OverlayQuery {
         #[arg(long)]
         local: PathBuf,
-        #[arg(long)]
-        remote: Vec<String>,
+        #[arg(long = "remote-shard", alias = "remote-observed")]
+        remote_shards: Vec<String>,
         #[arg(long, default_value = "id")]
         key: String,
         #[arg(long)]
@@ -880,7 +880,7 @@ async fn async_main() -> anyhow::Result<()> {
         }
         Command::OverlayQuery {
             local,
-            remote,
+            remote_shards,
             key,
             tombstone,
             alias,
@@ -892,25 +892,92 @@ async fn async_main() -> anyhow::Result<()> {
                     column_aliases.insert(target.to_string(), remote_c.to_string());
                 }
             }
-            let remote_shards = remote
-                .into_iter()
-                .map(|p| docspec::storage::external_overlay::RemoteShardSpec {
-                    path: p,
+            struct AutoCleanDir(std::path::PathBuf);
+            impl Drop for AutoCleanDir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let temp_path =
+                std::env::temp_dir().join(format!("docspec-overlay-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&temp_path)?;
+            let temp_dir = AutoCleanDir(temp_path);
+            let mut staged_remote_specs = Vec::new();
+
+            for (idx, p) in remote_shards.into_iter().enumerate() {
+                let local_path = if p.starts_with("http://") || p.starts_with("https://") {
+                    let bytes =
+                        docspec::storage::external_overlay::fetch_remote_parquet_bytes(&p, None)
+                            .await?;
+                    let staged_path = temp_dir.0.join(format!("staged_remote_{idx}.parquet"));
+                    std::fs::write(&staged_path, &bytes)?;
+                    staged_path.to_string_lossy().to_string()
+                } else {
+                    p
+                };
+                let mut partition_bounds = std::collections::BTreeMap::new();
+                if let Ok(insp) =
+                    docspec::storage::external_overlay::inspect_external(&local_path, None, &[])
+                        .await
+                {
+                    partition_bounds = insp.partition_bounds;
+                }
+                staged_remote_specs.push(docspec::storage::external_overlay::RemoteShardSpec {
+                    path: local_path,
                     role: "external-observed".to_string(),
                     footer_sha256: None,
                     etag: None,
                     stat_sig: None,
-                    partition_bounds: std::collections::BTreeMap::new(),
-                })
-                .collect();
-            let _provider = docspec::storage::external_overlay::OverlayDisjointUnionProvider::new(
-                local,
+                    partition_bounds,
+                });
+            }
+
+            let provider = docspec::storage::external_overlay::OverlayDisjointUnionProvider::new(
+                local.clone(),
                 key,
                 tombstone,
-                remote_shards,
+                staged_remote_specs,
                 column_aliases,
             );
+
+            let (disjoint, overlap) = provider.classify_shards()?;
+
             let ctx = datafusion::prelude::SessionContext::new();
+            ctx.register_parquet(
+                "local_active",
+                local.to_str().ok_or_else(|| {
+                    docspec::Error::refusal("invalid_path", "local path is not valid utf-8")
+                })?,
+                datafusion::prelude::ParquetReadOptions::default(),
+            )
+            .await?;
+
+            for (i, shard) in disjoint.iter().enumerate() {
+                ctx.register_parquet(
+                    &format!("remote_disjoint_{i}"),
+                    &shard.path,
+                    datafusion::prelude::ParquetReadOptions::default(),
+                )
+                .await?;
+            }
+
+            for (i, shard) in overlap.iter().enumerate() {
+                ctx.register_parquet(
+                    &format!("remote_overlap_{i}"),
+                    &shard.path,
+                    datafusion::prelude::ParquetReadOptions::default(),
+                )
+                .await?;
+            }
+
+            let local_table = ctx.table("local_active").await?;
+            let schema = local_table.schema();
+            let col_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+
+            let overlay_sql = provider.build_disjoint_overlay_sql("overlay", &col_names)?;
+            let overlay_df = ctx.sql(&overlay_sql).await?;
+            ctx.register_table("overlay", overlay_df.into_view())?;
+
             let df = ctx.sql(&sql).await?;
             let batches = df.collect().await?;
             let stdout = std::io::stdout();

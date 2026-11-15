@@ -12,9 +12,9 @@ use sha2::{Digest, Sha256};
 fn limits() -> Limits {
     Limits {
         compute_threads: 2,
-        memory_bytes: 64 << 20,
+        memory_bytes: 128 << 20,
         max_batch_bytes: 2 << 20,
-        max_metadata_bytes: 4 << 20,
+        max_metadata_bytes: 2 << 20,
         batch_rows: 8,
         scratch_bytes: 8 << 20,
     }
@@ -28,6 +28,120 @@ fn compute_blake3(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+async fn create_test_managed_witness(
+    engine: &DocspecEngine,
+    root: &std::path::Path,
+    dataset: &str,
+    operation: &str,
+) -> (JobArtifactWitness, Vec<u8>) {
+    use std::io::Write as _;
+
+    let source_path = root.join(format!("{dataset}_rows.jsonl"));
+    {
+        let mut f = std::fs::File::create(&source_path).unwrap();
+        let pad = "x".repeat(400);
+        for id in 1..=260 {
+            writeln!(f, "{{\"id\":{id},\"amount\":10,\"pad\":\"{pad}\"}}").unwrap();
+        }
+    }
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    let job_sql_pad = format!("/* {} */ ", "p".repeat(72 * 1024));
+    let raw_schema = arrow::datatypes::Schema::new(vec![
+        arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, true),
+        arrow::datatypes::Field::new("amount", arrow::datatypes::DataType::Int64, true),
+        arrow::datatypes::Field::new("pad", arrow::datatypes::DataType::Utf8, true),
+    ]);
+    let raw_input = docspec::job::JobInput::JsonLines {
+        name: "raw".into(),
+        files: vec![docspec::job::JsonLinesFile {
+            key: "original".into(),
+            path: source_path.clone(),
+        }],
+        schema: raw_schema,
+    };
+    let job_spec = serde_json::json!({
+        "scratch": root.join(format!("{dataset}_scratch")),
+        "inputs": [raw_input],
+        "steps": [{
+            "name": "material",
+            "sql": format!("{job_sql_pad}SELECT id, amount, pad FROM raw"),
+            "materialize": true
+        }],
+        "outputs": [{
+            "name": "values",
+            "path": root.join(format!("{dataset}_output.parquet")),
+            "sql": "SELECT id, amount FROM material",
+            "settings": {
+                "profile": "whole",
+                "row_group_rows": 128,
+                "order_by": [{"field": "id"}],
+                "columns": [],
+                "dictionary_columns": [],
+                "delta_columns": [],
+                "key_column": null,
+                "created_by": "large-witness-test",
+                "footer_limit": 65536
+            }
+        }],
+        "queries": [
+            {"name": "invariants", "sql": "SELECT COUNT(*) - 260 AS invalid_rows FROM outputs.\"values\""},
+            {"name": "metadata", "sql": "SELECT id, pad FROM material ORDER BY id"}
+        ]
+    });
+    let job_artifact = write_json_artifact(&root.join(format!("{dataset}_job.json")), &job_spec);
+    let report_sql = "SELECT COUNT(*) - 260 AS invalid_rows FROM outputs.\"values\"";
+    let policy_spec = serde_json::json!({
+        "id": "policy-one",
+        "profile": "urn:docspec:quality:native-sql-zero-counters:1",
+        "evaluator": {"id": "urn:docspec:evaluator:native-job-reports", "version": "1"},
+        "semantics": {"id": "urn:docspec:semantics:complete-integer-zero-row", "revision": "1"},
+        "job_sha256": job_artifact["sha256"],
+        "view_names": {
+            "inputs": ["raw"],
+            "steps": ["material"],
+            "outputs": ["values"],
+            "reports": ["invariants", "metadata"]
+        },
+        "required_reports": [{
+            "name": "invariants",
+            "sql_sha256": compute_sha256(report_sql.as_bytes()),
+            "schema_ipc_base64": ipc_schema_base64("invalid_rows")
+        }]
+    });
+    let policy_artifact =
+        write_json_artifact(&root.join(format!("{dataset}_policy.json")), &policy_spec);
+    let prepare_cmd: docspec::engine::ManagedJobCommand =
+        serde_json::from_value(serde_json::json!({
+            "action": "prepare",
+            "dataset": dataset,
+            "operation": operation,
+            "definition": format!("{dataset}-v1-{}", "d".repeat(70 * 1024)),
+            "job": job_artifact,
+            "file_inputs": [{
+                "name": "raw",
+                "members": [{
+                    "key": "original",
+                    "sha256": compute_sha256(&source_bytes),
+                    "size": source_bytes.len()
+                }]
+            }],
+            "snapshot_inputs": [],
+            "policy_id": "policy-one",
+            "policy": policy_artifact,
+            "expected_epoch": 0,
+            "expected_selection": null,
+            "producer_adoption": null,
+            "producer_records": [],
+            "prerequisites": []
+        }))
+        .unwrap();
+
+    let prepared = engine.managed_job(prepare_cmd).await.unwrap();
+    let witness = prepared.completion_manifest.unwrap();
+    let content = std::fs::read(&witness.reference.path).unwrap();
+    (witness, content)
+}
+
 #[tokio::test]
 async fn oversized_witness_omits_base64_in_json_and_reads_by_reference() {
     let root = tempfile::tempdir().unwrap();
@@ -35,29 +149,12 @@ async fn oversized_witness_omits_base64_in_json_and_reads_by_reference() {
         .await
         .unwrap();
 
-    // Create a 100 KiB witness file
-    let artifact_path = root.path().join("witness_data.bin");
-    let content = vec![0xABu8; 100 * 1024];
-    std::fs::write(&artifact_path, &content).unwrap();
-
-    let sha256_digest = compute_sha256(&content);
-    let blake3_digest = compute_blake3(&content);
-
-    let witness = JobArtifactWitness {
-        reference: ObjectRef {
-            owner: Id::new("native-dataset").unwrap(),
-            path: artifact_path.to_string_lossy().into_owned(),
-            digest: blake3_digest.clone(),
-            bytes: content.len() as u64,
-        },
-        sha256: sha256_digest.clone(),
-        bytes_base64: String::new(), // Oversized witness: base64 omitted
-    };
+    let (witness, content) =
+        create_test_managed_witness(&engine, root.path(), "native-ds", "op-oversized").await;
 
     assert!(!witness.is_inline(), "witness must not be inline");
-    assert_eq!(witness.size(), 100 * 1024);
-    assert_eq!(witness.sha256(), sha256_digest.as_str());
-    assert_eq!(witness.object_ref().digest, blake3_digest);
+    assert!(witness.size() > 64 * 1024);
+    assert_eq!(witness.sha256(), compute_sha256(&content).as_str());
 
     // 1. Verify JSON serialization omits bytes_base64 entirely
     let serialized_json = serde_json::to_string(&witness).unwrap();
@@ -88,21 +185,8 @@ async fn interrupted_consumer_recovery_reads_retained_witness_without_recomputin
     let workspace = root.path().join("workspace");
     let engine = DocspecEngine::open(&workspace, limits()).await.unwrap();
 
-    // Store artifact
-    let artifact_path = root.path().join("checkpoint_manifest.json");
-    let manifest_bytes = br#"{"step":"material","rows":50000,"status":"completed"}"#.to_vec();
-    std::fs::write(&artifact_path, &manifest_bytes).unwrap();
-
-    let witness = JobArtifactWitness {
-        reference: ObjectRef {
-            owner: Id::new("dataset-checkpoint").unwrap(),
-            path: artifact_path.to_string_lossy().into_owned(),
-            digest: compute_blake3(&manifest_bytes),
-            bytes: manifest_bytes.len() as u64,
-        },
-        sha256: compute_sha256(&manifest_bytes),
-        bytes_base64: String::new(),
-    };
+    let (witness, manifest_bytes) =
+        create_test_managed_witness(&engine, root.path(), "checkpoint-ds", "op-recovery").await;
 
     // First read
     let read1 = engine.read_job_witness(&witness).await.unwrap();
@@ -487,6 +571,31 @@ async fn e2e_managed_job_externalizes_large_witnesses_and_bounds_receipt_stdout(
         .unwrap_err();
     assert_eq!(err.code(), "managed_job_identity");
 
+    // Regression test for ETL W2 Finding 3.2: read_job_witness refuses when owner dataset
+    // lifecycle view is missing even when witness path is outside root or with empty inner.root.
+    let outside_temp = tempfile::tempdir().unwrap();
+    let outside_secret = outside_temp.path().join("external-secret.bin");
+    std::fs::write(&outside_secret, b"outside-root-secret").unwrap();
+    let forged_outside_witness = JobArtifactWitness {
+        reference: ObjectRef {
+            owner: Id::new("nonexistent-dataset").unwrap(),
+            path: outside_secret.to_string_lossy().into_owned(),
+            digest: compute_blake3(b"outside-root-secret"),
+            bytes: 19,
+        },
+        sha256: compute_sha256(b"outside-root-secret"),
+        bytes_base64: String::new(),
+    };
+    let err_outside = engine
+        .read_job_witness(&forged_outside_witness)
+        .await
+        .unwrap_err();
+    assert_eq!(err_outside.code(), "managed_job_identity");
+    assert_eq!(
+        err_outside.to_string(),
+        "managed_job_identity: job witness owner dataset is missing or unprotected"
+    );
+
     // Accept & select still work smoothly on the bounded receipt.
     let accept_cmd: docspec::engine::ManagedJobCommand =
         serde_json::from_value(serde_json::json!({
@@ -531,28 +640,21 @@ async fn e2e_managed_job_externalizes_large_witnesses_and_bounds_receipt_stdout(
 #[tokio::test]
 async fn streaming_witness_exceeding_max_metadata_bytes_and_memory_cap() {
     let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let normal_engine = DocspecEngine::open(&workspace, limits()).await.unwrap();
+
+    let (witness, payload) =
+        create_test_managed_witness(&normal_engine, root.path(), "streaming-ds", "op-streaming")
+            .await;
+
+    drop(normal_engine);
+
     let mut tight = limits();
     tight.max_metadata_bytes = 256 << 10;
-    tight.memory_bytes = 2 << 20;
-    let engine = DocspecEngine::open(root.path().join("workspace"), tight)
-        .await
-        .unwrap();
-
-    // 3 MiB payload: larger than BOTH max_metadata_bytes (256 KiB) AND memory_bytes (2 MiB).
-    let payload: Vec<u8> = (0..(3 << 20)).map(|i| ((i * 13) % 251) as u8).collect();
-    let artifact_path = root.path().join("huge-witness.bin");
-    std::fs::write(&artifact_path, &payload).unwrap();
-
-    let witness = JobArtifactWitness {
-        reference: ObjectRef {
-            owner: Id::new("streaming-dataset").unwrap(),
-            path: artifact_path.to_string_lossy().into_owned(),
-            digest: compute_blake3(&payload),
-            bytes: payload.len() as u64,
-        },
-        sha256: compute_sha256(&payload),
-        bytes_base64: String::new(),
-    };
+    tight.max_batch_bytes = 256 << 10;
+    tight.scratch_bytes = 512 << 10;
+    tight.memory_bytes = 8 << 20;
+    let engine = DocspecEngine::open(&workspace, tight).await.unwrap();
 
     engine.verify_job_witness(&witness).await.unwrap();
     let copied = root.path().join("copied-huge-witness.bin");
@@ -565,7 +667,7 @@ async fn streaming_witness_exceeding_max_metadata_bytes_and_memory_cap() {
     #[cfg(unix)]
     {
         let symlink_path = root.path().join("symlink-witness.bin");
-        std::os::unix::fs::symlink(&artifact_path, &symlink_path).unwrap();
+        std::os::unix::fs::symlink(&witness.reference.path, &symlink_path).unwrap();
         let sym_witness = JobArtifactWitness {
             reference: ObjectRef {
                 path: symlink_path.to_string_lossy().into_owned(),

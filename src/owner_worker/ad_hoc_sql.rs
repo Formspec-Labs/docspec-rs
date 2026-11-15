@@ -37,17 +37,40 @@ fn object_name_single_ident(name: &ObjectName) -> Option<String> {
     }
 }
 
+#[derive(Debug, Default)]
+struct QueryScope {
+    pending_ctes: Vec<String>,
+    active_ctes: BTreeSet<String>,
+}
+
 struct ReadOnlySqlValidator<'a> {
     allowed_tables_lower: BTreeSet<String>,
-    cte_names_lower: BTreeSet<String>,
+    scopes: Vec<QueryScope>,
     referenced_lower: BTreeSet<String>,
     _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl ReadOnlySqlValidator<'_> {
+    fn is_cte(&self, name: &str) -> bool {
+        self.scopes
+            .iter()
+            .any(|scope| scope.active_ctes.contains(name))
+    }
+
+    pub(crate) fn validate_query(&mut self, query: &Query) -> Result<(), BridgeError> {
+        if let ControlFlow::Break(err) = query.visit(self) {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Visitor for ReadOnlySqlValidator<'_> {
     type Break = BridgeError;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        let mut pending = Vec::new();
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 let name = cte.alias.name.value.to_ascii_lowercase();
@@ -58,8 +81,24 @@ impl Visitor for ReadOnlySqlValidator<'_> {
                         409,
                     ));
                 }
-                self.cte_names_lower.insert(name);
+                pending.push(name);
             }
+        }
+        // Reverse so that pop() retrieves the CTEs in definition order
+        pending.reverse();
+        self.scopes.push(QueryScope {
+            pending_ctes: pending,
+            active_ctes: BTreeSet::new(),
+        });
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.scopes.pop();
+        if let Some(parent_scope) = self.scopes.last_mut()
+            && let Some(finished_cte) = parent_scope.pending_ctes.pop()
+        {
+            parent_scope.active_ctes.insert(finished_cte);
         }
         ControlFlow::Continue(())
     }
@@ -92,7 +131,7 @@ impl Visitor for ReadOnlySqlValidator<'_> {
                         409,
                     ));
                 }
-                if !self.cte_names_lower.contains(&lower) {
+                if !self.is_cte(&lower) {
                     if !self.allowed_tables_lower.contains(&lower) {
                         return ControlFlow::Break(BridgeError::new(
                             "native_scope_refused",
@@ -180,12 +219,21 @@ pub(crate) fn validate_readonly_sql(
             .iter()
             .map(|s| s.to_ascii_lowercase())
             .collect(),
-        cte_names_lower: BTreeSet::new(),
+        scopes: Vec::new(),
         referenced_lower: BTreeSet::new(),
         _marker: std::marker::PhantomData,
     };
-    if let ControlFlow::Break(err) = statements[0].visit(&mut validator) {
-        return Err(err);
+    match &statements[0] {
+        Statement::Query(query) => {
+            validator.validate_query(query)?;
+        }
+        _ => {
+            return Err(BridgeError::new(
+                "invalid_request",
+                "Only a single read-only SELECT or WITH query statement is permitted.",
+                400,
+            ));
+        }
     }
 
     let clean_sql = trimmed.trim_end_matches(';').trim().to_owned();
@@ -194,4 +242,69 @@ pub(crate) fn validate_readonly_sql(
 
 pub(crate) fn quote_sql_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hierarchical_cte_self_reference_disclosed_table() {
+        let mut allowed = BTreeSet::new();
+        allowed.insert("t".to_string());
+
+        // WITH t AS (SELECT * FROM t) SELECT * FROM t
+        // The inner `t` references the disclosed table `t`.
+        // The outer `t` references the CTE `t`.
+        let (sql, referenced) =
+            validate_readonly_sql("WITH t AS (SELECT * FROM t) SELECT * FROM t", &allowed)
+                .expect("validation should succeed");
+
+        assert_eq!(sql, "WITH t AS (SELECT * FROM t) SELECT * FROM t");
+        assert!(
+            referenced.contains("t"),
+            "inner `t` must be registered in referenced tables"
+        );
+        assert_eq!(referenced.len(), 1);
+    }
+
+    #[test]
+    fn test_hierarchical_cte_chained_scoping() {
+        let mut allowed = BTreeSet::new();
+        allowed.insert("base".to_string());
+
+        let (sql, referenced) = validate_readonly_sql(
+            "WITH t1 AS (SELECT * FROM base), t2 AS (SELECT * FROM t1) SELECT * FROM t2",
+            &allowed,
+        )
+        .expect("chained CTEs should succeed");
+
+        assert_eq!(
+            sql,
+            "WITH t1 AS (SELECT * FROM base), t2 AS (SELECT * FROM t1) SELECT * FROM t2"
+        );
+        assert_eq!(referenced, BTreeSet::from(["base".to_string()]));
+    }
+
+    #[test]
+    fn test_cte_referencing_non_disclosed_fails() {
+        let allowed = BTreeSet::new();
+        let err = validate_readonly_sql(
+            "WITH t AS (SELECT * FROM unknown) SELECT * FROM t",
+            &allowed,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "native_scope_refused");
+    }
+
+    #[test]
+    fn test_cte_reserved_alias_prefix_rejected() {
+        let allowed = BTreeSet::new();
+        let err = validate_readonly_sql(
+            "WITH __raw_secret AS (SELECT 1) SELECT * FROM __raw_secret",
+            &allowed,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "native_scope_refused");
+    }
 }

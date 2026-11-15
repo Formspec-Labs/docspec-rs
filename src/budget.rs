@@ -289,6 +289,11 @@ impl Budget {
         self.pool.reset_peak();
     }
 
+    /// Available shared-admission bytes remaining in the shared semaphore.
+    pub fn available_bytes(&self) -> usize {
+        self.bytes.available_permits()
+    }
+
     /// Lowest shared-admission byte balance observed since [`Self::restart_shared_available_min`].
     pub(crate) fn shared_available_min(&self) -> usize {
         self.shared_available_min.load(Ordering::Relaxed)

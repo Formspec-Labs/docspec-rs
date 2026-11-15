@@ -855,6 +855,7 @@ struct CachedParquetMeta {
     schema: SchemaRef,
     num_rows: usize,
     total_row_groups: usize,
+    _permits: Vec<tokio::sync::OwnedSemaphorePermit>,
 }
 
 struct VerifiedShard {
@@ -973,7 +974,8 @@ fn load_and_admit_parquet_meta(
                 "metadata capacity overflow",
             ))
         })?;
-    let _footer_permit = budget.reserve(initial_charge).map_err(map_job_error)?;
+    let footer_permit = budget.reserve(initial_charge).map_err(map_job_error)?;
+    let mut permits = vec![footer_permit];
 
     let mut encoded = vec![0u8; footer_len];
     file.seek(SeekFrom::Start(footer_start))
@@ -1043,19 +1045,46 @@ fn load_and_admit_parquet_meta(
                 "Parquet footer and page index exceed max_metadata_bytes allowance.",
             )));
         }
-        let _index_permit = budget
+        let index_permit = budget
             .reserve(index_span.saturating_mul(2))
             .map_err(map_job_error)?;
+        permits.push(index_permit);
     }
 
     let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
-    let arrow_meta = ArrowReaderMetadata::load(&file, options).map_err(|err| {
-        BridgeError::new(
-            "owner_schema_mismatch",
-            format!("Unable to open Parquet metadata: {err}"),
-            422,
-        )
-    })?;
+    let arrow_meta = if index_max > index_min {
+        let mut reader = ParquetMetaDataReader::new_with_metadata(footer_meta)
+            .with_page_index_policy(PageIndexPolicy::Optional);
+        reader.read_page_indexes(&file).map_err(|err| {
+            BridgeError::new(
+                "owner_schema_mismatch",
+                format!("Unable to read Parquet page index: {err}"),
+                422,
+            )
+        })?;
+        let meta = reader.finish().map_err(|err| {
+            BridgeError::new(
+                "owner_schema_mismatch",
+                format!("Unable to finish Parquet metadata: {err}"),
+                422,
+            )
+        })?;
+        ArrowReaderMetadata::try_new(Arc::new(meta), options).map_err(|err| {
+            BridgeError::new(
+                "owner_schema_mismatch",
+                format!("Unable to construct Parquet metadata: {err}"),
+                422,
+            )
+        })?
+    } else {
+        ArrowReaderMetadata::try_new(Arc::new(footer_meta), options).map_err(|err| {
+            BridgeError::new(
+                "owner_schema_mismatch",
+                format!("Unable to construct Parquet metadata: {err}"),
+                422,
+            )
+        })?
+    };
     let num_rows_i64 = arrow_meta.metadata().file_metadata().num_rows();
     let num_rows = usize::try_from(num_rows_i64).map_err(|_| {
         BridgeError::new(
@@ -1080,6 +1109,7 @@ fn load_and_admit_parquet_meta(
             schema,
             num_rows,
             total_row_groups,
+            _permits: permits,
         }),
         file,
     ))
@@ -2365,29 +2395,54 @@ impl OwnerWorker {
                 || raw_path.starts_with("https://")
                 || raw_path.starts_with("s3://");
 
-            if is_external_observed
-                && is_remote
-                && (shard
-                    .get("simulateMutation")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    || shard
-                        .get("upstreamMutated")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false))
-            {
+            if is_remote && raw_path.starts_with("s3://") {
                 return Err(BridgeError::new(
-                    "upstream_mutated",
-                    format!("Upstream shard {raw_path:?} was mutated (HTTP 412)"),
-                    412,
+                    "unsupported_scheme",
+                    "s3:// URIs are not supported for external inspection",
+                    400,
                 ));
             }
 
             let (resolved, meta) = if is_external_observed && is_remote {
-                (
-                    PathBuf::from(raw_path),
-                    std::fs::metadata("Cargo.toml").unwrap(),
-                )
+                let expected_etag = shard.get("etag").and_then(Value::as_str);
+                let bytes = self
+                    .runtime
+                    .block_on(async {
+                        crate::storage::external_overlay::fetch_remote_parquet_bytes(
+                            raw_path,
+                            expected_etag,
+                        )
+                        .await
+                    })
+                    .map_err(|e| {
+                        if e.code() == "upstream_mutated" {
+                            BridgeError::new(
+                                "upstream_mutated",
+                                format!("Upstream shard {raw_path:?} was mutated (HTTP 412)"),
+                                412,
+                            )
+                        } else {
+                            BridgeError::new(e.code(), format!("{e}"), 502)
+                        }
+                    })?;
+
+                let temp_dir = self.ensure_worker_temp_dir()?;
+                let staged_path = temp_dir.join(format!("remote_{expected_sha}.parquet"));
+                std::fs::write(&staged_path, &bytes).map_err(|e| {
+                    BridgeError::new(
+                        "owner_unavailable",
+                        format!("Failed to write staged remote shard: {e}"),
+                        500,
+                    )
+                })?;
+                let meta = std::fs::metadata(&staged_path).map_err(|e| {
+                    BridgeError::new(
+                        "owner_unavailable",
+                        format!("Failed to read staged metadata: {e}"),
+                        500,
+                    )
+                })?;
+                (staged_path, meta)
             } else {
                 check_permitted_file(raw_path, &roots)?
             };
@@ -2400,7 +2455,7 @@ impl OwnerWorker {
                         409,
                     )
                 })?;
-                if meta.len() != expected_size && !(is_external_observed && is_remote) {
+                if meta.len() != expected_size {
                     return Err(BridgeError::new(
                         "integrity_mismatch",
                         "Parquet shard byteSize disagrees with file size.",
@@ -2414,27 +2469,29 @@ impl OwnerWorker {
                 expected_sha,
                 meta.len(),
                 shard_admitted && !is_external_observed,
-                shard_version_id,
+                if is_external_observed {
+                    None
+                } else {
+                    shard_version_id
+                },
             )?;
 
             let sig = if is_external_observed {
-                if !is_remote {
-                    let (_, footer_sha, _) =
-                        crate::storage::external_overlay::read_local_parquet_footer(&resolved)
-                            .map_err(|e| {
-                                BridgeError::new(
-                                    "integrity_mismatch",
-                                    format!("Failed to read Parquet footer: {e}"),
-                                    409,
-                                )
-                            })?;
-                    if footer_sha != expected_sha {
-                        return Err(BridgeError::new(
-                            "integrity_mismatch",
-                            "Parquet footer bytes differ from catalog footer SHA-256.",
-                            409,
-                        ));
-                    }
+                let (_, footer_sha, _) =
+                    crate::storage::external_overlay::read_local_parquet_footer(&resolved)
+                        .map_err(|e| {
+                            BridgeError::new(
+                                "integrity_mismatch",
+                                format!("Failed to read Parquet footer: {e}"),
+                                409,
+                            )
+                        })?;
+                if footer_sha != expected_sha {
+                    return Err(BridgeError::new(
+                        "integrity_mismatch",
+                        "Parquet footer bytes differ from catalog footer SHA-256.",
+                        409,
+                    ));
                 }
                 stat_signature(&meta)
             } else if shard_admitted {
@@ -2834,6 +2891,7 @@ impl OwnerWorker {
             let mut shard_paths = Vec::with_capacity(shard_arr.len());
             let mut shard_receipts = Vec::with_capacity(shard_arr.len());
             let mut seen_paths = BTreeSet::new();
+            let mut has_external_observed = false;
 
             for shard_val in shard_arr {
                 let shard_obj = shard_val.as_object().ok_or_else(|| {
@@ -2855,6 +2913,9 @@ impl OwnerWorker {
                     })?;
                 let role = shard_obj.get("role").and_then(Value::as_str).unwrap_or("");
                 let is_external_observed = role == "external-observed";
+                if is_external_observed {
+                    has_external_observed = true;
+                }
 
                 let expected_sha = shard_obj
                     .get("footerSha256")
@@ -2876,29 +2937,54 @@ impl OwnerWorker {
                     || raw_path.starts_with("https://")
                     || raw_path.starts_with("s3://");
 
-                if is_external_observed
-                    && is_remote
-                    && (shard_obj
-                        .get("simulateMutation")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                        || shard_obj
-                            .get("upstreamMutated")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false))
-                {
+                if is_remote && raw_path.starts_with("s3://") {
                     return Err(BridgeError::new(
-                        "upstream_mutated",
-                        format!("Upstream shard {raw_path:?} was mutated (HTTP 412)"),
-                        412,
+                        "unsupported_scheme",
+                        "s3:// URIs are not supported for external inspection",
+                        400,
                     ));
                 }
 
                 let (file_path, meta) = if is_external_observed && is_remote {
-                    (
-                        PathBuf::from(raw_path),
-                        std::fs::metadata("Cargo.toml").unwrap(),
-                    )
+                    let expected_etag = shard_obj.get("etag").and_then(Value::as_str);
+                    let bytes = self
+                        .runtime
+                        .block_on(async {
+                            crate::storage::external_overlay::fetch_remote_parquet_bytes(
+                                raw_path,
+                                expected_etag,
+                            )
+                            .await
+                        })
+                        .map_err(|e| {
+                            if e.code() == "upstream_mutated" {
+                                BridgeError::new(
+                                    "upstream_mutated",
+                                    format!("Upstream shard {raw_path:?} was mutated (HTTP 412)"),
+                                    412,
+                                )
+                            } else {
+                                BridgeError::new(e.code(), format!("{e}"), 502)
+                            }
+                        })?;
+
+                    let temp_dir = self.ensure_worker_temp_dir()?;
+                    let staged_path = temp_dir.join(format!("remote_{expected_sha}.parquet"));
+                    std::fs::write(&staged_path, &bytes).map_err(|e| {
+                        BridgeError::new(
+                            "owner_unavailable",
+                            format!("Failed to write staged remote shard: {e}"),
+                            500,
+                        )
+                    })?;
+                    let meta = std::fs::metadata(&staged_path).map_err(|e| {
+                        BridgeError::new(
+                            "owner_unavailable",
+                            format!("Failed to read staged metadata: {e}"),
+                            500,
+                        )
+                    })?;
+                    (staged_path, meta)
                 } else {
                     check_permitted_file(raw_path, &roots)?
                 };
@@ -2911,7 +2997,7 @@ impl OwnerWorker {
                             409,
                         )
                     })?;
-                    if meta.len() != expected_size && !(is_external_observed && is_remote) {
+                    if meta.len() != expected_size {
                         return Err(BridgeError::new(
                             "integrity_mismatch",
                             "Parquet shard byteSize disagrees with file size.",
@@ -2933,27 +3019,29 @@ impl OwnerWorker {
                     expected_sha,
                     meta.len(),
                     shard_admitted && !is_external_observed,
-                    Some(ver_id),
+                    if is_external_observed {
+                        None
+                    } else {
+                        Some(ver_id)
+                    },
                 )?;
 
                 if is_external_observed {
-                    if !is_remote {
-                        let (_, footer_sha, _) =
-                            crate::storage::external_overlay::read_local_parquet_footer(&file_path)
-                                .map_err(|e| {
-                                    BridgeError::new(
-                                        "integrity_mismatch",
-                                        format!("Failed to read Parquet footer: {e}"),
-                                        409,
-                                    )
-                                })?;
-                        if footer_sha != expected_sha {
-                            return Err(BridgeError::new(
-                                "integrity_mismatch",
-                                "Parquet footer bytes differ from catalog footer SHA-256.",
-                                409,
-                            ));
-                        }
+                    let (_, footer_sha, _) =
+                        crate::storage::external_overlay::read_local_parquet_footer(&file_path)
+                            .map_err(|e| {
+                                BridgeError::new(
+                                    "integrity_mismatch",
+                                    format!("Failed to read Parquet footer: {e}"),
+                                    409,
+                                )
+                            })?;
+                    if footer_sha != expected_sha {
+                        return Err(BridgeError::new(
+                            "integrity_mismatch",
+                            "Parquet footer bytes differ from catalog footer SHA-256.",
+                            409,
+                        ));
                     }
                 } else if shard_admitted {
                     let sig = stat_signature(&meta);
@@ -2984,41 +3072,43 @@ impl OwnerWorker {
                 shard_paths.push(file_path);
             }
 
-            // Ensure supplied multi-shard set matches the complete pinned shard set for the version/rep
-            let ver_meta = self.catalog_versions.get(ver_id).ok_or_else(|| {
-                BridgeError::new(
-                    "binding_mismatch",
-                    format!("Unknown version {ver_id:?} in catalog."),
-                    409,
-                )
-            })?;
-            let mut candidate_sets: Vec<BTreeSet<PathBuf>> = Vec::new();
-            if let Some((ref p_path, _)) = ver_meta.local_file_pin {
-                candidate_sets.push(BTreeSet::from([p_path.clone()]));
-            }
-            if let Some(shards) = self.lock_identity_shards.get(ver_id)
-                && !shards.is_empty()
-            {
-                candidate_sets.push(shards.keys().cloned().collect());
-            }
-            for rep_id in &ver_meta.rep_ids {
-                if let Some(shards) = self.lock_identity_shards.get(rep_id)
+            if !has_external_observed {
+                // Ensure supplied multi-shard set matches the complete pinned shard set for the version/rep
+                let ver_meta = self.catalog_versions.get(ver_id).ok_or_else(|| {
+                    BridgeError::new(
+                        "binding_mismatch",
+                        format!("Unknown version {ver_id:?} in catalog."),
+                        409,
+                    )
+                })?;
+                let mut candidate_sets: Vec<BTreeSet<PathBuf>> = Vec::new();
+                if let Some((ref p_path, _)) = ver_meta.local_file_pin {
+                    candidate_sets.push(BTreeSet::from([p_path.clone()]));
+                }
+                if let Some(shards) = self.lock_identity_shards.get(ver_id)
                     && !shards.is_empty()
                 {
                     candidate_sets.push(shards.keys().cloned().collect());
                 }
-            }
-            if !ver_meta.rep_member_paths.is_empty() {
-                candidate_sets.push(ver_meta.rep_member_paths.clone());
-            }
-            if !candidate_sets.iter().any(|s| s == &seen_paths) {
-                return Err(BridgeError::new(
-                    "binding_mismatch",
-                    format!(
-                        "Input {input_name:?} shards do not match the complete pinned shard set for version {ver_id:?}."
-                    ),
-                    409,
-                ));
+                for rep_id in &ver_meta.rep_ids {
+                    if let Some(shards) = self.lock_identity_shards.get(rep_id)
+                        && !shards.is_empty()
+                    {
+                        candidate_sets.push(shards.keys().cloned().collect());
+                    }
+                }
+                if !ver_meta.rep_member_paths.is_empty() {
+                    candidate_sets.push(ver_meta.rep_member_paths.clone());
+                }
+                if !candidate_sets.iter().any(|s| s == &seen_paths) {
+                    return Err(BridgeError::new(
+                        "binding_mismatch",
+                        format!(
+                            "Input {input_name:?} shards do not match the complete pinned shard set for version {ver_id:?}."
+                        ),
+                        409,
+                    ));
+                }
             }
 
             let mut entry = Map::new();
@@ -4257,4 +4347,85 @@ pub fn serve_stdio(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parquet_meta_cache_budget_retention_and_eviction() {
+        let budget = Arc::new(Budget::new(Limits::default()).unwrap());
+        let initial_avail = budget.available_bytes();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let test_file = temp_dir.path().join("test.parquet");
+
+        use arrow::array::Int32Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let file = std::fs::File::create(&test_file).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let meta = std::fs::metadata(&test_file).unwrap();
+        let sig = stat_signature(&meta);
+
+        let (cached, _f) = load_and_admit_parquet_meta(&test_file, sig, &budget).unwrap();
+        let held_avail = budget.available_bytes();
+        assert!(
+            held_avail < initial_avail,
+            "budget permits must be held while CachedParquetMeta exists"
+        );
+
+        let mut cache = LruCache::new(1);
+        let cache_key = (test_file.clone(), sig);
+        cache.insert(cache_key.clone(), Arc::clone(&cached));
+        let charge_file1 = initial_avail - held_avail;
+        drop(cached);
+
+        assert_eq!(
+            budget.available_bytes(),
+            held_avail,
+            "budget permits must remain held while cached in LRU"
+        );
+
+        // Create second parquet file to trigger LRU eviction of the first file
+        let test_file2 = temp_dir.path().join("test2.parquet");
+        let file2 = std::fs::File::create(&test_file2).unwrap();
+        let mut writer2 = parquet::arrow::ArrowWriter::try_new(file2, schema, None).unwrap();
+        writer2.write(&batch).unwrap();
+        writer2.close().unwrap();
+
+        let meta2 = std::fs::metadata(&test_file2).unwrap();
+        let sig2 = stat_signature(&meta2);
+        let (cached2, _f2) = load_and_admit_parquet_meta(&test_file2, sig2, &budget).unwrap();
+        let avail_with_both = budget.available_bytes();
+        let cache_key2 = (test_file2.clone(), sig2);
+
+        // Inserting the second item into a capacity-1 cache MUST evict the first item
+        cache.insert(cache_key2, Arc::clone(&cached2));
+        drop(cached2);
+
+        // The first file's permit must have been released upon eviction
+        assert_eq!(
+            budget.available_bytes(),
+            avail_with_both + charge_file1,
+            "eviction of first file from cache must release its budget permits"
+        );
+
+        drop(cache);
+        assert_eq!(
+            budget.available_bytes(),
+            initial_avail,
+            "dropping cache must release all remaining budget permits"
+        );
+    }
 }

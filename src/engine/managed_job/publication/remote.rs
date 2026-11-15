@@ -2032,6 +2032,16 @@ impl Engine {
                     continue;
                 }
                 let intent: RemotePublicationIntent = serde_json::from_str(json)?;
+                let state_key = format!("{REMOTE_STATE_PREFIX}{}", intent.operation);
+                if let Ok(Some((_, _, state))) =
+                    rows.get_record::<RemotePublicationState>(&state_key)
+                    && matches!(
+                        state.phase,
+                        RemotePublicationPhase::Superseded | RemotePublicationPhase::NotFound
+                    )
+                {
+                    continue;
+                }
                 if intent.destination.owned_prefix == destination.owned_prefix {
                     protected_uris.extend(intent.protected_remote_uris);
                 }

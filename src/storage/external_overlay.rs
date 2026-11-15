@@ -179,6 +179,13 @@ pub async fn inspect_external(
         || path_or_uri.starts_with("https://")
         || path_or_uri.starts_with("s3://");
 
+    if path_or_uri.starts_with("s3://") {
+        return Err(Error::refusal(
+            "unsupported_scheme",
+            "s3:// URIs are not supported for direct overlay inspection",
+        ));
+    }
+
     if is_remote {
         inspect_remote_external(path_or_uri, etag).await
     } else {
@@ -251,12 +258,25 @@ async fn inspect_remote_external(
         })?;
 
         // 1. HEAD request for Content-Length and ETag
-        let head_resp = client.head(uri).send().await.map_err(|e| {
+        let mut head_req = client.head(uri);
+        if let Some(exp) = expected_etag
+            && let Ok(hv) = HeaderValue::from_str(exp)
+        {
+            head_req = head_req.header(reqwest_rest::header::IF_MATCH, hv);
+        }
+        let head_resp = head_req.send().await.map_err(|e| {
             Error::refusal(
                 "remote_fetch",
                 format!("HEAD request failed for {uri}: {e}"),
             )
         })?;
+
+        if head_resp.status() == reqwest_rest::StatusCode::PRECONDITION_FAILED {
+            return Err(Error::refusal(
+                "upstream_mutated",
+                "Remote object was mutated (HTTP 412 Precondition Failed)",
+            ));
+        }
 
         if !head_resp.status().is_success() {
             return Err(Error::refusal(
@@ -346,20 +366,55 @@ async fn inspect_remote_external(
             let start = range_bytes.len() - 8 - footer_len;
             range_bytes[start..range_bytes.len() - 8].to_vec()
         } else {
+            if (footer_len as u64)
+                .checked_add(8)
+                .is_none_or(|n| n > content_length)
+            {
+                return Err(Error::refusal(
+                    "invalid_parquet",
+                    "Parquet footer length exceeds file size",
+                ));
+            }
             // Need a separate range request for the larger footer
             let f_start = content_length - 8 - (footer_len as u64);
             let f_end = content_length - 8 - 1;
-            let full_footer_resp = client
-                .get(uri)
-                .header(RANGE, format!("bytes={f_start}-{f_end}"))
-                .send()
-                .await
-                .map_err(|e| {
-                    Error::refusal(
-                        "remote_fetch",
-                        format!("Full footer range request failed: {e}"),
-                    )
-                })?;
+            let mut sec_headers = HeaderMap::new();
+            sec_headers.insert(
+                RANGE,
+                HeaderValue::from_str(&format!("bytes={f_start}-{f_end}")).unwrap(),
+            );
+            if let Some(ref et) = etag
+                && let Ok(hv) = HeaderValue::from_str(et)
+            {
+                sec_headers.insert(reqwest_rest::header::IF_MATCH, hv);
+            }
+            let full_footer_resp =
+                client
+                    .get(uri)
+                    .headers(sec_headers)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        Error::refusal(
+                            "remote_fetch",
+                            format!("Full footer range request failed: {e}"),
+                        )
+                    })?;
+            if full_footer_resp.status() == reqwest_rest::StatusCode::PRECONDITION_FAILED {
+                return Err(Error::refusal(
+                    "upstream_mutated",
+                    "Remote object was mutated (HTTP 412 Precondition Failed)",
+                ));
+            }
+            if !full_footer_resp.status().is_success() {
+                return Err(Error::refusal(
+                    "remote_fetch",
+                    format!(
+                        "Full footer range request failed with status {}",
+                        full_footer_resp.status()
+                    ),
+                ));
+            }
             full_footer_resp
                 .bytes()
                 .await
@@ -398,6 +453,187 @@ async fn inspect_remote_external(
             "feature_required",
             "Remote HTTP/S3 external inspection requires the 'remote' feature",
         ))
+    }
+}
+
+/// Fetches an entire remote Parquet object into memory with If-Match validation.
+#[cfg(feature = "remote")]
+pub async fn fetch_remote_parquet_bytes(uri: &str, expected_etag: Option<&str>) -> Result<Vec<u8>> {
+    if uri.starts_with("s3://") {
+        return Err(Error::refusal(
+            "unsupported_scheme",
+            "s3:// URIs are not supported for direct overlay inspection",
+        ));
+    }
+    use reqwest_rest::header::{HeaderMap, HeaderValue};
+    let client = reqwest_rest::Client::builder()
+        .build()
+        .map_err(|e| Error::refusal("http_client", format!("Failed to create HTTP client: {e}")))?;
+
+    let mut req_headers = HeaderMap::new();
+    if let Some(et) = expected_etag
+        && let Ok(hv) = HeaderValue::from_str(et)
+    {
+        req_headers.insert(reqwest_rest::header::IF_MATCH, hv);
+    }
+
+    let resp = client
+        .get(uri)
+        .headers(req_headers)
+        .send()
+        .await
+        .map_err(|e| {
+            Error::refusal("remote_fetch", format!("GET request failed for {uri}: {e}"))
+        })?;
+
+    if resp.status() == reqwest_rest::StatusCode::PRECONDITION_FAILED {
+        return Err(Error::refusal(
+            "upstream_mutated",
+            "Remote object was mutated (HTTP 412 Precondition Failed)",
+        ));
+    }
+
+    if !resp.status().is_success() {
+        return Err(Error::refusal(
+            "remote_fetch",
+            format!("GET request failed with status {}", resp.status()),
+        ));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| Error::refusal("remote_fetch", format!("Failed to read bytes: {e}")))?;
+    Ok(bytes.to_vec())
+}
+
+#[cfg(not(feature = "remote"))]
+pub async fn fetch_remote_parquet_bytes(
+    _uri: &str,
+    _expected_etag: Option<&str>,
+) -> Result<Vec<u8>> {
+    Err(Error::refusal(
+        "feature_required",
+        "Remote HTTP/S3 external inspection requires the 'remote' feature",
+    ))
+}
+
+fn bound_min(a: &str, b: &str) -> String {
+    if let (Ok(ai), Ok(bi)) = (a.parse::<i64>(), b.parse::<i64>()) {
+        if ai <= bi {
+            a.to_string()
+        } else {
+            b.to_string()
+        }
+    } else if let (Ok(af), Ok(bf)) = (a.parse::<f64>(), b.parse::<f64>()) {
+        if af <= bf {
+            a.to_string()
+        } else {
+            b.to_string()
+        }
+    } else if a <= b {
+        a.to_string()
+    } else {
+        b.to_string()
+    }
+}
+
+fn bound_max(a: &str, b: &str) -> String {
+    if let (Ok(ai), Ok(bi)) = (a.parse::<i64>(), b.parse::<i64>()) {
+        if ai >= bi {
+            a.to_string()
+        } else {
+            b.to_string()
+        }
+    } else if let (Ok(af), Ok(bf)) = (a.parse::<f64>(), b.parse::<f64>()) {
+        if af >= bf {
+            a.to_string()
+        } else {
+            b.to_string()
+        }
+    } else if a >= b {
+        a.to_string()
+    } else {
+        b.to_string()
+    }
+}
+
+fn bound_in_range(val: &str, min: &str, max: &str) -> bool {
+    if let (Ok(vi), Ok(mi), Ok(mxi)) = (val.parse::<i64>(), min.parse::<i64>(), max.parse::<i64>())
+    {
+        vi >= mi && vi <= mxi
+    } else if let (Ok(vf), Ok(mf), Ok(mxf)) =
+        (val.parse::<f64>(), min.parse::<f64>(), max.parse::<f64>())
+    {
+        vf >= mf && vf <= mxf
+    } else {
+        val >= min && val <= max
+    }
+}
+
+fn extract_column_strings(col: &Arc<dyn Array>) -> Vec<String> {
+    let mut out = Vec::with_capacity(col.len());
+    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+        for i in 0..arr.len() {
+            if !arr.is_null(i) {
+                out.push(arr.value(i).to_string());
+            }
+        }
+    } else if let Some(arr) = col
+        .as_any()
+        .downcast_ref::<arrow::array::LargeStringArray>()
+    {
+        for i in 0..arr.len() {
+            if !arr.is_null(i) {
+                out.push(arr.value(i).to_string());
+            }
+        }
+    } else if let Some(arr) = col.as_any().downcast_ref::<arrow::array::StringViewArray>() {
+        for i in 0..arr.len() {
+            if !arr.is_null(i) {
+                out.push(arr.value(i).to_string());
+            }
+        }
+    } else if let Some(arr) = col.as_any().downcast_ref::<arrow::array::Int64Array>() {
+        for i in 0..arr.len() {
+            if !arr.is_null(i) {
+                out.push(arr.value(i).to_string());
+            }
+        }
+    } else if let Some(arr) = col.as_any().downcast_ref::<arrow::array::Int32Array>() {
+        for i in 0..arr.len() {
+            if !arr.is_null(i) {
+                out.push(arr.value(i).to_string());
+            }
+        }
+    }
+    out
+}
+
+fn key_column_matches(
+    col: &Arc<dyn Array>,
+    idx: usize,
+    key_str: &str,
+    key_i64: Option<i64>,
+) -> bool {
+    if col.is_null(idx) {
+        return false;
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+        arr.value(idx) == key_str
+    } else if let Some(arr) = col
+        .as_any()
+        .downcast_ref::<arrow::array::LargeStringArray>()
+    {
+        arr.value(idx) == key_str
+    } else if let Some(arr) = col.as_any().downcast_ref::<arrow::array::StringViewArray>() {
+        arr.value(idx) == key_str
+    } else if let Some(arr) = col.as_any().downcast_ref::<arrow::array::Int64Array>() {
+        key_i64 == Some(arr.value(idx))
+    } else if let Some(arr) = col.as_any().downcast_ref::<arrow::array::Int32Array>() {
+        key_i64.and_then(|v| i32::try_from(v).ok()) == Some(arr.value(idx))
+    } else {
+        false
     }
 }
 
@@ -464,13 +700,13 @@ fn extract_metadata_details(
                     if let Some(m) = min_str {
                         global_min = match global_min {
                             None => Some(m),
-                            Some(cur) => Some(if m < cur { m } else { cur }),
+                            Some(cur) => Some(bound_min(&m, &cur)),
                         };
                     }
                     if let Some(m) = max_str {
                         global_max = match global_max {
                             None => Some(m),
-                            Some(cur) => Some(if m > cur { m } else { cur }),
+                            Some(cur) => Some(bound_max(&m, &cur)),
                         };
                     }
                 }
@@ -556,23 +792,15 @@ impl OverlayDisjointUnionProvider {
             let reader = ParquetRecordBatchReaderBuilder::try_new(f)?.build()?;
             for batch in reader {
                 let batch = batch?;
-                if let Some(col) = batch.column_by_name(&self.local_key_column)
-                    && let Some(str_arr) = col.as_any().downcast_ref::<StringArray>()
-                {
-                    for i in 0..str_arr.len() {
-                        if !str_arr.is_null(i) {
-                            local_keys.insert(str_arr.value(i).to_string());
-                        }
+                if let Some(col) = batch.column_by_name(&self.local_key_column) {
+                    for val in extract_column_strings(col) {
+                        local_keys.insert(val);
                     }
                 }
                 for (pcol, set) in &mut local_partition_values {
-                    if let Some(col) = batch.column_by_name(pcol)
-                        && let Some(str_arr) = col.as_any().downcast_ref::<StringArray>()
-                    {
-                        for i in 0..str_arr.len() {
-                            if !str_arr.is_null(i) {
-                                set.insert(str_arr.value(i).to_string());
-                            }
+                    if let Some(col) = batch.column_by_name(pcol) {
+                        for val in extract_column_strings(col) {
+                            set.insert(val);
                         }
                     }
                 }
@@ -588,11 +816,14 @@ impl OverlayDisjointUnionProvider {
             // Check partition bounds
             for (pcol, pbound) in &shard.partition_bounds {
                 if let Some(local_vals) = local_partition_values.get(pcol) {
-                    // If no local value falls in [pbound.min, pbound.max], shard is disjoint!
-                    let has_overlap = local_vals.iter().any(|lv| {
-                        lv.as_str() >= pbound.min.as_str() && lv.as_str() <= pbound.max.as_str()
-                    });
-                    if !has_overlap && !local_vals.is_empty() {
+                    if local_vals.is_empty() {
+                        is_disjoint = true;
+                        break;
+                    }
+                    let has_overlap = local_vals
+                        .iter()
+                        .any(|lv| bound_in_range(lv, &pbound.min, &pbound.max));
+                    if !has_overlap {
                         is_disjoint = true;
                         break;
                     }
@@ -611,17 +842,17 @@ impl OverlayDisjointUnionProvider {
 
     /// Fast point lookup utilizing PageIndex (build_page_index_selection)
     pub fn point_lookup(&self, key_value: &str) -> Result<Option<RecordBatch>> {
+        let key_i64 = key_value.parse::<i64>().ok();
+
         // 1. Check local active first
         if self.local_active_path.exists() {
             let f = File::open(&self.local_active_path)?;
             let reader = ParquetRecordBatchReaderBuilder::try_new(f)?.build()?;
             for batch in reader {
                 let batch = batch?;
-                if let Some(col) = batch.column_by_name(&self.local_key_column)
-                    && let Some(str_arr) = col.as_any().downcast_ref::<StringArray>()
-                {
-                    for i in 0..str_arr.len() {
-                        if !str_arr.is_null(i) && str_arr.value(i) == key_value {
+                if let Some(col) = batch.column_by_name(&self.local_key_column) {
+                    for i in 0..col.len() {
+                        if key_column_matches(col, i, key_value, key_i64) {
                             // Check if tombstone
                             if let Some(ref tcol_name) = self.local_tombstone_column
                                 && let Some(tcol) = batch.column_by_name(tcol_name)
@@ -667,7 +898,7 @@ impl OverlayDisjointUnionProvider {
                     remote_key_name,
                     "",
                     key_value,
-                    None,
+                    key_i64,
                     0,
                     0,
                 )
@@ -684,11 +915,9 @@ impl OverlayDisjointUnionProvider {
             let reader = read_builder.build()?;
             for batch in reader {
                 let batch = batch?;
-                if let Some(col) = batch.column_by_name(remote_key_name)
-                    && let Some(str_arr) = col.as_any().downcast_ref::<StringArray>()
-                {
-                    for i in 0..str_arr.len() {
-                        if !str_arr.is_null(i) && str_arr.value(i) == key_value {
+                if let Some(col) = batch.column_by_name(remote_key_name) {
+                    for i in 0..col.len() {
+                        if key_column_matches(col, i, key_value, key_i64) {
                             return Ok(Some(batch.slice(i, 1)));
                         }
                     }

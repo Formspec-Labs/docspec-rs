@@ -565,6 +565,15 @@ impl Engine {
         self.inner
             .objects
             .validate_retained_path(&witness.reference.path)?;
+        let target = Path::new(&witness.reference.path);
+        if let Ok(meta) = std::fs::symlink_metadata(target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(Error::refusal(
+                "invalid_path",
+                "retained witness path must be a regular non-symlink file",
+            ));
+        }
         let ident = crate::catalog::lifecycle_ident(&witness.reference.owner);
         let exists = self
             .inner
@@ -590,9 +599,7 @@ impl Engine {
                     "job witness reference is not protected under its owning dataset",
                 ));
             }
-        } else if self.inner.objects.retained_prefix().is_some()
-            || path_inside_root(&witness.reference.path, &self.inner.root)
-        {
+        } else {
             return Err(Error::refusal(
                 "managed_job_identity",
                 "job witness owner dataset is missing or unprotected",
@@ -1307,29 +1314,6 @@ pub(crate) fn verify_witness_local(witness: &JobArtifactWitness, budget: &Budget
         &witness.sha256,
         &witness.reference.digest,
     )
-}
-
-fn path_inside_root(candidate: &str, root: &Path) -> bool {
-    let candidate_path = Path::new(candidate);
-    let resolved_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let resolved_candidate = if candidate_path.is_absolute() {
-        std::fs::canonicalize(candidate_path).unwrap_or_else(|_| {
-            candidate_path
-                .parent()
-                .and_then(|parent| std::fs::canonicalize(parent).ok())
-                .map_or_else(
-                    || candidate_path.to_path_buf(),
-                    |parent| {
-                        candidate_path
-                            .file_name()
-                            .map_or(parent.clone(), |name| parent.join(name))
-                    },
-                )
-        })
-    } else {
-        resolved_root.join(candidate_path)
-    };
-    resolved_candidate.starts_with(&resolved_root)
 }
 
 fn sha256(bytes: &[u8]) -> String {
