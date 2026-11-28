@@ -94,21 +94,13 @@ boundary through Dagster and public CLI/HTTP startup. It does not qualify unknow
 native-commit outcomes, power loss, arbitrary types, remote destructive
 maintenance/restore, full prefix storage/request accounting, or throughput.
 
-## Root execution
+## Historical execution
 
-Use the already retained Python environment containing Dagster and PyArrow, and
-an already built CLI with `remote,test-util`. Resolve only the existing provider
-credential reference into the same environment names used by
-`experiments/dagster-retained-provider.py`; set `DOCSPEC_BINARY` and the exact
-`DOCSPEC_QUALIFICATION_ID` above. Run normal Python (no `-O`):
-
-```sh
-<qualified-python> experiments/dagster-inflight-provider.py <fresh-absolute-evidence-directory>
-```
-
-Capture stdout/stderr outside that directory before invoking the runner so
-preflight failures are retained too. No build, provider access, or secret access
-was performed while authoring this artifact.
+`experiments/dagster-retained-provider.py` and the Dagster adapter were retired
+in `ss-g27q` and remain in the pre-removal commit `6e520c2`. This protocol is a
+historical record, not a runnable procedure. The separate completed-response
+experiment is documented in its
+[retained receipt](../docs/reviews/dagster-retained-provider-2026-10-11/receipt.json).
 
 ## Observed failure and explicit reconciliation
 
