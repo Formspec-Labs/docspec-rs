@@ -78,6 +78,8 @@ jobs:
           name: docspec-linux-amd64-${{ github.sha }}
           path: ${{ runner.temp }}/docspec-artifact
       - uses: ./.github/actions/setup-python-project
+        with:
+          tesseract: true
       - uses: ./.github/actions/setup-node-project
       - name: Pin this binary in the checkout
         env:

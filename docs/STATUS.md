@@ -784,8 +784,10 @@ records a fresh loopback Rust host backed by the retained R2/Basin namespace.
 The real Dagster job loses one completed Update response, retries the identical
 request once, and receives the exact original result while the newer selection
 and all visible lifecycle records stay unchanged. No material phase-work event
-occurs. The [runner](../experiments/dagster-retained-provider.py) reuses the
-existing relay and adapter. The [review](reviews/dagster-retained-provider-review-2026-10-11.md)
+occurs. The runner (`experiments/dagster-retained-provider.py`) and the Dagster
+adapter were retired in `ss-g27q`; both remain in the pre-removal commit
+`6e520c2`. The receipt remains the historical record. The
+[review](reviews/dagster-retained-provider-review-2026-10-11.md)
 distinguishes this completed-response recovery from worker loss during unfinished
 remote processing, provider request counts and throughput; those are unqualified.
 

@@ -77,17 +77,6 @@ procedure for a completed artifact; known retired points remain refused.
 Use `plan-restore-point-retirement` and `retire-restore-points` to end selected
 restore promises. Retirement and physical deletion remain separate operations.
 
-## Schedule operations with Dagster
-
-The [Dagster adapter](adapters/dagster/README.md) submits bounded native requests
-to one local Rust HTTP host. It preserves operation IDs across uncertain retries
-and leaves lifecycle decisions in Rust. Local tests cover completion-response
-loss, Python worker death and cold Rust-host recovery after retained processing.
-Every advertised local route has successful native execution. Provider recovery
-also passes for worker and host loss after retained readback, before final
-publication, using separate processes on one computer. See
-[current status](docs/STATUS.md) for the exact boundary and retained evidence.
-
 ## Qualify remote storage
 
 The optional `remote` feature supplies maintained Iceberg REST and S3 adapters.
