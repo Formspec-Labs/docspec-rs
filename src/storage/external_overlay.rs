@@ -890,7 +890,7 @@ impl OverlayDisjointUnionProvider {
             let schema = builder.schema().clone();
 
             let rgs: Vec<usize> = (0..meta.num_row_groups()).collect();
-            let selection = if meta.column_index().is_some() && meta.offset_index().is_some() {
+            let selection = if meta.page_index().is_some_and(|index| index.is_complete()) {
                 build_page_index_selection(
                     &meta,
                     &schema,

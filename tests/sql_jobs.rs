@@ -710,9 +710,11 @@ async fn joins_two_pinned_tables_with_file_and_receipt() {
     let description = datafusion::physical_plan::displayable(plan.as_ref())
         .indent(true)
         .to_string();
-    // apache/datafusion-iceberg plans a DataSourceExec, not IcebergTableScan.
+    // apache/datafusion-iceberg plans a DataSourceExec, not IcebergTableScan,
+    // reading only `id` with the filter pushed into the scan.
     assert!(
-        description.contains("format=iceberg, projection=[id], predicate=id = 1"),
+        description.contains("format=iceberg, projection=[id],")
+            && description.contains("predicate=id = 1"),
         "{description}"
     );
     job.register_parquet("f", &root.path().join("input.parquet"))

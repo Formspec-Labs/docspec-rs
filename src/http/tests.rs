@@ -229,11 +229,12 @@ async fn arrow_ipc_write_streaming_on_run_and_updates_run() {
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
+        // iceberg-rust reads Iceberg `binary` as Arrow `Binary`.
         let blobs = b
             .column_by_name("blob")
             .unwrap()
             .as_any()
-            .downcast_ref::<arrow::array::LargeBinaryArray>()
+            .downcast_ref::<arrow::array::BinaryArray>()
             .unwrap();
         for row in 0..b.num_rows() {
             names.push((

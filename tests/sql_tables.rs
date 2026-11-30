@@ -280,7 +280,6 @@ pub(super) async fn count(table: &Table, predicate: &str) -> i64 {
             "current",
             Arc::new(
                 iceberg_datafusion::IcebergStaticTableProvider::try_new_from_table(table.clone())
-                    .await
                     .unwrap(),
             ),
         )

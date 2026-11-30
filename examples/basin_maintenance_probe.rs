@@ -371,7 +371,9 @@ async fn observe(
     let ctx = context(args)?;
     ctx.register_table(
         "probe",
-        Arc::new(IcebergStaticTableProvider::try_new_from_table(table.clone()).await?),
+        Arc::new(IcebergStaticTableProvider::try_new_from_table(
+            table.clone(),
+        )?),
     )?;
     let scan_started_at_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -945,7 +947,9 @@ async fn race(catalog: Arc<dyn Catalog>, table: Table, args: &Args) -> Result<Va
         let ctx = context(args)?;
         ctx.register_table(
             "current",
-            Arc::new(IcebergStaticTableProvider::try_new_from_table(current.clone()).await?),
+            Arc::new(IcebergStaticTableProvider::try_new_from_table(
+                current.clone(),
+            )?),
         )?;
         let remaining = scalar(
             &ctx,
@@ -963,7 +967,7 @@ async fn race(catalog: Arc<dyn Catalog>, table: Table, args: &Args) -> Result<Va
         let ctx = context(args)?;
         ctx.register_table(
             "current",
-            Arc::new(IcebergStaticTableProvider::try_new_from_table(latest).await?),
+            Arc::new(IcebergStaticTableProvider::try_new_from_table(latest)?),
         )?;
         let rows = scalar(
             &ctx,
@@ -1044,7 +1048,7 @@ mod native_tests {
         let ctx = context(&args)?;
         ctx.register_table(
             "current",
-            Arc::new(IcebergStaticTableProvider::try_new_from_table(table).await?),
+            Arc::new(IcebergStaticTableProvider::try_new_from_table(table)?),
         )?;
         assert_eq!(
             scalar(
@@ -1476,7 +1480,9 @@ async fn day_count(table: &Table, day: i32, rows: usize, args: &Args) -> Result<
     let ctx = context(args)?;
     ctx.register_table(
         "current",
-        Arc::new(IcebergStaticTableProvider::try_new_from_table(table.clone()).await?),
+        Arc::new(IcebergStaticTableProvider::try_new_from_table(
+            table.clone(),
+        )?),
     )?;
     let count = scalar(
         &ctx,

@@ -143,11 +143,14 @@ async fn refused_compaction_keeps_the_batch_and_the_rows() {
     let (_scratch, job, _) = retained_job(payloads()[1].1).await;
     let native = crate::budget::without_retained_compaction(&job.context);
     let cases = [
-        // New with the outer-join wrap: its output shares the build's views.
+        // A join emitting build rows last shares the build's views. Under
+        // DataFusion 56 a left join's unmatched rows mostly come in new
+        // buffers; an anti join's still share them.
         (
-            "outer join output",
+            "anti join output",
             format!(
-                "SELECT big.k, big.body FROM {BIG_VIEWS} LEFT JOIN mid ON big.k = mid.k \
+                "SELECT j.k, j.body FROM (SELECT big.k, big.body FROM {BIG_VIEWS} \
+                 WHERE NOT EXISTS (SELECT 1 FROM mid WHERE mid.k = big.k)) AS j \
                  CROSS JOIN tiny"
             ),
             "HashJoinExec",
@@ -352,10 +355,16 @@ async fn round_robin_repartition_charges_sliced_join_output_once() {
         charges.push((name, peak.saturating_sub(build), retained));
     }
     eprintln!("pool peak above the join build against retained step bytes: {charges:?}");
+    // Waiting batches charged once hold at most the whole output, about the
+    // retained bytes; charged per slice, the same rows measured 16x
+    // (ct-n5ec). DataFusion 56 lets more wait than 55 did (0.8x, not 0.1x):
+    // the channel gate is unchanged, but its join emits compact output
+    // without the copies that paced 55's. Each waiting batch reserves pool
+    // memory first and spills when refused, so the pool still bounds it.
     assert!(
         charges
             .iter()
-            .all(|(_, waiting, retained)| *waiting < *retained / 4),
+            .all(|(_, waiting, retained)| *waiting < 2 * *retained),
         "pool peak above the join build against retained step bytes: {charges:?}"
     );
 }
@@ -593,7 +602,7 @@ async fn outer_join_shapes_keep_their_rows_and_charge_once() {
          copied batches): {results:#?}"
     );
     for (payload, case, emission, retained, charged, unguarded, copied) in &results {
-        let (Some(charged), Some(unguarded)) = (charged, unguarded) else {
+        let (Some(charged), Some(_)) = (charged, unguarded) else {
             failures.push(format!("{payload}, {case}: no cross join build"));
             continue;
         };
@@ -603,23 +612,24 @@ async fn outer_join_shapes_keep_their_rows_and_charge_once() {
                 "{payload}, {case}: charged {charged} for {retained}"
             ));
         }
-        // Without the rule the list fixture inflates, so the check above can
-        // see the rule. Views may not: Arrow's output coalescer copies the
-        // strings of a batch that uses under half of its buffers (arrow-select
-        // 58.4 coalesce/byte_view.rs), every range of a nested-loop build and,
-        // depending on how two workers' repartition packed the build, a hash
-        // join's unmatched rows. Unguarded view charges ranged 1.06x to 12.8x
-        // between runs of the same shape.
-        if *emission == Emission::Sliced && *payload != "string view" && *unguarded < 2 * retained {
-            failures.push(format!(
-                "{payload}, {case}: sliced, yet {unguarded} unguarded for {retained}"
-            ));
-        }
         // A whole batch of text owns its buffers. Views may still share the
         // build's and be copied by view compaction.
         if *emission == Emission::Whole && *payload != "string view" && *copied > 0 {
             failures.push(format!("{payload}, {case}: {copied} whole batches copied"));
         }
+    }
+    // Without the rule some shape must inflate, or the charge check above
+    // cannot see the rule. Which shapes do is upstream behavior: DataFusion 55
+    // charged every sliced list shape 6x to 12x; 56 packs those rows into new
+    // buffers (at most 1.6x for any sliced shape), so under 56 the check sees
+    // the rule through string-view anti and unbuffered left joins (about
+    // 12x). Unguarded view charges also vary between runs of one shape (1.06x
+    // to 12.8x under 55).
+    if !results
+        .iter()
+        .any(|(.., retained, _, unguarded, _)| unguarded.is_some_and(|bytes| bytes >= 2 * retained))
+    {
+        failures.push("no shape inflates without the rule".to_owned());
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

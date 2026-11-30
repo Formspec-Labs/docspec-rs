@@ -3,7 +3,7 @@
 use crate::{Error, Result, budget::Budget};
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion::{
-    common::{DataFusionError, ExprSchema, ScalarValue},
+    common::{DataFusionError, ScalarValue},
     execution::SessionState,
     logical_expr::{
         ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
@@ -194,13 +194,6 @@ impl ScalarUDFImpl for Admitted {
     fn aliases(&self) -> &[String] {
         self.native.aliases()
     }
-    #[expect(
-        deprecated,
-        reason = "preserve the pinned native scalar display-name delegation"
-    )]
-    fn display_name(&self, args: &[Expr]) -> datafusion::common::Result<String> {
-        self.native.display_name(args)
-    }
     fn schema_name(&self, args: &[Expr]) -> datafusion::common::Result<String> {
         self.native.schema_name(args)
     }
@@ -215,10 +208,6 @@ impl ScalarUDFImpl for Admitted {
         args: ReturnFieldArgs,
     ) -> datafusion::common::Result<FieldRef> {
         self.native.return_field_from_args(args)
-    }
-    #[expect(deprecated, reason = "preserve maintained scalar nullability behavior")]
-    fn is_nullable(&self, args: &[Expr], schema: &dyn ExprSchema) -> bool {
-        self.native.is_nullable(args, schema)
     }
     fn coerce_types(&self, args: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
         self.native.coerce_types(args)

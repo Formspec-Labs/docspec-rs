@@ -1228,26 +1228,29 @@ fn read_single_parquet_slice(
         .row_groups_read
         .saturating_add(selected_rgs.len());
 
-    if let Some(offset_index) = metadata.offset_index() {
+    if let Some(page_index) = metadata
+        .page_index()
+        .filter(|index| index.has_offset_indexes())
+    {
         for &(rg_idx, rg_needed_start, rg_needed_end) in &rg_spans {
-            let rg_rows = usize::try_from(metadata.row_group(rg_idx).num_rows()).unwrap_or(0);
-            if let Some(rg_offsets) = offset_index.get(rg_idx) {
-                for col_off in rg_offsets {
-                    let page_locations = col_off.page_locations();
-                    for (p_idx, loc) in page_locations.iter().enumerate() {
-                        let p_start = usize::try_from(loc.first_row_index).unwrap_or(0);
-                        let p_end = page_locations
-                            .get(p_idx + 1)
-                            .and_then(|n| usize::try_from(n.first_row_index).ok())
-                            .unwrap_or(rg_rows);
-                        if p_end > rg_needed_start && p_start < rg_needed_end {
-                            sink.telemetry.pages_scanned =
-                                sink.telemetry.pages_scanned.saturating_add(1);
-                            sink.telemetry.bytes_scanned =
-                                sink.telemetry.bytes_scanned.saturating_add(
-                                    u64::try_from(loc.compressed_page_size.max(0)).unwrap_or(0),
-                                );
-                        }
+            let rg_meta = metadata.row_group(rg_idx);
+            let rg_rows = usize::try_from(rg_meta.num_rows()).unwrap_or(0);
+            let rg_offsets = (0..rg_meta.num_columns())
+                .filter_map(|column| page_index.offset_index(rg_idx, column));
+            for col_off in rg_offsets {
+                let page_locations = col_off.page_locations();
+                for (p_idx, loc) in page_locations.iter().enumerate() {
+                    let p_start = usize::try_from(loc.first_row_index).unwrap_or(0);
+                    let p_end = page_locations
+                        .get(p_idx + 1)
+                        .and_then(|n| usize::try_from(n.first_row_index).ok())
+                        .unwrap_or(rg_rows);
+                    if p_end > rg_needed_start && p_start < rg_needed_end {
+                        sink.telemetry.pages_scanned =
+                            sink.telemetry.pages_scanned.saturating_add(1);
+                        sink.telemetry.bytes_scanned = sink.telemetry.bytes_scanned.saturating_add(
+                            u64::try_from(loc.compressed_page_size.max(0)).unwrap_or(0),
+                        );
                     }
                 }
             }

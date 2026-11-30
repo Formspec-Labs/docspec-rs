@@ -51,7 +51,7 @@ impl Selection {
                 size_of::<bool>() + size_of::<Option<usize>>() + 2 * size_of::<i32>(),
             ))
             .saturating_add(size_of::<Self>() + size_of::<i32>());
-        let memory = reserve_projection(budget, schema, indices.len(), mapping_bytes)?;
+        let memory = reserve_projection(budget, indices.len(), mapping_bytes)?;
         let output = Arc::new(schema.project(indices)?);
         let file = located && indices.contains(&roots.len());
         let row = located && indices.contains(&(roots.len() + 1));
@@ -153,34 +153,16 @@ impl Selection {
 /// Admits the mapping and projected schema before allocating either.
 pub(crate) fn reserve_projection(
     budget: &Budget,
-    schema: &SchemaRef,
     columns: usize,
     mapping_bytes: usize,
 ) -> Result<OwnedSemaphorePermit> {
-    // Arrow project shares Field objects, builds a field-handle vector, converts
-    // it to an Arc slice, and clones schema metadata. Cover both handle arrays
-    // while conversion is in progress. Metadata strings use owned copies.
-    let metadata_bytes = schema
-        .metadata()
-        .iter()
-        .fold(0usize, |bytes, (key, value)| {
-            bytes.saturating_add(key.len()).saturating_add(value.len())
-        });
-    // Reserve spare map buckets and their control bytes conservatively; this
-    // admission estimate is not an allocator-level measurement.
-    let metadata_buckets = schema
-        .metadata()
-        .capacity()
-        .saturating_mul(2)
-        .saturating_add(1);
+    // Arrow project shares Field objects and the reference-counted schema
+    // metadata, builds a field-handle vector and converts it to an Arc slice.
+    // Cover both handle arrays while conversion is in progress.
     let bytes = columns
         .checked_mul(2 * size_of::<Arc<arrow::datatypes::Field>>())
         .and_then(|bytes| {
             bytes.checked_add(mapping_bytes.saturating_add(size_of::<arrow::datatypes::Schema>()))
-        })
-        .and_then(|bytes| bytes.checked_add(metadata_bytes))
-        .and_then(|bytes| {
-            bytes.checked_add(metadata_buckets.saturating_mul(2 * size_of::<String>() + 1))
         })
         .ok_or_else(|| {
             crate::Error::refusal("metadata_capacity", "column selection is too large")

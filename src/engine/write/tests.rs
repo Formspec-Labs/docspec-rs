@@ -1199,11 +1199,12 @@ async fn native_uint64_and_binary_support_across_build_update_query_read_keys_an
         .downcast_ref::<Decimal128Array>()
         .unwrap();
     assert_eq!(uid_col.value(0), i128::from(high_u64));
+    // iceberg-rust reads Iceberg `binary` as Arrow `Binary`.
     let payload_col = key_batches[0]
         .column_by_name("payload")
         .unwrap()
         .as_any()
-        .downcast_ref::<LargeBinaryArray>()
+        .downcast_ref::<BinaryArray>()
         .unwrap();
     assert_eq!(payload_col.value(0), b"\xde\xad\xbe\xef");
 

@@ -552,7 +552,7 @@ fn encode_cell_with_budget(
         DataType::FixedSizeList(_, _) => {
             let a = downcast::<FixedSizeListArray>(array, dtype)?;
             let range = checked_view_range(
-                i64::from(a.value_offset(index)),
+                i64::try_from(a.value_offset_at(index)).unwrap_or(i64::MAX),
                 i64::from(a.value_length()),
                 a.values().len(),
             )?;

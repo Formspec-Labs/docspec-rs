@@ -323,7 +323,11 @@ impl Job {
             .with_allow_statements(false);
         let frame = self.context.sql_with_options(sql, options).await?;
         crate::query::validate_immutable_functions(frame.logical_plan())?;
-        Ok(frame)
+        let (state, plan) = frame.into_parts();
+        Ok(DataFrame::new(
+            state,
+            crate::budget::declare_schema_metadata(plan)?,
+        ))
     }
 
     /// Computes a named step once, reserving retained batches or spilling to disk.
@@ -526,11 +530,9 @@ impl Job {
             // the engine's current-schema reader; every other head is unchanged.
             Some((_, true)) => crate::query::table(table, self.budget.clone(), None)?,
             Some((snapshot, false)) => std::sync::Arc::new(
-                IcebergStaticTableProvider::try_new_from_table_snapshot(table, snapshot).await?,
+                IcebergStaticTableProvider::try_new_from_table_snapshot(table, snapshot)?,
             ),
-            None => {
-                std::sync::Arc::new(IcebergStaticTableProvider::try_new_from_table(table).await?)
-            }
+            None => std::sync::Arc::new(IcebergStaticTableProvider::try_new_from_table(table)?),
         };
         self.context.register_table(
             name,

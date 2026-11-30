@@ -85,6 +85,12 @@ async fn cumulative_scalar_output_fits_without_changing_the_byte_allowance() {
             357,
         ),
         (
+            // A merged sort beneath another: each pair is fitted.
+            "nested_sort",
+            "SELECT sum(value) AS n FROM (SELECT value FROM (SELECT value FROM (SELECT value FROM (SELECT value FROM generate_series(1,60) UNION ALL SELECT value FROM generate_series(61,120)) ORDER BY json_array(repeat('x',cast(value AS BIGINT)*4)) DESC LIMIT 5) UNION ALL SELECT value FROM (SELECT value FROM (SELECT value FROM generate_series(121,180) UNION ALL SELECT value FROM generate_series(181,240)) ORDER BY json_array(repeat('x',cast(value AS BIGINT)*4)) ASC LIMIT 5)) ORDER BY json_array(repeat('x',cast(value AS BIGINT)*4)) DESC LIMIT 3)",
+            372,
+        ),
+        (
             "window_lag",
             "SELECT sum(length(n)) AS n FROM (SELECT lag(json_array(concat(cast(value AS VARCHAR),repeat('x',64)))) OVER (ORDER BY value) AS n FROM generate_series(1,40))",
             2721,
@@ -306,7 +312,7 @@ async fn pinned_whatwg_resolver_corpus_has_no_unrecorded_deviation() {
         }
     }
     eprintln!(
-        "resolver corpus:{} cases; known upstream file-URL deviations:{} {:?}",
+        "resolver corpus:{} cases; known upstream deviations:{} {:?}",
         cases.len(),
         deviations.len(),
         deviations

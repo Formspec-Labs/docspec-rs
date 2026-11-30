@@ -505,11 +505,7 @@ async fn unqualified_schema_interpretations_refuse_before_reading_payload() {
 async fn transient_native_column_is_validated_and_charged_before_removal() {
     let (_root, _catalog, original, _) = fixture().await;
     let tasks = storage::schema::plan_files(&original).await.unwrap();
-    let mut batches = original
-        .reader_builder()
-        .with_batch_size(2)
-        .with_data_file_concurrency_limit(1)
-        .build()
+    let mut batches = crate::storage::serial_reader(original.reader_builder(), 2, true)
         .read(tasks)
         .unwrap()
         .stream();

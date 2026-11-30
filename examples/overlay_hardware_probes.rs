@@ -410,11 +410,13 @@ async fn run_probe_2(
     let schema = builder.schema().clone();
 
     assert!(
-        meta.column_index().is_some(),
+        meta.page_index()
+            .is_some_and(|index| index.has_column_indexes()),
         "column_index must be present"
     );
     assert!(
-        meta.offset_index().is_some(),
+        meta.page_index()
+            .is_some_and(|index| index.has_offset_indexes()),
         "offset_index must be present"
     );
 

@@ -905,7 +905,7 @@ pub(super) fn encode_array_value(
                 .as_any()
                 .downcast_ref::<FixedSizeListArray>()
                 .ok_or_else(|| downcast_err(dtype))?;
-            let start = a.value_offset(index) as usize;
+            let start = a.value_offset_at(index);
             let len = a.value_length() as usize;
             encode_list_range(a.values().as_ref(), start, start + len, depth + 1, budget)
         }

@@ -260,6 +260,25 @@ pub async fn read_batches_observed(
     Ok((stream, observation))
 }
 
+/// Builds the engine's Iceberg reader: one data file at a time, in batches of
+/// `batch_rows` rows. Page-level row selection stays off. Pass
+/// `prune_row_groups = false` when the caller must see every stored row.
+pub(crate) fn serial_reader(
+    builder: iceberg::arrow::ArrowReaderBuilder,
+    batch_rows: usize,
+    prune_row_groups: bool,
+) -> iceberg::arrow::ArrowReader {
+    builder
+        .with_options(
+            iceberg::arrow::ArrowReaderOptions::builder()
+                .with_data_file_concurrency_limit(1)
+                .with_batch_size(batch_rows)
+                .with_row_group_filtering_enabled(prune_row_groups)
+                .build(),
+        )
+        .build()
+}
+
 async fn read_projected_batches_inner(
     table: &Table,
     budget: &Budget,
@@ -318,12 +337,7 @@ async fn read_projected_batches_inner(
     } else {
         tasks.boxed()
     };
-    let result = table
-        .reader_builder()
-        .with_data_file_concurrency_limit(1)
-        .with_batch_size(batch_rows)
-        .build()
-        .read(tasks)?;
+    let result = serial_reader(table.reader_builder(), batch_rows, true).read(tasks)?;
     if let Some(observation) = &observation {
         observation.attach(&result);
     }

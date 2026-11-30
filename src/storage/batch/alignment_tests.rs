@@ -341,8 +341,7 @@ fn native_alignment_reorders_columns_without_copying_view_buffers() {
     ])
     .unwrap();
     let target = Schema::new(vec![
-        Field::new("first", DataType::Utf8, false)
-            .with_metadata([("PARQUET:field_id".into(), "17".into())].into()),
+        Field::new("first", DataType::Utf8, false).with_metadata([("PARQUET:field_id", "17")]),
         Field::new("second", DataType::Utf8, false),
         Field::new("day", DataType::Date32, false),
     ]);
@@ -425,8 +424,8 @@ fn native_alignment_preserves_view_storage_and_nested_field_identity() {
         ("list", list as Arc<dyn Array>),
     ])
     .unwrap();
-    let child = Field::new("element", DataType::Utf8, false)
-        .with_metadata([("PARQUET:field_id".into(), "41".into())].into());
+    let child =
+        Field::new("element", DataType::Utf8, false).with_metadata([("PARQUET:field_id", "41")]);
     let target = Schema::new(vec![
         Field::new("text", DataType::Utf8, false),
         Field::new("binary", DataType::Binary, false),

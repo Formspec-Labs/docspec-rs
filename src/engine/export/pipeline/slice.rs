@@ -344,15 +344,19 @@ fn build_page_index_selection_for_query(
     query: &ChildSliceQuery<'_>,
 ) -> Option<RowSelection> {
     let col_idx = schema.index_of(query.key_col).ok()?;
-    let column_index = metadata.column_index()?;
-    let offset_index = metadata.offset_index()?;
+    let page_index = metadata.page_index().filter(|index| index.is_complete())?;
 
     let mut selectors = Vec::new();
     for &rg_idx in matching_rgs {
         let rg_meta = metadata.row_group(rg_idx);
         let rg_rows = usize::try_from(rg_meta.num_rows()).ok()?;
-        let rg_col_idx = column_index.get(rg_idx)?.get(col_idx)?;
-        let rg_off_idx = offset_index.get(rg_idx)?.get(col_idx)?;
+        // A column written without statistics has no index: read the whole
+        // row group, as parquet 59's `NONE` entry did.
+        let Some(rg_col_idx) = page_index.column_index(rg_idx, col_idx) else {
+            selectors.push(RowSelector::select(rg_rows));
+            continue;
+        };
+        let rg_off_idx = page_index.offset_index(rg_idx, col_idx)?;
         let page_locations = rg_off_idx.page_locations();
         if page_locations.is_empty() {
             selectors.push(RowSelector::select(rg_rows));
@@ -407,8 +411,13 @@ fn build_page_index_selection_for_query(
     for &rg_idx in matching_rgs {
         let rg_meta = metadata.row_group(rg_idx);
         let rg_rows = usize::try_from(rg_meta.num_rows()).ok()?;
-        let rg_col_idx = column_index.get(rg_idx)?.get(ord_idx)?;
-        let rg_off_idx = offset_index.get(rg_idx)?.get(ord_idx)?;
+        // A column written without statistics has no index: read the whole
+        // row group, as parquet 59's `NONE` entry did.
+        let Some(rg_col_idx) = page_index.column_index(rg_idx, ord_idx) else {
+            ord_selectors.push(RowSelector::select(rg_rows));
+            continue;
+        };
+        let rg_off_idx = page_index.offset_index(rg_idx, ord_idx)?;
         let page_locations = rg_off_idx.page_locations();
         if page_locations.is_empty() {
             ord_selectors.push(RowSelector::select(rg_rows));
