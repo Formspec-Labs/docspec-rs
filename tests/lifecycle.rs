@@ -370,7 +370,7 @@ async fn exact_readback_idempotency_and_independent_catalog_free_read() {
         .scan()
         .build()
         .unwrap()
-        .to_arrow()
+        .to_arrow(Default::default())
         .await
         .unwrap()
         .try_collect()

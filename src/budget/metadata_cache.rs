@@ -273,7 +273,8 @@ mod tests {
             .parquet_metadata()
             .clone();
         assert!(
-            bare.column_index().is_some(),
+            bare.page_index()
+                .is_some_and(|index| index.has_column_indexes()),
             "the actual maintained reader loaded native page indexes"
         );
         drop(entry);

@@ -30,6 +30,7 @@ mod portable_aggregates;
 mod schema_metadata;
 mod subqueries;
 mod view_compaction;
+pub(crate) use schema_metadata::declared as declare_schema_metadata;
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) use view_compaction::without as without_retained_compaction;
 
@@ -77,6 +78,10 @@ pub struct Budget {
     retention_pool: Arc<dyn MemoryPool>,
     retained_files: Option<Arc<std::sync::Mutex<RetainedFiles>>>,
     retained_existing_bytes: u64,
+    /// The workspace scratch root, or `None` for the OS temporary directory.
+    /// DataFusion creates its spill directory there on first use only, so the
+    /// runtime cannot report it before a spill.
+    scratch: Option<Arc<Path>>,
 }
 
 #[derive(Debug)]
@@ -149,6 +154,7 @@ impl Budget {
             retention_pool: Arc::new(GreedyMemoryPool::new(limits.memory_bytes / 2 / 4)),
             retained_files: None,
             retained_existing_bytes: 0,
+            scratch: scratch.map(Arc::from),
             limits,
         })
     }
@@ -166,11 +172,9 @@ impl Budget {
             ));
         }
         use datafusion::execution::disk_manager::{DiskManager, DiskManagerMode};
-        let paths = self.runtime.disk_manager.temp_dir_paths();
-        let mode = if paths.is_empty() {
-            DiskManagerMode::OsTmpDirectory
-        } else {
-            DiskManagerMode::Directories(paths)
+        let mode = match &self.scratch {
+            Some(scratch) => DiskManagerMode::Directories(vec![scratch.to_path_buf()]),
+            None => DiskManagerMode::OsTmpDirectory,
         };
         // The host admits this retained operation exclusively against other disk
         // work. Reuse its memory/cache/store owners, with one native disk counter
@@ -329,12 +333,12 @@ impl Budget {
             if rule.name() == "ProjectionPushdown" {
                 rules.push(Arc::new(crate::job::fitting::FitProjections));
             }
-            if rule.name() == "SanityCheckPlan" {
-                rules.push(Arc::new(crate::job::fitting::FitFunctions));
-                rules.push(Arc::new(view_compaction::Planner(self.clone())));
-            }
             rules.push(rule);
         }
+        // Fit and compact the final native plan. The physical planner checks
+        // the result's ordering and distribution once, after all rules.
+        rules.push(Arc::new(crate::job::fitting::FitFunctions));
+        rules.push(Arc::new(view_compaction::Planner(self.clone())));
         let config = SessionConfig::new()
             .with_batch_size(self.limits.batch_rows)
             .with_target_partitions(self.limits.compute_threads);
@@ -538,6 +542,32 @@ pub(crate) fn metadata_size(value: &impl serde::Serialize, limit: usize) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine's rules are placed by native rule names; a renamed or
+    /// removed native rule must not drop them silently, as DataFusion 56's
+    /// removal of `SanityCheckPlan` did.
+    #[test]
+    fn engine_physical_rules_are_registered_around_native_ones() {
+        let context = Budget::new(Limits::default()).unwrap().context();
+        let state = context.state();
+        let names: Vec<&str> = state
+            .physical_optimizers()
+            .iter()
+            .map(|rule| rule.name())
+            .collect();
+        let position = |name| names.iter().position(|rule| *rule == name);
+        let pushdown = position("ProjectionPushdown").expect("native projection pushdown");
+        assert_eq!(
+            names[pushdown - 1],
+            "retain_function_output_admission",
+            "{names:?}"
+        );
+        assert_eq!(
+            &names[names.len() - 2..],
+            ["fit_function_output", view_compaction::NAME],
+            "{names:?}"
+        );
+    }
 
     #[test]
     fn retained_profile_uses_native_bloom_read_policy_without_changing_the_host() {

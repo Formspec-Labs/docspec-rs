@@ -740,10 +740,14 @@ async fn joined_output_respects_a_limit_that_each_individual_input_fits() {
             .scan()
             .select(names)
             .with_concurrency_limit(1)
-            .with_batch_size(Some(budget.limits.batch_rows))
             .build()
             .unwrap()
-            .to_arrow()
+            .to_arrow(
+                iceberg::arrow::ArrowReaderOptions::builder()
+                    .with_data_file_concurrency_limit(1)
+                    .with_batch_size(budget.limits.batch_rows)
+                    .build(),
+            )
             .await
             .unwrap();
         futures::pin_mut!(stream);

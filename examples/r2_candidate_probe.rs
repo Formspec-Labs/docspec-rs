@@ -633,7 +633,10 @@ async fn append_tiny(
         ));
     }
     let scan = provider("append_value_scan", opened.scan().build())?;
-    let batches = provider("append_value_reader", scan.to_arrow().await)?;
+    let batches = provider(
+        "append_value_reader",
+        scan.to_arrow(Default::default()).await,
+    )?;
     futures::pin_mut!(batches);
     let mut values = Vec::new();
     while let Some(batch) = provider("append_value_batch", batches.try_next().await)? {

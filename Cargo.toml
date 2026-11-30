@@ -41,19 +41,21 @@ remote = ["dep:iceberg-catalog-rest", "dep:iceberg-storage-opendal", "dep:openda
 [dependencies]
 base64 = "=0.22.1"
 anyhow = "1"
-arrow = { version = "59", features = ["ipc", "json"] }
-arrow-schema = { version = "=59.3.2", features = ["serde"] }
+arrow = { version = "60", features = ["ipc", "json"] }
+arrow-schema = { version = "=60.2.0", features = ["serde"] }
 async-trait = "0.1"
 axum = "0.8"
 blake3 = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-datafusion = "=55.2.0"
-datafusion-substrait = { version = "=55.2.0", default-features = false, optional = true }
+datafusion = "=56.0.0"
+datafusion-substrait = { version = "=56.0.0", default-features = false, optional = true }
 prost = { version = "=0.14.4", optional = true }
 substrait = { version = "=0.63.0", features = ["serde"], optional = true }
-datafusion-functions-json = "=0.55.6"
-url = "=2.5.8"
+# Unreleased: upstream PR #152 moves this crate to DataFusion 56 (CI green,
+# 2026-11-26). Replace with the first 0.56 release.
+datafusion-functions-json = { git = "https://github.com/datafusion-contrib/datafusion-functions-json", rev = "a8b8371e22066a5e6690e91a290b6866aac99983" }
+url = "=2.5.9"
 percent-encoding = "=2.3.2"
 fs2 = "0.4"
 flate2 = "1.1.10"
@@ -61,23 +63,23 @@ futures = "0.3"
 hashbrown = { version = "=0.17.1", default-features = false }
 httpdate = "=1.0.3"
 # Unreleased: iceberg-datafusion moved to apache/datafusion-iceberg, whose main
-# builds on DataFusion 55 and this iceberg-rust revision. Use the same revision
+# builds on DataFusion 56 and this iceberg-rust revision. Use the same revision
 # here so one iceberg crate serves both.
-iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "5b82ab99aeaf50bf4f5b3b776ac9cd6380a5f3e3" }
-iceberg-datafusion = { git = "https://github.com/apache/datafusion-iceberg", rev = "726e4208f4c2295e17b1bc5747332f6f04e7d965" }
-iceberg-catalog-sql = { git = "https://github.com/apache/iceberg-rust", rev = "5b82ab99aeaf50bf4f5b3b776ac9cd6380a5f3e3" }
-iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "5b82ab99aeaf50bf4f5b3b776ac9cd6380a5f3e3", optional = true }
-iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "5b82ab99aeaf50bf4f5b3b776ac9cd6380a5f3e3", optional = true, default-features = false, features = ["opendal-s3"] }
+iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
+iceberg-datafusion = { git = "https://github.com/apache/datafusion-iceberg", rev = "73fc3bbcf3bef71ea36b2f57ca6f8e8b2ef442bb" }
+iceberg-catalog-sql = { git = "https://github.com/apache/iceberg-rust", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
+iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07", optional = true }
+iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07", optional = true, default-features = false, features = ["opendal-s3"] }
 # Match DataFusion's locked object_store and enable its maintained S3 reader.
-object_store = { version = "=0.13.2", optional = true, default-features = false, features = ["aws"] }
-opendal = { version = "=0.58.2", optional = true, default-features = false, features = ["services-s3", "layers-timeout"] }
+object_store = { version = "=0.14.2", optional = true, default-features = false, features = ["aws"] }
+opendal = { version = "=0.59.5", optional = true, default-features = false, features = ["services-s3", "layers-timeout"] }
 # Register docspec's Iceberg storage factory (iceberg uses typetag 0.2).
 typetag = "0.2"
-# Unify rustls-tls on reqwest 0.12 for iceberg-catalog-rest; S3 uses a separate reqwest version.
-reqwest-rest = { package = "reqwest", version = "=0.12.28", optional = true, default-features = false, features = ["rustls-tls"] }
+# Unify rustls on reqwest 0.13 with iceberg-catalog-rest.
+reqwest-rest = { package = "reqwest", version = "=0.13.5", optional = true, default-features = false, features = ["rustls"] }
 mimalloc = { version = "0.1", features = ["extended"] }
 md-5 = "=0.10.6"
-parquet = { version = "59", features = ["arrow"] }
+parquet = { version = "60", features = ["arrow"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jiter = "=0.17.0"

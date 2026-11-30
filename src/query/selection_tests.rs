@@ -132,7 +132,7 @@ async fn direct_table_scan_preserves_repeats_empty_rows_and_statistics() {
     assert!(result.iter().all(|batch| batch.num_columns() == 0));
     assert!(
         provider
-            .scan(&state, Some(&vec![3]), &[], None)
+            .scan(&state, Some(&[3][..]), &[], None)
             .await
             .is_err()
     );
@@ -160,7 +160,7 @@ async fn captured_provider_composes_indices_and_keeps_sql_behavior() {
     let context = budget.context();
     let state = context.state();
     let plan = provider
-        .scan(&state, Some(&vec![1, 0, 1]), &[], None)
+        .scan(&state, Some(&[1, 0, 1][..]), &[], None)
         .await
         .unwrap();
     assert_eq!(
@@ -177,12 +177,12 @@ async fn captured_provider_composes_indices_and_keeps_sql_behavior() {
     assert_eq!(values(&result, 2), [Some(1), None, Some(3)]);
     assert!(
         provider
-            .scan(&state, Some(&vec![2]), &[], None)
+            .scan(&state, Some(&[2][..]), &[], None)
             .await
             .is_err()
     );
     let plan = provider
-        .scan(&state, Some(&vec![]), &[], None)
+        .scan(&state, Some(&[][..]), &[], None)
         .await
         .unwrap();
     let result = collect(plan, context.task_ctx()).await.unwrap();
@@ -237,7 +237,7 @@ async fn captured_occurrence_selection_composes_synthetic_row_indices() {
     let provider = files(scan, Some(&names), budget.clone()).unwrap();
     let context = budget.context();
     let plan = provider
-        .scan(&context.state(), Some(&vec![1, 0, 1]), &[], None)
+        .scan(&context.state(), Some(&[1, 0, 1][..]), &[], None)
         .await
         .unwrap();
     let result = collect(plan, context.task_ctx()).await.unwrap();
@@ -253,7 +253,7 @@ async fn projected_mapping_admission_is_owned_by_plan_and_stream() {
     let provider = table(native, budget.clone(), Some(3)).unwrap();
     let context = budget.context();
     let plan = provider
-        .scan(&context.state(), Some(&vec![2, 0, 2]), &[], None)
+        .scan(&context.state(), Some(&[2, 0, 2][..]), &[], None)
         .await
         .unwrap();
     assert!(budget.reserve(budget.limits.memory_bytes / 2).is_err());
@@ -265,7 +265,7 @@ async fn projected_mapping_admission_is_owned_by_plan_and_stream() {
     drop(budget.reserve(budget.limits.memory_bytes / 2).unwrap());
     let memory = budget.reserve(budget.limits.memory_bytes / 2).unwrap();
     let error = provider
-        .scan(&context.state(), Some(&vec![2, 0, 2]), &[], None)
+        .scan(&context.state(), Some(&[2, 0, 2][..]), &[], None)
         .await
         .unwrap_err();
     assert_eq!(crate::Error::from(error).code(), "capacity");
@@ -290,7 +290,7 @@ async fn projected_mapping_admission_is_owned_by_plan_and_stream() {
 }
 
 #[tokio::test]
-async fn empty_projection_admits_cloned_schema_metadata_before_allocation() {
+async fn projection_shares_schema_metadata_and_charges_only_handles() {
     let (_root, _engine, native) = fixture().await;
     let budget = budget();
     let provider = table(native, budget.clone(), Some(3)).unwrap();
@@ -316,6 +316,8 @@ async fn empty_projection_admits_cloned_schema_metadata_before_allocation() {
         repeated.project(&vec![0; 256]).unwrap_err().code(),
         "metadata_capacity"
     );
+    // Arrow shares the schema metadata map, so metadata larger than the
+    // allowance costs the projection nothing and is not copied.
     let partition = NativePartition {
         source: source.0.source.clone(),
         schema: schema.clone(),
@@ -323,25 +325,12 @@ async fn empty_projection_admits_cloned_schema_metadata_before_allocation() {
         rows: Some(3),
         filters: Vec::new(),
     };
-    assert_eq!(
-        partition.project(&[]).unwrap_err().code(),
-        "metadata_capacity"
-    );
-    drop(small.reserve(small.limits.memory_bytes / 2).unwrap());
-
-    let admitted = NativePartition {
-        budget: budget.clone(),
-        ..partition
-    }
-    .project(&[])
-    .unwrap();
+    let admitted = partition.project(&[]).unwrap();
     assert!(admitted.schema.fields().is_empty());
-    assert_eq!(admitted.schema.metadata(), schema.metadata());
-    assert!(
-        budget
-            .reserve(budget.limits.memory_bytes / 2 - 4096)
-            .is_err()
-    );
+    assert!(Arc::ptr_eq(
+        admitted.schema.metadata().as_arc().unwrap(),
+        schema.metadata().as_arc().unwrap(),
+    ));
     drop(admitted);
-    drop(budget.reserve(budget.limits.memory_bytes / 2).unwrap());
+    drop(small.reserve(small.limits.memory_bytes / 2).unwrap());
 }

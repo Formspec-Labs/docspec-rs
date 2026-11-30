@@ -649,8 +649,7 @@ impl Engine {
                 "docspec.change".to_owned(),
                 String::from_utf8(descriptor)
                     .map_err(|_| Error::refusal("invalid_comparison", "descriptor is not UTF-8"))?,
-            )]
-            .into(),
+            )],
         ));
         let output_schema = schema.clone();
         let limit = self.inner.lifecycle.budget.limits.max_batch_bytes;

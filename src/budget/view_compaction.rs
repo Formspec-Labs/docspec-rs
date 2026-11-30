@@ -38,7 +38,7 @@ use futures::TryStreamExt;
 use std::{fmt, sync::Arc};
 
 /// The rule's name, which also removes it from a session in tests.
-const NAME: &str = "compact_retained_inputs";
+pub(super) const NAME: &str = "compact_retained_inputs";
 
 /// Runs after native planning so compaction sees retained inputs, before reservation.
 #[derive(Debug)]

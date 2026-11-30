@@ -365,9 +365,9 @@ async fn primitive_exports_preserve_types_values_nulls_and_authorized_column_ord
         .unwrap();
     // Iceberg labels zoned timestamps with its canonical UTC offset. Changing
     // this metadata preserves the original epoch values and null buffers.
+    // iceberg-rust reads Iceberg's binary primitive as Arrow `Binary` (it read
+    // `LargeBinary` before 90e454aa), so the binary column keeps its type.
     let mut expected_columns = input.columns().to_vec();
-    // Iceberg's binary primitive exposes 64-bit offsets in Arrow.
-    expected_columns[2] = arrow::compute::cast(input.column(2), &DataType::LargeBinary).unwrap();
     expected_columns[8] = Arc::new(
         input
             .column(8)
@@ -1131,10 +1131,7 @@ async fn multi_group_filtered_computed_folded_sorted_and_faceted_export_preserve
         model::{BackfillSpec, ComputedField},
     };
     use futures::TryStreamExt;
-    use parquet::{
-        arrow::arrow_reader::ArrowReaderOptions,
-        file::{metadata::PageIndexPolicy, page_index::column_index::ColumnIndexMetaData},
-    };
+    use parquet::{arrow::arrow_reader::ArrowReaderOptions, file::metadata::PageIndexPolicy};
     use std::collections::BTreeMap;
 
     let root = tempfile::tempdir().unwrap();
@@ -1381,27 +1378,29 @@ async fn multi_group_filtered_computed_folded_sorted_and_faceted_export_preserve
     let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
     let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).unwrap();
     let metadata = builder.metadata();
-    let col_index = metadata.column_index().expect("column index present");
-    let off_index = metadata.offset_index().expect("offset index present");
+    assert!(
+        metadata
+            .page_index()
+            .is_some_and(|index| index.is_complete()),
+        "column and offset indexes present"
+    );
+    let indexed = |rg_idx: usize, column: usize| {
+        metadata
+            .page_index_for_row_group(rg_idx)
+            .column_index(column)
+            .is_some()
+    };
     for rg_idx in 0..metadata.num_row_groups() {
+        assert!(indexed(rg_idx, 0), "owner_id should have ColumnIndex");
+        assert!(indexed(rg_idx, 1), "congress should have ColumnIndex");
+        assert!(!indexed(rg_idx, 4), "body should not have ColumnIndex");
         assert!(
-            !matches!(col_index[rg_idx][0], ColumnIndexMetaData::NONE),
-            "owner_id should have ColumnIndex"
-        );
-        assert!(
-            !matches!(col_index[rg_idx][1], ColumnIndexMetaData::NONE),
-            "congress should have ColumnIndex"
-        );
-        assert!(
-            matches!(col_index[rg_idx][4], ColumnIndexMetaData::NONE),
-            "body should not have ColumnIndex"
-        );
-        assert!(
-            matches!(col_index[rg_idx][6], ColumnIndexMetaData::NONE),
+            !indexed(rg_idx, 6),
             "nested filename_readings should not have ColumnIndex"
         );
-        assert!(!off_index[rg_idx][0].page_locations().is_empty());
-        assert!(!off_index[rg_idx][1].page_locations().is_empty());
+        let offsets = metadata.page_index_for_row_group(rg_idx);
+        assert!(!offsets.page_locations(0).unwrap().is_empty());
+        assert!(!offsets.page_locations(1).unwrap().is_empty());
     }
 
     let batches: Vec<RecordBatch> = builder.build().unwrap().map(Result::unwrap).collect();
@@ -1781,11 +1780,13 @@ async fn high_cardinality_list_of_struct_unnests_into_sorted_child_table_with_fa
         ParquetRecordBatchReaderBuilder::try_new_with_options(child_file, options).unwrap();
     let meta = builder.metadata();
     assert!(
-        meta.offset_index().is_some(),
+        meta.page_index()
+            .is_some_and(|index| index.has_offset_indexes()),
         "exported child parquet file must retain offset_index when page_index_cols is non-empty"
     );
     assert!(
-        meta.column_index().is_some(),
+        meta.page_index()
+            .is_some_and(|index| index.has_column_indexes()),
         "exported child parquet file must retain column_index when page_index_cols is non-empty"
     );
 
@@ -2013,11 +2014,8 @@ async fn export_wide_353_column_schema_and_74_byte_body_key_column_index() {
     let file = std::fs::File::open(&pin.object.path).unwrap();
     let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
     let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).unwrap();
-    let col_index = builder
-        .metadata()
-        .column_index()
-        .expect("ColumnIndex present");
-    let rg0_body_key_idx = &col_index[0][1];
+    let rg0 = builder.metadata().page_index_for_row_group(0);
+    let rg0_body_key_idx = rg0.column_index(1).expect("ColumnIndex present");
     match rg0_body_key_idx {
         ColumnIndexMetaData::BYTE_ARRAY(idx) => {
             let min_bytes = idx.min_value(0).expect("min_value present");

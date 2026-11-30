@@ -227,11 +227,7 @@ async fn locator_columns_participate_in_batch_admission() {
     let (_root, _catalog, table, _) = fixture().await;
     let mut budget = budget(2);
     let tasks = storage::schema::plan_files(&table).await.unwrap();
-    let mut plain = table
-        .reader_builder()
-        .with_batch_size(2)
-        .with_data_file_concurrency_limit(1)
-        .build()
+    let mut plain = crate::storage::serial_reader(table.reader_builder(), 2, true)
         .read(tasks)
         .unwrap()
         .stream();

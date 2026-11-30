@@ -68,13 +68,7 @@ async fn native_batches(table: &Table) -> Vec<RecordBatch> {
             serde_json::from_value::<iceberg::scan::FileScanTask>(task).unwrap()
         })
         .boxed();
-    table
-        .reader_builder()
-        .with_batch_size(2)
-        .with_data_file_concurrency_limit(1)
-        .with_row_group_filtering_enabled(false)
-        .with_row_selection_enabled(false)
-        .build()
+    crate::storage::serial_reader(table.reader_builder(), 2, false)
         .read(tasks)
         .unwrap()
         .stream()

@@ -242,13 +242,8 @@ impl Occurrences {
             .into_iter()
             .map(|file| (file.file_path().to_owned(), file))
             .collect();
-        let reader = table
-            .reader_builder()
-            .with_data_file_concurrency_limit(1)
-            .with_batch_size(budget.limits.batch_rows)
-            .with_row_group_filtering_enabled(false)
-            .with_row_selection_enabled(false)
-            .build();
+        let reader =
+            crate::storage::serial_reader(table.reader_builder(), budget.limits.batch_rows, false);
         Ok(Self {
             tasks,
             reader,

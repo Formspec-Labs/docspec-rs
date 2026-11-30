@@ -154,7 +154,6 @@ fn projected_files(
         .map(|columns| {
             storage::reserve_projection(
                 &budget,
-                scan.schema(),
                 columns.len(),
                 columns
                     .len()
@@ -220,7 +219,7 @@ impl TableProvider for NativeTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -293,7 +292,6 @@ impl NativePartition {
     fn project(&self, indices: &[usize]) -> Result<Self> {
         let memory = storage::reserve_projection(
             &self.budget,
-            &self.schema,
             indices.len(),
             indices
                 .len()
@@ -1206,7 +1204,11 @@ mod tests {
             .select(["id", "_file", "_pos"])
             .build()
             .unwrap()
-            .to_arrow()
+            .to_arrow(
+                iceberg::arrow::ArrowReaderOptions::builder()
+                    .with_data_file_concurrency_limit(1)
+                    .build(),
+            )
             .await
             .unwrap();
         let batch = stream.try_next().await.unwrap().unwrap();

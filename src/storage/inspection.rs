@@ -289,12 +289,9 @@ pub(crate) async fn inspect_table(
             .with_name_mapping(name_mapping.clone())
             .with_case_sensitive(true)
             .build()?;
-        let mut stream = table
-            .reader_builder()
-            .with_data_file_concurrency_limit(1)
-            // A small shape probe, not a statistically representative sample.
-            .with_batch_size(8.min(budget.limits.batch_rows))
-            .build()
+        // A small shape probe, not a statistically representative sample.
+        let batch_rows = 8.min(budget.limits.batch_rows);
+        let mut stream = crate::storage::serial_reader(table.reader_builder(), batch_rows, true)
             .read(futures::stream::once(async move { Ok(task) }).boxed())?
             .stream();
         result.sampled_files += 1;

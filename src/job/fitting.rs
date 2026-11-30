@@ -158,7 +158,7 @@ impl TableProvider for FittedTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -264,8 +264,8 @@ impl ExecutionPlan for FittedProjection {
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         self.native.benefits_from_input_partitioning()
     }
-    fn supports_limit_pushdown(&self) -> bool {
-        self.native.supports_limit_pushdown()
+    fn limit_behavior(&self) -> datafusion::physical_plan::LimitBehavior {
+        self.native.limit_behavior()
     }
     fn cardinality_effect(&self) -> datafusion::physical_plan::execution_plan::CardinalityEffect {
         self.native.cardinality_effect()
@@ -409,8 +409,8 @@ impl ExecutionPlan for FittingInput {
     ) -> Result<Arc<Statistics>> {
         Ok(Arc::clone(&input_stats[0]))
     }
-    fn supports_limit_pushdown(&self) -> bool {
-        true
+    fn limit_behavior(&self) -> datafusion::physical_plan::LimitBehavior {
+        datafusion::physical_plan::LimitBehavior::MoveToInput
     }
     fn cardinality_effect(&self) -> datafusion::physical_plan::execution_plan::CardinalityEffect {
         datafusion::physical_plan::execution_plan::CardinalityEffect::Equal
@@ -648,6 +648,40 @@ impl Hoist {
     }
 }
 
+/// Fits a merge of sorted partitions together with the sort beneath it.
+///
+/// Fitted alone, the sort computes its key beneath itself and drops it above,
+/// and the merge then computes it again, over input no longer known to be
+/// ordered. Where the merge orders exactly as the sort, compute the key once
+/// beneath the sort and merge on the column it produced.
+fn fit_merged_sort(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let Some(sort) = merge.input().downcast_ref::<SortExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    if merge.expr() != sort.expr() {
+        return Ok(Transformed::no(plan));
+    }
+    let mut hoist = Hoist::new(sort.input().clone());
+    let order = hoist.ordering(sort.expr())?;
+    if !hoist.changed {
+        return Ok(Transformed::no(plan));
+    }
+    let columns = hoist.expressions[..sort.schema().fields().len()].to_vec();
+    let sorted = SortExec::new(order.clone(), hoist.finish()?)
+        .with_fetch(sort.fetch())
+        .with_preserve_partitioning(sort.preserve_partitioning());
+    let merged = SortPreservingMergeExec::new(order, Arc::new(sorted)).with_fetch(merge.fetch());
+    // Keep descending: the sort's input may hold another merged sort. The
+    // fused pair now orders by plain columns, so it is not fitted again.
+    Ok(Transformed::yes(Arc::new(ProjectionExec::try_new(
+        columns,
+        Arc::new(merged),
+    )?)))
+}
+
 #[derive(Debug)]
 pub(crate) struct FitFunctions;
 impl PhysicalOptimizerRule for FitFunctions {
@@ -662,6 +696,7 @@ impl PhysicalOptimizerRule for FitFunctions {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let plan = plan.transform_down(fit_merged_sort)?.data;
         Ok(plan
             .transform_up(|plan| {
                 if plan.is::<ProjectionExec>() {
@@ -836,8 +871,12 @@ impl PhysicalOptimizerRule for FitFunctions {
                             filters,
                             hoist.finish()?,
                             aggregate.input_schema(),
-                        )?
-                        .with_limit_options(aggregate.limit_options());
+                        )?;
+                        // DataFusion 56 keeps the replacement (`try_optimize_topk`)
+                        // internal; this restores the top-K/distinct limit the
+                        // optimizer already validated on the original node.
+                        #[expect(deprecated, reason = "no public replacement in DataFusion 56")]
+                        let rebuilt = rebuilt.with_limit_options(aggregate.limit_options());
                         return Ok(Transformed::yes(Arc::new(rebuilt) as Arc<dyn ExecutionPlan>));
                     }
                 }

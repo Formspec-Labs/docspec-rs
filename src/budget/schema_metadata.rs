@@ -5,13 +5,13 @@ use arrow::{
         Array, ArrayRef, AsArray, FixedSizeListArray, LargeListArray, LargeListViewArray,
         ListArray, ListViewArray, MapArray, StructArray,
     },
-    datatypes::{DataType, Field, SchemaRef},
+    datatypes::{DataType, Field, Metadata, SchemaRef},
     record_batch::{RecordBatch, RecordBatchOptions},
 };
 use datafusion::{
     catalog::Session,
     common::{
-        DFSchemaRef, Result,
+        DFSchema, DFSchemaRef, Result,
         config::ConfigOptions,
         internal_err,
         tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter},
@@ -43,10 +43,27 @@ use std::{fmt, sync::Arc};
 #[derive(Debug)]
 pub(super) struct Planner;
 
+/// Gives a planned SQL statement the schema metadata its execution declares.
+///
+/// DataFusion 56 plans `UNION` with every input's tags merged, the last input
+/// winning; the analyzer later keeps only the tags all inputs agree on. A
+/// frame declares that agreed schema from the start. Before type coercion
+/// union inputs may still differ in type, so only the tags are replaced.
+pub(crate) fn declared(plan: LogicalPlan) -> Result<LogicalPlan> {
+    Ok(plan
+        .rewrite_with_subqueries(&mut Reconcile {
+            wrap: false,
+            coerced: false,
+            input_schemas: Vec::new(),
+        })?
+        .data)
+}
+
 fn normalize(plan: LogicalPlan, wrap: bool) -> Result<LogicalPlan> {
     Ok(plan
         .rewrite_with_subqueries(&mut Reconcile {
             wrap,
+            coerced: true,
             input_schemas: Vec::new(),
         })?
         .data)
@@ -54,6 +71,8 @@ fn normalize(plan: LogicalPlan, wrap: bool) -> Result<LogicalPlan> {
 
 struct Reconcile {
     wrap: bool,
+    /// Whether type coercion has run, so a union can be rebuilt natively.
+    coerced: bool,
     input_schemas: Vec<Vec<DFSchemaRef>>,
 }
 
@@ -119,10 +138,12 @@ impl Reconcile {
             return Ok(Transformed::no(plan));
         };
         let prior = union.schema.clone();
-        // Type coercion in 53.1 merges metadata; subsequent column pruning
-        // intersects it. Use the native logical constructor consistently.
-        let union = if union.inputs.len() > 1 {
-            Union::try_new(union.inputs)?
+        // Derive the schema with the native constructor, then keep only the
+        // tags every input agrees on.
+        let union = if union.inputs.len() > 1 && self.coerced {
+            agreed_tags(Union::try_new(union.inputs)?)?
+        } else if union.inputs.len() > 1 {
+            agreed_tags(union)?
         } else {
             union
         };
@@ -140,6 +161,52 @@ impl Reconcile {
             Ok(Transformed::no(plan))
         }
     }
+}
+
+/// Keeps the schema and field tags that every tagged input states with the
+/// same value, as DataFusion 55 did. DataFusion 56 merges them instead, so on
+/// disagreement the last input wins and every output row would claim it.
+fn agreed_tags(union: Union) -> Result<Union> {
+    let inputs: Vec<&DFSchemaRef> = union.inputs.iter().map(|input| input.schema()).collect();
+    let width = union.schema.fields().len();
+    if inputs.iter().any(|schema| schema.fields().len() != width) {
+        return Ok(union);
+    }
+    let fields = union
+        .schema
+        .iter()
+        .enumerate()
+        .map(|(index, (qualifier, field))| {
+            let tags = intersect(inputs.iter().map(|schema| schema.field(index).metadata()));
+            (
+                qualifier.cloned(),
+                Arc::new(field.as_ref().clone().with_metadata(tags)),
+            )
+        })
+        .collect();
+    let tags = intersect(inputs.iter().map(|schema| schema.metadata()));
+    Ok(Union {
+        inputs: union.inputs,
+        schema: Arc::new(DFSchema::new_with_metadata(fields, tags)?),
+    })
+}
+
+/// Tags present with equal values in every non-empty map. Untagged inputs,
+/// such as `NULL` literals, state nothing and so remove nothing.
+fn intersect<'a>(maps: impl IntoIterator<Item = &'a Metadata>) -> Metadata {
+    maps.into_iter()
+        .filter(|map| !map.is_empty())
+        .fold(None, |agreed: Option<Metadata>, map| {
+            Some(match agreed {
+                None => map.clone(),
+                Some(agreed) => agreed
+                    .iter()
+                    .filter(|(key, value)| map.get(key) == Some(value))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            })
+        })
+        .unwrap_or_default()
 }
 
 fn wrapped(plan: LogicalPlan) -> LogicalPlan {
@@ -170,6 +237,7 @@ impl OptimizerRule for Planner {
     ) -> Result<Transformed<LogicalPlan>> {
         plan.rewrite_with_subqueries(&mut Reconcile {
             wrap: false,
+            coerced: true,
             input_schemas: Vec::new(),
         })
     }
@@ -522,8 +590,8 @@ impl ExecutionPlan for MetadataExec {
     fn cardinality_effect(&self) -> CardinalityEffect {
         CardinalityEffect::Equal
     }
-    fn supports_limit_pushdown(&self) -> bool {
-        true
+    fn limit_behavior(&self) -> datafusion::physical_plan::LimitBehavior {
+        datafusion::physical_plan::LimitBehavior::MoveToInput
     }
     fn gather_filters_for_pushdown(
         &self,
@@ -608,7 +676,14 @@ mod tests {
                 .sql("SELECT x FROM left_input UNION ALL SELECT x FROM right_input")
                 .await
                 .unwrap();
-            let declared = frame.schema().inner().clone();
+            // Steps and exports declare the optimized plan's schema.
+            let declared = frame
+                .clone()
+                .into_optimized_plan()
+                .unwrap()
+                .schema()
+                .inner()
+                .clone();
             let mut expected = HashMap::from([("common".into(), "unit".into())]);
             if left_origin == right_origin {
                 expected.insert("origin".into(), left_origin.into());

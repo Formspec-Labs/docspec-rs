@@ -272,7 +272,7 @@ fn json_bytes(array: &dyn Array, index: usize) -> Result<usize> {
         }
         DataType::FixedSizeList(_, _) => {
             let list = array.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
-            let start = list.value_offset(index) as usize;
+            let start = list.value_offset_at(index);
             json_list_bytes(
                 list.values().as_ref(),
                 start,
