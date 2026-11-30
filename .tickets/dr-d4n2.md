@@ -1,8 +1,8 @@
 ---
 id: dr-d4n2
-status: in_progress
+status: closed
 deps: []
-links: []
+links: [dr-utf4]
 created: 2026-11-30T01:41:10Z
 type: chore
 priority: 2
@@ -26,3 +26,7 @@ Commit a3c2077 on deps/datafusion-56: upgrade, four behavior fixes, tests measur
 **2026-11-30T03:48:06Z**
 
 dcdf94f on deps/datafusion-56 (local, not pushed): upgrade plus blind-review fixes. Gate on rustup 1.95: fmt, clippy, 600/602 lib (2 disk_capacity refusals, same on DF55 baseline, pass at 1 GiB scratch), 528/528 integration, other suites, debug and remote release builds. Follow-up: replace datafusion-functions-json git pin (PR #152) with 0.56 release.
+
+**2026-11-30T15:31:00Z**
+
+Merged to main as 2ea8f2de (Formspec-Labs/docspec-rs#2, squash) on 2026-11-30 after civictechdc/congressional-tech#276 (bffb3904) updated CT's tests. Post-merge CI on main: Linux release build and all 6 CT production-offline shards pass (run 46438814485). Remaining work split out: JSON-functions release pin (see linked ticket); CT engine pin move tracked in CT.
