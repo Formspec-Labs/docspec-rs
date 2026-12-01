@@ -8,7 +8,7 @@
 //! compressed buffer and active decode working set before I/O begins.
 // Rust guideline compliant 2026-02-21
 
-use super::Budget;
+use super::{Budget, metadata_cache::AdmittedMetadataCache};
 use crate::{Error, Result};
 use bytes::Bytes;
 use datafusion::{
@@ -20,12 +20,16 @@ use datafusion::{
     datasource::{
         listing::PartitionedFile,
         physical_plan::{
-            FileScanConfig, FileScanConfigBuilder, ParquetFileMetrics, ParquetFileReaderFactory,
-            ParquetSource, parquet::metadata::CachedParquetMetaData,
+            FileScanConfig, FileScanConfigBuilder, FileSource, ParquetFileMetrics,
+            ParquetFileReaderFactory, ParquetSource,
+            parquet::{ParquetAccessPlan, ParquetRowSelection, metadata::CachedParquetMetaData},
         },
         source::DataSourceExec,
     },
-    execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadata, FileMetadataCache},
+    execution::cache::{
+        Cache,
+        cache_manager::{CachedFileMetadataEntry, FileMetadata},
+    },
     object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path as ObjectPath},
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{ExecutionPlan, metrics::ExecutionPlanMetricsSet},
@@ -64,6 +68,7 @@ const PRUNE_THRESHOLD: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct MetadataKey {
+    object_store_url: Arc<str>,
     location: String,
     size: u64,
     last_modified_secs: i64,
@@ -72,8 +77,9 @@ struct MetadataKey {
     include_page_index: bool,
 }
 impl MetadataKey {
-    fn from_meta(meta: &ObjectMeta, include_page_index: bool) -> Self {
+    fn from_meta(object_store_url: &Arc<str>, meta: &ObjectMeta, include_page_index: bool) -> Self {
         Self {
+            object_store_url: Arc::clone(object_store_url),
             location: meta.location.to_string(),
             size: meta.size,
             last_modified_secs: meta.last_modified.timestamp(),
@@ -118,10 +124,17 @@ struct RowGroupSpan {
 pub(crate) struct AdmittedMetadata {
     metadata: Arc<ParquetMetaData>,
     row_group_spans: Vec<RowGroupSpan>,
+    footer_within_allowance: bool,
+    page_index_within_allowance: bool,
     _owner: MetadataOwner,
 }
 impl AdmittedMetadata {
-    fn new(metadata: Arc<ParquetMetaData>, owner: MetadataOwner) -> Self {
+    fn new(
+        metadata: Arc<ParquetMetaData>,
+        owner: MetadataOwner,
+        footer_within_allowance: bool,
+        page_index_within_allowance: bool,
+    ) -> Self {
         let mut spans = Vec::with_capacity(metadata.num_row_groups());
         for (group_index, group) in metadata.row_groups().iter().enumerate() {
             let mut min_start = u64::MAX;
@@ -152,12 +165,39 @@ impl AdmittedMetadata {
         Self {
             metadata,
             row_group_spans: spans,
+            footer_within_allowance,
+            page_index_within_allowance,
             _owner: owner,
         }
     }
 
     fn metadata(&self) -> &Arc<ParquetMetaData> {
         &self.metadata
+    }
+
+    fn check_allowance(
+        &self,
+        allow_oversize_footer: bool,
+        wants_page_index: bool,
+    ) -> parquet::errors::Result<()> {
+        if allow_oversize_footer {
+            return Ok(());
+        }
+        if !self.footer_within_allowance {
+            return Err(refusal_to_parquet(Error::refusal(
+                "metadata_capacity",
+                "Parquet footer exceeds metadata allowance",
+            )));
+        }
+        if (wants_page_index || self.metadata.page_index().is_some())
+            && !self.page_index_within_allowance
+        {
+            return Err(refusal_to_parquet(Error::refusal(
+                "metadata_capacity",
+                "Parquet footer and enclosing page-index range exceed metadata allowance",
+            )));
+        }
+        Ok(())
     }
 
     /// Calls `visit` for every row group whose column-chunk byte span overlaps `range`.
@@ -186,6 +226,7 @@ impl AdmittedMetadata {
 struct RegistryState {
     live: HashMap<MetadataKey, Weak<AdmittedMetadata>>,
     inflight: HashMap<MetadataKey, Weak<OnceCell<Arc<AdmittedMetadata>>>>,
+    factories: HashMap<usize, Weak<AdmittedParquetReaders>>,
 }
 impl RegistryState {
     fn prune_if_needed(&mut self) {
@@ -194,6 +235,9 @@ impl RegistryState {
         }
         if self.inflight.len() > PRUNE_THRESHOLD {
             self.inflight.retain(|_, value| value.strong_count() > 0);
+        }
+        if self.factories.len() > PRUNE_THRESHOLD {
+            self.factories.retain(|_, value| value.strong_count() > 0);
         }
     }
 }
@@ -222,28 +266,129 @@ impl ParquetMetadataRegistry {
         self.decode_count.load(Ordering::Relaxed)
     }
 
-    /// Returns any currently live admitted metadata for `object_meta`.
-    fn get_live(&self, object_meta: &ObjectMeta) -> Option<Arc<AdmittedMetadata>> {
-        let state = self.state.lock().ok()?;
-        let indexed = MetadataKey::from_meta(object_meta, true);
-        if let Some(found) = state.live.get(&indexed).and_then(Weak::upgrade) {
-            return Some(found);
+    fn register_factory(&self, factory: &Arc<AdmittedParquetReaders>) {
+        let addr = Arc::as_ptr(factory).cast::<()>().addr();
+        if let Ok(mut state) = self.state.lock() {
+            state.factories.insert(addr, Arc::downgrade(factory));
+            state.prune_if_needed();
         }
-        let footer = MetadataKey::from_meta(object_meta, false);
-        state.live.get(&footer).and_then(Weak::upgrade)
+    }
+
+    fn lookup_factory(
+        &self,
+        factory: &Arc<dyn ParquetFileReaderFactory>,
+    ) -> Option<Arc<AdmittedParquetReaders>> {
+        let addr = Arc::as_ptr(factory).cast::<()>().addr();
+        let state = self.state.lock().ok()?;
+        let candidate = state.factories.get(&addr).and_then(Weak::upgrade)?;
+        std::ptr::addr_eq(Arc::as_ptr(&candidate), Arc::as_ptr(factory)).then_some(candidate)
+    }
+
+    /// Returns any currently live admitted metadata for `object_meta` that satisfies the
+    /// caller's oversize-footer policy.
+    fn get_live(
+        &self,
+        object_store_url: &Arc<str>,
+        object_meta: &ObjectMeta,
+        allow_oversize_footer: bool,
+    ) -> Option<Arc<AdmittedMetadata>> {
+        let state = self.state.lock().ok()?;
+        for include_page_index in [true, false] {
+            let key = MetadataKey::from_meta(object_store_url, object_meta, include_page_index);
+            if let Some(found) = state.live.get(&key).and_then(Weak::upgrade)
+                && found.check_allowance(allow_oversize_footer, false).is_ok()
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Resolves live or cached admitted metadata for range-charge accounting.
+    fn get_live_or_cached(
+        &self,
+        object_store_url: &Arc<str>,
+        object_meta: &ObjectMeta,
+        metadata_cache: Option<&Arc<AdmittedMetadataCache>>,
+        budget: &Budget,
+        allow_oversize_footer: bool,
+    ) -> Result<Option<Arc<AdmittedMetadata>>> {
+        if let Ok(state) = self.state.lock() {
+            for include_page_index in [true, false] {
+                let key = MetadataKey::from_meta(object_store_url, object_meta, include_page_index);
+                if let Some(found) = state.live.get(&key).and_then(Weak::upgrade) {
+                    if !allow_oversize_footer && !found.footer_within_allowance {
+                        return Err(Error::refusal(
+                            "metadata_capacity",
+                            "Parquet footer exceeds metadata allowance",
+                        ));
+                    }
+                    if !allow_oversize_footer
+                        && found.metadata.page_index().is_some()
+                        && !found.page_index_within_allowance
+                    {
+                        return Err(Error::refusal(
+                            "metadata_capacity",
+                            "Parquet footer and enclosing page-index range exceed metadata allowance",
+                        ));
+                    }
+                    return Ok(Some(found));
+                }
+            }
+        }
+        if let Some(cache) = metadata_cache
+            && let Some(cached) = cache.get(&object_meta.location)
+            && cached.is_valid_for(object_meta)
+            && cached.meta.e_tag == object_meta.e_tag
+            && let Some(cached_parquet) = cached
+                .file_metadata
+                .as_any()
+                .downcast_ref::<CachedParquetMetaData>()
+        {
+            let cached_meta = Arc::clone(cached_parquet.parquet_metadata());
+            let (footer_within_allowance, page_index_within_allowance) =
+                cached_metadata_allowance(&cached_meta, object_meta, budget);
+            if !allow_oversize_footer && !footer_within_allowance {
+                return Err(Error::refusal(
+                    "metadata_capacity",
+                    "Parquet footer exceeds metadata allowance",
+                ));
+            }
+            if !allow_oversize_footer
+                && cached_meta.page_index().is_some()
+                && !page_index_within_allowance
+            {
+                return Err(Error::refusal(
+                    "metadata_capacity",
+                    "Parquet footer and enclosing page-index range exceed metadata allowance",
+                ));
+            }
+            let admitted = Arc::new(AdmittedMetadata::new(
+                cached_meta,
+                MetadataOwner::Cached {
+                    _entry: cached.file_metadata,
+                },
+                footer_within_allowance,
+                page_index_within_allowance,
+            ));
+            self.record_live(object_store_url, object_meta, &admitted);
+            return Ok(Some(admitted));
+        }
+        Ok(None)
     }
 
     fn lookup_live_locked(
         state: &RegistryState,
+        object_store_url: &Arc<str>,
         object_meta: &ObjectMeta,
         wants_page_index: bool,
     ) -> Option<Arc<AdmittedMetadata>> {
-        let indexed = MetadataKey::from_meta(object_meta, true);
+        let indexed = MetadataKey::from_meta(object_store_url, object_meta, true);
         if let Some(found) = state.live.get(&indexed).and_then(Weak::upgrade) {
             return Some(found);
         }
         if !wants_page_index {
-            let footer = MetadataKey::from_meta(object_meta, false);
+            let footer = MetadataKey::from_meta(object_store_url, object_meta, false);
             if let Some(found) = state.live.get(&footer).and_then(Weak::upgrade) {
                 return Some(found);
             }
@@ -251,9 +396,14 @@ impl ParquetMetadataRegistry {
         None
     }
 
-    fn record_live(&self, object_meta: &ObjectMeta, admitted: &Arc<AdmittedMetadata>) {
-        let has_index = metadata_has_complete_page_index(admitted.metadata());
-        let key = MetadataKey::from_meta(object_meta, has_index);
+    fn record_live(
+        &self,
+        object_store_url: &Arc<str>,
+        object_meta: &ObjectMeta,
+        admitted: &Arc<AdmittedMetadata>,
+    ) {
+        let satisfies_page_index = metadata_has_all_declared_page_indexes(admitted.metadata());
+        let key = MetadataKey::from_meta(object_store_url, object_meta, satisfies_page_index);
         if let Ok(mut state) = self.state.lock() {
             state.live.insert(key, Arc::downgrade(admitted));
             state.prune_if_needed();
@@ -261,28 +411,41 @@ impl ParquetMetadataRegistry {
     }
 
     /// Loads or joins an admitted [`ParquetMetaData`] for `object_meta`.
+    #[expect(clippy::too_many_arguments, reason = "internal registry load boundary")]
     async fn load(
         &self,
         store: &Arc<dyn ObjectStore>,
+        object_store_url: &Arc<str>,
         object_meta: &ObjectMeta,
-        metadata_cache: Option<&Arc<FileMetadataCache>>,
+        metadata_cache: Option<&Arc<AdmittedMetadataCache>>,
         budget: &Budget,
         allow_oversize_footer: bool,
+        preload_page_index: bool,
         options: Option<&ArrowReaderOptions>,
     ) -> parquet::errors::Result<Arc<AdmittedMetadata>> {
-        let wants_page_index = match options {
-            Some(opts) => {
-                opts.column_index_policy() != PageIndexPolicy::Skip
-                    || opts.offset_index_policy() != PageIndexPolicy::Skip
-            }
-            None => metadata_cache.is_some(),
-        };
+        let wants_page_index = preload_page_index
+            || match options {
+                Some(opts) => {
+                    opts.column_index_policy() != PageIndexPolicy::Skip
+                        || opts.offset_index_policy() != PageIndexPolicy::Skip
+                }
+                None => metadata_cache.is_some(),
+            };
 
         // Fast path 1: share any already-live admitted metadata.
-        if let Ok(state) = self.state.lock()
-            && let Some(found) = Self::lookup_live_locked(&state, object_meta, wants_page_index)
-        {
-            return Ok(found);
+        if let Ok(state) = self.state.lock() {
+            if let Some(found) =
+                Self::lookup_live_locked(&state, object_store_url, object_meta, wants_page_index)
+            {
+                found.check_allowance(allow_oversize_footer, wants_page_index)?;
+                return Ok(found);
+            }
+            if wants_page_index && !allow_oversize_footer {
+                let footer_key = MetadataKey::from_meta(object_store_url, object_meta, false);
+                if let Some(footer_only) = state.live.get(&footer_key).and_then(Weak::upgrade) {
+                    footer_only.check_allowance(false, true)?;
+                }
+            }
         }
 
         // Fast path 2: reuse a valid entry from `AdmittedMetadataCache` without
@@ -291,26 +454,32 @@ impl ParquetMetadataRegistry {
         if let Some(cache) = metadata_cache
             && let Some(cached) = cache.get(&object_meta.location)
             && cached.is_valid_for(object_meta)
+            && cached.meta.e_tag == object_meta.e_tag
             && let Some(cached_parquet) = cached
                 .file_metadata
                 .as_any()
                 .downcast_ref::<CachedParquetMetaData>()
         {
             let cached_meta = Arc::clone(cached_parquet.parquet_metadata());
-            if metadata_has_complete_page_index(&cached_meta) || !wants_page_index {
+            if metadata_has_all_declared_page_indexes(&cached_meta) || !wants_page_index {
+                let (footer_within_allowance, page_index_within_allowance) =
+                    cached_metadata_allowance(&cached_meta, object_meta, budget);
                 let admitted = Arc::new(AdmittedMetadata::new(
                     cached_meta,
                     MetadataOwner::Cached {
                         _entry: cached.file_metadata,
                     },
+                    footer_within_allowance,
+                    page_index_within_allowance,
                 ));
-                self.record_live(object_meta, &admitted);
+                admitted.check_allowance(allow_oversize_footer, wants_page_index)?;
+                self.record_live(object_store_url, object_meta, &admitted);
                 return Ok(admitted);
             }
         }
 
         // Slow path: coalesce concurrent misses on the same file + index policy.
-        let key = MetadataKey::from_meta(object_meta, wants_page_index);
+        let key = MetadataKey::from_meta(object_store_url, object_meta, wants_page_index);
         let cell = {
             let mut state = self.state.lock().map_err(|_| {
                 ParquetError::External(Box::new(Error::refusal(
@@ -318,7 +487,10 @@ impl ParquetMetadataRegistry {
                     "parquet metadata registry is poisoned",
                 )))
             })?;
-            if let Some(found) = Self::lookup_live_locked(&state, object_meta, wants_page_index) {
+            if let Some(found) =
+                Self::lookup_live_locked(&state, object_store_url, object_meta, wants_page_index)
+            {
+                found.check_allowance(allow_oversize_footer, wants_page_index)?;
                 return Ok(found);
             }
             state.prune_if_needed();
@@ -335,6 +507,7 @@ impl ParquetMetadataRegistry {
             .get_or_try_init(|| async {
                 self.decode_admitted(
                     store,
+                    object_store_url,
                     object_meta,
                     metadata_cache,
                     budget,
@@ -345,14 +518,20 @@ impl ParquetMetadataRegistry {
             })
             .await?;
 
+        admitted.check_allowance(allow_oversize_footer, wants_page_index)?;
         Ok(Arc::clone(admitted))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal registry decode boundary"
+    )]
     async fn decode_admitted(
         &self,
         store: &Arc<dyn ObjectStore>,
+        object_store_url: &Arc<str>,
         object_meta: &ObjectMeta,
-        metadata_cache: Option<&Arc<FileMetadataCache>>,
+        metadata_cache: Option<&Arc<AdmittedMetadataCache>>,
         budget: &Budget,
         allow_oversize_footer: bool,
         wants_page_index: bool,
@@ -374,8 +553,9 @@ impl ParquetMetadataRegistry {
             .try_into()
             .map_err(|_| ParquetError::General("truncated Parquet footer tail".into()))?;
         let footer_len = FooterTail::try_from(tail_bytes)?.metadata_length();
-        let allowance = (!allow_oversize_footer).then_some(budget.limits.max_metadata_bytes);
-        if allowance.is_some_and(|limit| footer_len > limit) {
+        let max_metadata_bytes = budget.limits.max_metadata_bytes;
+        let footer_within_allowance = footer_len <= max_metadata_bytes;
+        if !allow_oversize_footer && !footer_within_allowance {
             return Err(refusal_to_parquet(Error::refusal(
                 "metadata_capacity",
                 "Parquet footer exceeds metadata allowance",
@@ -407,10 +587,24 @@ impl ParquetMetadataRegistry {
         let mut metadata = ParquetMetaDataReader::decode_metadata(&encoded)?;
         drop(encoded);
 
+        let bounds_against_allowance = crate::storage::page_index_bounds(
+            &metadata,
+            footer_len,
+            footer_start,
+            Some(max_metadata_bytes),
+        );
+        let page_index_within_allowance =
+            footer_within_allowance && bounds_against_allowance.is_ok();
+
         if wants_page_index {
-            let bounds =
-                crate::storage::page_index_bounds(&metadata, footer_len, footer_start, allowance)
-                    .map_err(refusal_to_parquet)?;
+            let bounds = match (allow_oversize_footer, bounds_against_allowance) {
+                (false, result) => result.map_err(refusal_to_parquet)?,
+                (true, Ok(bounds)) => bounds,
+                (true, Err(_)) => {
+                    crate::storage::page_index_bounds(&metadata, footer_len, footer_start, None)
+                        .map_err(refusal_to_parquet)?
+                }
+            };
             let index_headroom = bounds.decode_headroom().map_err(refusal_to_parquet)?;
             if index_headroom > 0 {
                 let extra = budget
@@ -432,48 +626,82 @@ impl ParquetMetadataRegistry {
         let steady_bytes = metadata.memory_size().saturating_add(128);
         let steady_permit = resize_permit(budget, permit, steady_bytes)?;
 
-        // Try placing the decoded metadata into `AdmittedMetadataCache`. If the
-        // cache admits it, transfer ownership to the cache's `HeldMetadata` so
-        // steady-state metadata residency is charged once, not twice.
-        let owner = if let Some(cache) = metadata_cache
+        // Transfer `steady_permit` directly into `AdmittedMetadataCache` without a
+        // duplicate acquire so caching never dips by `2 * steady_bytes`. Oversize
+        // spill footers stay outside the shared cache under `MetadataOwner::Direct`.
+        let cache_eligible =
+            footer_within_allowance && (!wants_page_index || page_index_within_allowance);
+        let owner = if cache_eligible
+            && let Some(cache) = metadata_cache
             && steady_bytes <= cache.cache_limit()
         {
-            cache.put(
+            let held = cache.put_with_permit(
                 &object_meta.location,
                 CachedFileMetadataEntry::new(
                     object_meta.clone(),
                     Arc::new(CachedParquetMetaData::new(Arc::clone(&metadata))),
                 ),
+                steady_permit,
             );
-            if let Some(entry) = cache.get(&object_meta.location)
-                && entry.is_valid_for(object_meta)
-                && entry
-                    .file_metadata
-                    .as_any()
-                    .downcast_ref::<CachedParquetMetaData>()
-                    .is_some_and(|cached| Arc::ptr_eq(cached.parquet_metadata(), &metadata))
-            {
-                drop(steady_permit);
-                MetadataOwner::Cached {
-                    _entry: entry.file_metadata,
-                }
-            } else {
-                MetadataOwner::Direct(steady_permit)
-            }
+            MetadataOwner::Cached { _entry: held }
         } else {
             MetadataOwner::Direct(steady_permit)
         };
 
-        let admitted = Arc::new(AdmittedMetadata::new(metadata, owner));
-        self.record_live(object_meta, &admitted);
+        let admitted = Arc::new(AdmittedMetadata::new(
+            metadata,
+            owner,
+            footer_within_allowance,
+            page_index_within_allowance,
+        ));
+        self.record_live(object_store_url, object_meta, &admitted);
         Ok(admitted)
     }
 }
 
-fn metadata_has_complete_page_index(metadata: &ParquetMetaData) -> bool {
-    metadata
-        .page_index()
-        .is_some_and(|page_index| page_index.is_complete())
+fn cached_metadata_allowance(
+    metadata: &ParquetMetaData,
+    object_meta: &ObjectMeta,
+    budget: &Budget,
+) -> (bool, bool) {
+    let max_metadata_bytes = budget.limits.max_metadata_bytes;
+    let footer_within_allowance = metadata.memory_size() <= max_metadata_bytes;
+    let page_index_within_allowance = footer_within_allowance
+        && crate::storage::page_index_bounds(
+            metadata,
+            0,
+            object_meta.size.saturating_sub(8),
+            Some(max_metadata_bytes),
+        )
+        .is_ok();
+    (footer_within_allowance, page_index_within_allowance)
+}
+
+/// Returns `true` when every page index declared by the file's row-group column chunks is loaded.
+///
+/// Files written without column or offset indexes (such as whole-file exports or spill files)
+/// declare no missing index offsets and therefore satisfy `wants_page_index = true` without
+/// re-decoding the footer.
+fn metadata_has_all_declared_page_indexes(metadata: &ParquetMetaData) -> bool {
+    let mut declares_column_index = false;
+    let mut declares_offset_index = false;
+    for column in metadata
+        .row_groups()
+        .iter()
+        .flat_map(|group| group.columns())
+    {
+        declares_column_index |= column.column_index_offset().is_some();
+        declares_offset_index |= column.offset_index_offset().is_some();
+        if declares_column_index && declares_offset_index {
+            break;
+        }
+    }
+    let page_index = metadata.page_index();
+    let column_ok =
+        !declares_column_index || page_index.is_some_and(|index| index.has_column_indexes());
+    let offset_ok =
+        !declares_offset_index || page_index.is_some_and(|index| index.has_offset_indexes());
+    column_ok && offset_ok
 }
 
 fn refusal_to_parquet(error: Error) -> ParquetError {
@@ -544,10 +772,28 @@ impl AsRef<[u8]> for AdmittedBytes {
 #[derive(Debug)]
 struct AdmittedParquetReaders {
     store: Arc<dyn ObjectStore>,
-    metadata_cache: Option<Arc<FileMetadataCache>>,
+    object_store_url: Arc<str>,
+    metadata_cache: Option<Arc<AdmittedMetadataCache>>,
     budget: Budget,
     allow_oversize_footer: bool,
+    preload_page_index: bool,
     batch_rows: usize,
+}
+impl AdmittedParquetReaders {
+    fn matches_policy(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        object_store_url: &str,
+        allow_oversize_footer: bool,
+        batch_rows: usize,
+        preload_page_index: bool,
+    ) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.store), Arc::as_ptr(store))
+            && self.object_store_url.as_ref() == object_store_url
+            && self.allow_oversize_footer == allow_oversize_footer
+            && self.batch_rows == batch_rows
+            && self.preload_page_index == preload_page_index
+    }
 }
 impl ParquetFileReaderFactory for AdmittedParquetReaders {
     fn create_reader(
@@ -562,15 +808,26 @@ impl ParquetFileReaderFactory for AdmittedParquetReaders {
             partitioned_file.object_meta.location.as_ref(),
             metrics,
         );
+        // Eagerly attach any currently live admitted metadata so replacement
+        // readers created by DataFusion (for example during Bloom filter
+        // pruning before Reader #1 drops) retain both the metadata permit and
+        // row-group spans for decode working-set charging.
+        let admitted_metadata = self.budget.parquet_metadata().get_live(
+            &self.object_store_url,
+            &partitioned_file.object_meta,
+            self.allow_oversize_footer,
+        );
         Ok(Box::new(AdmittedParquetFileReader {
             file_metrics,
             store: Arc::clone(&self.store),
+            object_store_url: Arc::clone(&self.object_store_url),
             partitioned_file,
             metadata_cache: self.metadata_cache.clone(),
             budget: self.budget.clone(),
             allow_oversize_footer: self.allow_oversize_footer,
+            preload_page_index: self.preload_page_index,
             batch_rows: self.batch_rows.max(1),
-            admitted_metadata: None,
+            admitted_metadata,
         }))
     }
 }
@@ -578,10 +835,12 @@ impl ParquetFileReaderFactory for AdmittedParquetReaders {
 struct AdmittedParquetFileReader {
     file_metrics: ParquetFileMetrics,
     store: Arc<dyn ObjectStore>,
+    object_store_url: Arc<str>,
     partitioned_file: PartitionedFile,
-    metadata_cache: Option<Arc<FileMetadataCache>>,
+    metadata_cache: Option<Arc<AdmittedMetadataCache>>,
     budget: Budget,
     allow_oversize_footer: bool,
+    preload_page_index: bool,
     batch_rows: usize,
     admitted_metadata: Option<Arc<AdmittedMetadata>>,
 }
@@ -594,10 +853,13 @@ impl AdmittedParquetFileReader {
             return Ok(0);
         }
         if self.admitted_metadata.is_none() {
-            self.admitted_metadata = self
-                .budget
-                .parquet_metadata()
-                .get_live(&self.partitioned_file.object_meta);
+            self.admitted_metadata = self.budget.parquet_metadata().get_live_or_cached(
+                &self.object_store_url,
+                &self.partitioned_file.object_meta,
+                self.metadata_cache.as_ref(),
+                &self.budget,
+                self.allow_oversize_footer,
+            )?;
         }
         let Some(admitted) = &self.admitted_metadata else {
             return Ok(compressed);
@@ -646,8 +908,6 @@ impl AdmittedParquetFileReader {
 
 impl AsyncFileReader for AdmittedParquetFileReader {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
-        let bytes_scanned = range.end.saturating_sub(range.start);
-        self.file_metrics.bytes_scanned.add(bytes_scanned as usize);
         let charge = match self.range_charge(&range) {
             Ok(charge) => charge,
             Err(error) => return futures::future::ready(Err(refusal_to_parquet(error))).boxed(),
@@ -658,11 +918,13 @@ impl AsyncFileReader for AdmittedParquetFileReader {
         };
         let store = Arc::clone(&self.store);
         let location = self.partitioned_file.object_meta.location.clone();
+        let bytes_scanned = self.file_metrics.bytes_scanned.clone();
         async move {
             let bytes = store
                 .get_range(&location, range)
                 .await
                 .map_err(|err| ParquetError::External(Box::new(err)))?;
+            bytes_scanned.add(bytes.len());
             Ok(Bytes::from_owner(AdmittedBytes {
                 bytes,
                 _permit: permit,
@@ -678,8 +940,6 @@ impl AsyncFileReader for AdmittedParquetFileReader {
     where
         Self: Send,
     {
-        let total_scanned: u64 = ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
-        self.file_metrics.bytes_scanned.add(total_scanned as usize);
         let mut per_range = Vec::with_capacity(ranges.len());
         let mut total_charge = 0usize;
         for range in &ranges {
@@ -704,19 +964,29 @@ impl AsyncFileReader for AdmittedParquetFileReader {
         };
         let store = Arc::clone(&self.store);
         let location = self.partitioned_file.object_meta.location.clone();
+        let bytes_scanned = self.file_metrics.bytes_scanned.clone();
         async move {
             let buffers = store
                 .get_ranges(&location, &ranges)
                 .await
                 .map_err(|err| ParquetError::External(Box::new(err)))?;
+            if buffers.len() != per_range.len() {
+                drop(permit);
+                return Err(ParquetError::General(format!(
+                    "object store returned {} byte ranges for {} requested ranges",
+                    buffers.len(),
+                    per_range.len()
+                )));
+            }
+            let scanned: usize = buffers.iter().map(Bytes::len).sum();
+            bytes_scanned.add(scanned);
             let count = buffers.len();
             if count == 0 {
                 drop(permit);
                 return Ok(Vec::new());
             }
             let mut admitted = Vec::with_capacity(count);
-            let mut iter = buffers.into_iter().zip(per_range).enumerate();
-            while let Some((index, (bytes, charge))) = iter.next() {
+            for (index, (bytes, charge)) in buffers.into_iter().zip(per_range).enumerate() {
                 if index + 1 == count {
                     admitted.push(Bytes::from_owner(AdmittedBytes {
                         bytes,
@@ -747,10 +1017,12 @@ impl AsyncFileReader for AdmittedParquetFileReader {
                 .parquet_metadata()
                 .load(
                     &self.store,
+                    &self.object_store_url,
                     &self.partitioned_file.object_meta,
                     self.metadata_cache.as_ref(),
                     &self.budget,
                     self.allow_oversize_footer,
+                    self.preload_page_index,
                     options,
                 )
                 .await?;
@@ -760,6 +1032,21 @@ impl AsyncFileReader for AdmittedParquetFileReader {
         }
         .boxed()
     }
+}
+
+fn should_preload_page_index(parquet: &ParquetSource, scan: &FileScanConfig) -> bool {
+    if !parquet.table_parquet_options().global.enable_page_index {
+        return false;
+    }
+    if parquet.filter().is_some() {
+        return true;
+    }
+    scan.file_groups.iter().any(|group| {
+        group.files().iter().any(|file| {
+            file.extensions.get::<ParquetAccessPlan>().is_some()
+                || file.extensions.get::<ParquetRowSelection>().is_some()
+        })
+    })
 }
 
 /// Physical optimizer rule that installs [`AdmittedParquetReaders`] on native Parquet scans.
@@ -802,19 +1089,31 @@ impl PhysicalOptimizerRule for BoundParquetScans {
                         "failed to resolve object store for Parquet scan: {err}"
                     ))
                 })?;
-            let metadata_cache = Some(
-                self.budget
-                    .runtime_env()
-                    .cache_manager
-                    .get_file_metadata_cache(),
-            );
+            let object_store_url: Arc<str> = Arc::from(scan.object_store_url.as_str());
+            let preload_page_index = should_preload_page_index(parquet, scan);
+            if let Some(existing) = parquet.parquet_file_reader_factory()
+                && let Some(admitted) = self.budget.parquet_metadata().lookup_factory(existing)
+                && admitted.matches_policy(
+                    &store,
+                    &object_store_url,
+                    self.allow_oversize_footer,
+                    batch_rows,
+                    preload_page_index,
+                )
+            {
+                return Ok(Transformed::no(node));
+            }
+            let metadata_cache = Some(Arc::clone(self.budget.admitted_metadata_cache()));
             let factory = Arc::new(AdmittedParquetReaders {
                 store,
+                object_store_url,
                 metadata_cache,
                 budget: self.budget.clone(),
                 allow_oversize_footer: self.allow_oversize_footer,
+                preload_page_index,
                 batch_rows,
             });
+            self.budget.parquet_metadata().register_factory(&factory);
             let source = parquet.clone().with_parquet_file_reader_factory(factory);
             let next_config = FileScanConfigBuilder::from(scan.clone())
                 .with_source(Arc::new(source))
@@ -1122,7 +1421,11 @@ mod tests {
         // Release the table so its cache entry in `AdmittedMetadataCache` is idle.
         job.release("idle").unwrap();
         let cache = budget.runtime_env().cache_manager.get_file_metadata_cache();
-        assert!(cache.len() > 0, "idle entry must reside in metadata cache");
+        let idle_key = cache
+            .list_entries()
+            .into_keys()
+            .next()
+            .expect("idle entry must reside in metadata cache");
         let available_with_idle = budget.available_bytes();
 
         job.register_parquet("active", &active_path).await.unwrap();
@@ -1144,13 +1447,414 @@ mod tests {
             256
         );
         assert!(
-            !cache.contains_key(
-                &datafusion::object_store::path::Path::from_filesystem_path(&idle_path).unwrap()
-            ),
+            !cache.contains_key(&idle_key),
             "idle metadata cache entry must be evicted to satisfy active Parquet scan admission"
         );
         assert!(available_with_idle > spare);
         drop(held);
         drop(batches);
+    }
+
+    #[tokio::test]
+    async fn filtered_compressible_row_group_refuses_before_decode_with_bloom_filters_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("bomb.parquet");
+        write_multi_group_parquet(&path, 1, 1024, 16 << 10);
+        assert!(
+            std::fs::metadata(&path).unwrap().len() < 128 << 10,
+            "fixture must be highly compressible on disk"
+        );
+
+        let limits = Limits {
+            compute_threads: 1,
+            memory_bytes: 16 << 20,
+            batch_rows: 1024,
+            max_batch_bytes: 4 << 20,
+            max_metadata_bytes: 1 << 20,
+            ..Limits::default()
+        };
+        let budget = Budget::in_workspace(limits, &root.path().join("scratch")).unwrap();
+        assert!(
+            budget
+                .context()
+                .copied_table_options()
+                .parquet
+                .global
+                .bloom_filter_on_read,
+            "regression test must exercise default bloom_filter_on_read = true"
+        );
+        let before = budget.available_bytes();
+        let job = Job::from_budget(budget.clone()).unwrap();
+        job.register_parquet("bomb", &path).await.unwrap();
+
+        // Both a selective predicate (`id = 42`, which triggers DataFusion's
+        // `load_bloom_filters` Reader #2 replacement before Reader #1 drops)
+        // and a full-match predicate (`id >= 0`) must charge `decode_working`
+        // and refuse with `capacity`.
+        for sql in [
+            "SELECT id, body FROM bomb WHERE id = 42",
+            "SELECT id, body FROM bomb WHERE id >= 0",
+        ] {
+            // Clear the cache before each query so Reader #1 is the sole live
+            // metadata owner when DataFusion swaps in Reader #2.
+            budget
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache()
+                .clear();
+            let error = match job.sql(sql).await {
+                Ok(frame) => frame.collect().await.map_err(Error::from).unwrap_err(),
+                Err(error) => error,
+            };
+            assert_eq!(error.code(), "capacity", "{sql}: {error}");
+        }
+
+        job.release("bomb").unwrap();
+        drop(job);
+        budget
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache()
+            .clear();
+        assert_eq!(
+            budget.available_bytes(),
+            before,
+            "filtered refused scans must leak zero permits"
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_union_all_indexed_parquet_preloads_page_index_once_under_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("indexed_union.parquet");
+        write_indexed_parquet(&path, 4096, 1);
+
+        let limits = Limits {
+            compute_threads: 4,
+            memory_bytes: 128 << 20,
+            batch_rows: 128,
+            max_batch_bytes: 4 << 20,
+            max_metadata_bytes: 4 << 20,
+            ..Limits::default()
+        };
+        let budget = Budget::in_workspace(limits, &root.path().join("scratch")).unwrap();
+        let before = budget.available_bytes();
+        let job = Job::from_budget(budget.clone()).unwrap();
+        job.register_parquet("src", &path).await.unwrap();
+
+        let frame = job
+            .sql(
+                "SELECT id FROM src WHERE id = 1234 \
+                 UNION ALL SELECT id FROM src WHERE id = 2345 \
+                 UNION ALL SELECT id FROM src WHERE id = 3456",
+            )
+            .await
+            .unwrap();
+        let task_ctx = Arc::new(frame.task_ctx());
+        let plan = frame.create_physical_plan().await.unwrap();
+        drop(frame);
+
+        let cache = budget.runtime_env().cache_manager.get_file_metadata_cache();
+        cache.clear();
+        assert_eq!(budget.parquet_metadata().decode_count(), 0);
+        let available_before_exec = budget.available_bytes();
+        budget.restart_shared_available_min();
+
+        let batches = datafusion::physical_plan::collect(plan, task_ctx)
+            .await
+            .unwrap();
+        let mut values: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, vec![1234, 2345, 3456]);
+        assert_eq!(
+            budget.parquet_metadata().decode_count(),
+            1,
+            "filtered multi-branch UNION ALL must decode footer + page index exactly once"
+        );
+        assert!(
+            budget.shared_available_min() < available_before_exec,
+            "preloaded page-index metadata must be charged under the shared budget"
+        );
+
+        let key = cache
+            .list_entries()
+            .into_keys()
+            .next()
+            .expect("preloaded indexed metadata must reside in admitted cache");
+        let cached = cache
+            .get(&key)
+            .expect("preloaded indexed metadata entry must be readable from admitted cache");
+        let cached_parquet = cached
+            .file_metadata
+            .as_any()
+            .downcast_ref::<CachedParquetMetaData>()
+            .unwrap()
+            .parquet_metadata();
+        assert!(
+            cached_parquet
+                .page_index()
+                .is_some_and(|index| index.is_complete()),
+            "preloaded metadata must contain complete page indexes so DataFusion skips cloning"
+        );
+        drop(cached);
+        drop(batches);
+        job.release("src").unwrap();
+        drop(job);
+        cache.clear();
+        assert_eq!(
+            budget.available_bytes(),
+            before,
+            "all page-index and scan permits must release after completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_without_page_indexes_hits_live_and_cache_on_repeated_page_index_loads() {
+        let root = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values(0..64))],
+        )
+        .unwrap();
+
+        // Case 1: no column indexes and no offset indexes (ExportProfile::Whole / spill style).
+        let no_index_path = root.path().join("no_index.parquet");
+        let no_index_props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::None)
+            .set_offset_index_disabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&no_index_path).unwrap(),
+            schema.clone(),
+            Some(no_index_props),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        // Case 2: offset indexes only, no column indexes (default WriterProperties).
+        let offset_only_path = root.path().join("offset_only.parquet");
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&offset_only_path).unwrap(),
+            schema,
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let limits = Limits {
+            compute_threads: 1,
+            memory_bytes: 64 << 20,
+            max_metadata_bytes: 2 << 20,
+            ..Limits::default()
+        };
+        let budget = Budget::in_workspace(limits, &root.path().join("scratch")).unwrap();
+        let before = budget.available_bytes();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(datafusion::object_store::local::LocalFileSystem::new());
+        let store_url: Arc<str> = Arc::from("file://");
+        let cache = budget.admitted_metadata_cache();
+
+        for (expected_decodes, file_path) in [(1usize, &no_index_path), (2usize, &offset_only_path)]
+        {
+            let location =
+                datafusion::object_store::path::Path::from_filesystem_path(file_path).unwrap();
+            let object_meta = store.head(&location).await.unwrap();
+            let first = budget
+                .parquet_metadata()
+                .load(
+                    &store,
+                    &store_url,
+                    &object_meta,
+                    Some(cache),
+                    &budget,
+                    false,
+                    true,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(budget.parquet_metadata().decode_count(), expected_decodes);
+
+            // Repeated wants_page_index=true while live must hit `live`.
+            let second = budget
+                .parquet_metadata()
+                .load(
+                    &store,
+                    &store_url,
+                    &object_meta,
+                    Some(cache),
+                    &budget,
+                    false,
+                    true,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&first, &second));
+            assert_eq!(budget.parquet_metadata().decode_count(), expected_decodes);
+            drop(second);
+            drop(first);
+
+            // Repeated wants_page_index=true after live drops must hit `metadata_cache`.
+            let third = budget
+                .parquet_metadata()
+                .load(
+                    &store,
+                    &store_url,
+                    &object_meta,
+                    Some(cache),
+                    &budget,
+                    false,
+                    true,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(budget.parquet_metadata().decode_count(), expected_decodes);
+            drop(third);
+        }
+
+        cache.clear();
+        assert_eq!(budget.available_bytes(), before);
+    }
+
+    #[tokio::test]
+    async fn bound_parquet_scans_optimize_is_idempotent_and_tracks_policy_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("idempotent.parquet");
+        write_indexed_parquet(&path, 64, 16);
+
+        let limits = Limits {
+            compute_threads: 1,
+            memory_bytes: 64 << 20,
+            max_metadata_bytes: 2 << 20,
+            ..Limits::default()
+        };
+        let budget = Budget::in_workspace(limits, &root.path().join("scratch")).unwrap();
+        let job = Job::from_budget(budget.clone()).unwrap();
+        job.register_parquet("src", &path).await.unwrap();
+
+        let frame = job.sql("SELECT id FROM src WHERE id = 10").await.unwrap();
+        let config = frame.task_ctx().session_config().options().clone();
+        let plan = frame.create_physical_plan().await.unwrap();
+
+        let rule = BoundParquetScans::new(budget.clone(), false);
+        let once = rule.optimize(plan, &config).unwrap();
+        let twice = rule.optimize(Arc::clone(&once), &config).unwrap();
+        assert!(
+            Arc::ptr_eq(&once, &twice),
+            "re-running BoundParquetScans with matching policy must be a no-op"
+        );
+
+        let oversize_rule = BoundParquetScans::new(budget, true);
+        let changed = oversize_rule.optimize(Arc::clone(&twice), &config).unwrap();
+        assert!(
+            !Arc::ptr_eq(&twice, &changed),
+            "changing allow_oversize_footer must replace the reader factory"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversize_live_metadata_is_refused_for_strict_readers_and_isolated_by_store_url() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("oversize.parquet");
+        write_indexed_parquet(&path, 4096, 1);
+
+        let limits = Limits {
+            compute_threads: 1,
+            memory_bytes: 64 << 20,
+            max_metadata_bytes: 4096,
+            ..Limits::default()
+        };
+        let budget = Budget::in_workspace(limits, &root.path().join("scratch")).unwrap();
+        let before = budget.available_bytes();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(datafusion::object_store::local::LocalFileSystem::new());
+        let location = datafusion::object_store::path::Path::from_filesystem_path(&path).unwrap();
+        let object_meta = store.head(&location).await.unwrap();
+        let store_a: Arc<str> = Arc::from("file://a");
+        let store_b: Arc<str> = Arc::from("file://b");
+        let cache = budget.admitted_metadata_cache();
+
+        // Oversize reader loads the file with page indexes and holds it live.
+        let spill_admitted = budget
+            .parquet_metadata()
+            .load(
+                &store,
+                &store_a,
+                &object_meta,
+                Some(cache),
+                &budget,
+                true,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cache.len(),
+            0,
+            "oversize metadata must not enter shared cache"
+        );
+
+        // Strict reader on the same store URL must refuse the oversize live entry.
+        let err = budget
+            .parquet_metadata()
+            .load(
+                &store,
+                &store_a,
+                &object_meta,
+                Some(cache),
+                &budget,
+                false,
+                true,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let docspec_err = Error::from(datafusion::error::DataFusionError::ParquetError(Box::new(
+            err,
+        )));
+        assert_eq!(docspec_err.code(), "metadata_capacity", "{docspec_err}");
+
+        // Another oversize reader on a different object_store_url must NOT collide on `live`.
+        assert!(
+            budget
+                .parquet_metadata()
+                .get_live(&store_b, &object_meta, true)
+                .is_none(),
+            "MetadataKey must isolate entries by object_store_url"
+        );
+        assert!(
+            budget
+                .parquet_metadata()
+                .get_live(&store_a, &object_meta, true)
+                .is_some()
+        );
+        assert!(
+            budget
+                .parquet_metadata()
+                .get_live(&store_a, &object_meta, false)
+                .is_none()
+        );
+
+        drop(spill_admitted);
+        cache.clear();
+        assert_eq!(budget.available_bytes(), before);
     }
 }

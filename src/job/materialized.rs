@@ -421,15 +421,15 @@ pub(super) async fn retain(
     let retention =
         MemoryConsumer::new(format!("SQL retention {name}")).register(budget.retention_pool());
     let mut batches = Vec::new();
-    let mut rows = 0;
-    let mut bytes = 0;
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
     let mut column_bytes = vec![0usize; schema.fields().len()];
     let mut file = None;
     let mut writer_memory = None;
     let mut spill_metadata: Option<(usize, tokio::sync::OwnedSemaphorePermit)> = None;
     let mut writer: Option<ArrowWriter<Box<dyn SpillWriter>>> = None;
     while let Some(batch) = stream.try_next().await? {
-        rows += batch.num_rows();
+        rows = rows.saturating_add(batch.num_rows());
         let mut size = 0usize;
         for (column, col_bytes) in batch.columns().iter().zip(&mut column_bytes) {
             let col_size = column.get_array_memory_size();
@@ -442,7 +442,7 @@ pub(super) async fn retain(
                 "named step batch exceeds configured byte allowance",
             ));
         }
-        bytes += size;
+        bytes = bytes.saturating_add(size);
         if writer.is_none()
             && (retention.try_grow(size).is_err() || reservation.try_grow(size).is_err())
         {

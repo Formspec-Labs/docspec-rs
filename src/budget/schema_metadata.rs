@@ -215,20 +215,56 @@ fn agreed_tags(union: Union, coerced: bool) -> Result<Union> {
     Ok(Union { inputs, schema })
 }
 
+/// Returns `true` when `left` and `right` have identical Arrow structure and
+/// value types, differing at most in nested metadata, nullability, or list/map
+/// wrapper field names.
+fn structurally_same_type(left: &DataType, right: &DataType) -> bool {
+    match (left, right) {
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(fa, fb)| {
+                    fa.name() == fb.name() && structurally_same_type(fa.data_type(), fb.data_type())
+                })
+        }
+        (DataType::List(a), DataType::List(b))
+        | (DataType::LargeList(a), DataType::LargeList(b))
+        | (DataType::ListView(a), DataType::ListView(b))
+        | (DataType::LargeListView(a), DataType::LargeListView(b)) => {
+            structurally_same_type(a.data_type(), b.data_type())
+        }
+        (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) => {
+            sa == sb && structurally_same_type(a.data_type(), b.data_type())
+        }
+        (DataType::Map(a, sa), DataType::Map(b, sb)) => {
+            sa == sb && structurally_same_type(a.data_type(), b.data_type())
+        }
+        _ => left == right,
+    }
+}
+
 /// Recovers the pre-cast source field for column `index` of a `Union` input so
-/// `TypeCoercion`-inserted `CAST`s cannot mask conflicting nested field tags.
+/// `TypeCoercion`-inserted metadata-only `CAST`s cannot mask conflicting nested
+/// field tags, while leaving explicit value-converting user casts intact.
 fn union_input_source_field(plan: &LogicalPlan, index: usize) -> Result<Field> {
     use datafusion::logical_expr::{ExprSchemable, expr::Alias};
     if let LogicalPlan::Projection(proj) = plan
         && let Some(expr) = proj.expr.get(index)
     {
-        let inner = match expr {
+        let mut current = match expr {
             Expr::Alias(Alias { expr, .. }) => expr.as_ref(),
             other => other,
         };
-        if let Expr::Cast(cast) = inner {
+        let mut peeled_field = None;
+        while let Expr::Cast(cast) = current {
             let (_, source_field) = cast.expr.to_field(proj.input.schema())?;
-            return Ok(source_field.as_ref().clone());
+            if !structurally_same_type(source_field.data_type(), cast.field.data_type()) {
+                break;
+            }
+            peeled_field = Some(source_field.as_ref().clone());
+            current = cast.expr.as_ref();
+        }
+        if let Some(field) = peeled_field {
+            return Ok(field);
         }
     }
     Ok(plan.schema().field(index).as_ref().clone())
@@ -242,6 +278,7 @@ fn align_union_input_nested_types(
     target: &DFSchemaRef,
 ) -> Result<Arc<LogicalPlan>> {
     use datafusion::logical_expr::{
+        ExprSchemable,
         expr::{Alias, Cast},
         logical_plan::Projection,
     };
@@ -260,11 +297,11 @@ fn align_union_input_nested_types(
                 .expr
                 .iter()
                 .enumerate()
-                .map(|(idx, expr)| {
-                    let actual_field = proj.schema.field(idx);
+                .map(|(idx, expr)| -> Result<Expr> {
+                    let (qualifier, actual_field) = proj.schema.qualified_field(idx);
                     let target_dt = target.field(idx).data_type();
                     if actual_field.data_type() == target_dt {
-                        return expr.clone();
+                        return Ok(expr.clone());
                     }
                     let cast_field = Arc::new(
                         actual_field
@@ -272,36 +309,54 @@ fn align_union_input_nested_types(
                             .clone()
                             .with_data_type(target_dt.clone()),
                     );
+                    let align_inner = |inner: &Expr| -> Result<Expr> {
+                        let mut base = inner;
+                        while let Expr::Cast(cast) = base {
+                            let (_, source_field) = cast.expr.to_field(proj.input.schema())?;
+                            if !structurally_same_type(
+                                source_field.data_type(),
+                                cast.field.data_type(),
+                            ) {
+                                break;
+                            }
+                            base = cast.expr.as_ref();
+                        }
+                        Ok(Expr::Cast(Cast::new_from_field(
+                            Box::new(base.clone()),
+                            cast_field.clone(),
+                        )))
+                    };
                     match expr {
                         Expr::Alias(Alias {
                             expr: inner,
                             relation,
                             name,
                             metadata,
-                        }) => {
-                            let cast_inner = match inner.as_ref() {
-                                Expr::Cast(cast) => {
-                                    Expr::Cast(Cast::new_from_field(cast.expr.clone(), cast_field))
-                                }
-                                _ => Expr::Cast(Cast::new_from_field(inner.clone(), cast_field)),
-                            };
-                            Expr::Alias(Alias {
-                                expr: Box::new(cast_inner),
-                                relation: relation.clone(),
-                                name: name.clone(),
-                                metadata: metadata.clone(),
-                            })
+                        }) => Ok(Expr::Alias(Alias {
+                            expr: Box::new(align_inner(inner)?),
+                            relation: relation.clone(),
+                            name: name.clone(),
+                            metadata: metadata.clone(),
+                        })),
+                        Expr::Cast(_) => {
+                            let aligned = align_inner(expr)?;
+                            if let Some(qualifier) = qualifier {
+                                Ok(aligned
+                                    .alias_qualified(Some(qualifier.clone()), actual_field.name()))
+                            } else if aligned.schema_name().to_string() != *actual_field.name() {
+                                Ok(aligned.alias(actual_field.name()))
+                            } else {
+                                Ok(aligned)
+                            }
                         }
-                        Expr::Cast(cast) => {
-                            Expr::Cast(Cast::new_from_field(cast.expr.clone(), cast_field))
-                        }
-                        other => {
-                            Expr::Cast(Cast::new_from_field(Box::new(other.clone()), cast_field))
-                                .alias(actual_field.name())
-                        }
+                        other => Ok(Expr::Cast(Cast::new_from_field(
+                            Box::new(other.clone()),
+                            cast_field,
+                        ))
+                        .alias_qualified(qualifier.cloned(), actual_field.name())),
                     }
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
             LogicalPlan::Projection(Projection::try_new(new_exprs, proj.input.clone())?)
         }
         _ => {
@@ -325,7 +380,7 @@ fn align_union_input_nested_types(
                                 .with_data_type(target_dt.clone()),
                         );
                         Expr::Cast(Cast::new_from_field(Box::new(col), cast_field))
-                            .alias(actual_field.name())
+                            .alias_qualified(qualifier.cloned(), actual_field.name())
                     }
                 })
                 .collect();
@@ -720,13 +775,7 @@ impl MetadataExec {
                     .equivalence_properties()
                     .oeq_class()
                     .iter()
-                    .filter(|lex| {
-                        lex.iter().all(|s| {
-                            (&*s.expr as &dyn std::any::Any)
-                                .downcast_ref::<Column>()
-                                .is_some()
-                        })
-                    })
+                    .filter(|lex| lex.iter().all(|s| s.expr.is::<Column>()))
                     .cloned();
                 datafusion::physical_expr::EquivalenceProperties::new_with_orderings(
                     schema, orderings,
@@ -1232,6 +1281,305 @@ mod tests {
             tag_item.metadata().get("PARQUET:field_id"),
             Some(&"7".to_owned()),
             "untagged branch must not strip valid nested field_id from tagged branch"
+        );
+
+        let batches = frame.collect().await.unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        for batch in batches {
+            assert_eq!(batch.schema(), declared);
+        }
+    }
+
+    #[tokio::test]
+    async fn union_preserves_relation_qualifiers_for_joined_duplicate_nested_columns() {
+        use arrow::array::{Float64Array, StructArray};
+        use arrow::datatypes::Fields;
+
+        let make_table = |id: i64, lat_id: &str, lon_id: &str| {
+            let struct_fields = Fields::from(vec![
+                Field::new("lat", DataType::Float64, false)
+                    .with_metadata(HashMap::from([("PARQUET:field_id".into(), lat_id.into())])),
+                Field::new("lon", DataType::Float64, false)
+                    .with_metadata(HashMap::from([("PARQUET:field_id".into(), lon_id.into())])),
+            ]);
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("loc", DataType::Struct(struct_fields.clone()), false)
+                    .with_metadata(HashMap::from([("PARQUET:field_id".into(), "3".into())])),
+            ]));
+            let loc = Arc::new(StructArray::new(
+                struct_fields,
+                vec![
+                    Arc::new(Float64Array::from(vec![id as f64])) as ArrayRef,
+                    Arc::new(Float64Array::from(vec![(id + 10) as f64])) as ArrayRef,
+                ],
+                None,
+            )) as ArrayRef;
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![id])), loc]).unwrap()
+        };
+
+        let context = crate::budget::Budget::new(crate::budget::Limits::default())
+            .unwrap()
+            .context();
+        context
+            .register_batch("left_a", make_table(1, "4", "5"))
+            .unwrap();
+        context
+            .register_batch("left_b", make_table(1, "14", "15"))
+            .unwrap();
+        context
+            .register_batch("mid_a", make_table(2, "4", "5"))
+            .unwrap();
+        context
+            .register_batch("mid_b", make_table(2, "14", "15"))
+            .unwrap();
+        context
+            .register_batch("right_a", make_table(3, "4", "50"))
+            .unwrap();
+        context
+            .register_batch("right_b", make_table(3, "14", "150"))
+            .unwrap();
+
+        // Branch 1 defines distinct output column names (`loc_a`, `loc_b`) for the
+        // UNION schema. Branch 2 selects joined duplicate unqualified column names
+        // (`c.loc`, `d.loc`) whose nested types initially match Branch 1 (so
+        // `TypeCoercion` leaves them as bare qualified `Column`s), while Branch 3
+        // forces nested `lon` field_id reconciliation. `align_union_input_nested_types`
+        // must preserve `c` and `d` relation qualifiers when rewriting Branch 2 so
+        // `Projection::try_new` does not fail with `DuplicateUnqualifiedField`.
+        let frame = context
+            .sql(
+                "SELECT a.loc AS loc_a, b.loc AS loc_b FROM left_a a JOIN left_b b ON a.id = b.id \
+                 UNION ALL \
+                 SELECT c.loc, d.loc FROM mid_a c JOIN mid_b d ON c.id = d.id \
+                 UNION ALL \
+                 SELECT e.loc AS loc_a, f.loc AS loc_b FROM right_a e JOIN right_b f ON e.id = f.id",
+            )
+            .await
+            .unwrap();
+        let declared = frame
+            .clone()
+            .into_optimized_plan()
+            .unwrap()
+            .schema()
+            .inner()
+            .clone();
+
+        for (col_idx, expected_lat) in [(0, "4"), (1, "14")] {
+            let DataType::Struct(fields) = declared.field(col_idx).data_type() else {
+                panic!("expected struct at column {col_idx}");
+            };
+            assert_eq!(
+                fields[0].metadata().get("PARQUET:field_id"),
+                Some(&expected_lat.to_owned())
+            );
+            assert_eq!(fields[1].metadata().get("PARQUET:field_id"), None);
+        }
+
+        let batches = frame.collect().await.unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        for batch in batches {
+            assert_eq!(batch.schema(), declared);
+        }
+    }
+
+    #[tokio::test]
+    async fn union_reconciles_map_and_large_list_nested_field_ids() {
+        use arrow::array::{LargeListArray, MapArray, StringArray, StructArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::Fields;
+
+        let make_branch =
+            |key_id: &str, value_id: &str, large_item_id: Option<&str>, k: &str, v: i64| {
+                let entry_fields = Fields::from(vec![
+                    Field::new("key", DataType::Utf8, false)
+                        .with_metadata(HashMap::from([("PARQUET:field_id".into(), key_id.into())])),
+                    Field::new("value", DataType::Int64, true).with_metadata(HashMap::from([(
+                        "PARQUET:field_id".into(),
+                        value_id.into(),
+                    )])),
+                ]);
+                let entries_field = Arc::new(
+                    Field::new("entries", DataType::Struct(entry_fields.clone()), false)
+                        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "20".into())])),
+                );
+                let mut large_item = Field::new("element", DataType::Utf8, false);
+                if let Some(id) = large_item_id {
+                    large_item = large_item
+                        .with_metadata(HashMap::from([("PARQUET:field_id".into(), id.into())]));
+                }
+                let large_item = Arc::new(large_item);
+
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("attrs", DataType::Map(entries_field.clone(), false), true)
+                        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "19".into())])),
+                    Field::new("labels", DataType::LargeList(large_item.clone()), true)
+                        .with_metadata(HashMap::from([("PARQUET:field_id".into(), "23".into())])),
+                ]));
+
+                let entries = StructArray::new(
+                    entry_fields,
+                    vec![
+                        Arc::new(StringArray::from(vec![k])) as ArrayRef,
+                        Arc::new(Int64Array::from(vec![Some(v)])) as ArrayRef,
+                    ],
+                    None,
+                );
+                let attrs = Arc::new(MapArray::new(
+                    entries_field,
+                    OffsetBuffer::from_lengths([1]),
+                    entries,
+                    None,
+                    false,
+                )) as ArrayRef;
+                let labels = Arc::new(LargeListArray::new(
+                    large_item,
+                    OffsetBuffer::<i64>::from_lengths([1]),
+                    Arc::new(StringArray::from(vec![k])),
+                    None,
+                )) as ArrayRef;
+
+                RecordBatch::try_new(schema, vec![attrs, labels]).unwrap()
+            };
+
+        let context = crate::budget::Budget::new(crate::budget::Limits::default())
+            .unwrap()
+            .context();
+        context
+            .register_batch("left_ml", make_branch("21", "22", Some("24"), "a", 1))
+            .unwrap();
+        context
+            .register_batch("right_ml", make_branch("21", "99", None, "b", 2))
+            .unwrap();
+
+        let frame = context
+            .sql("SELECT attrs, labels FROM left_ml UNION ALL SELECT attrs, labels FROM right_ml")
+            .await
+            .unwrap();
+        let declared = frame
+            .clone()
+            .into_optimized_plan()
+            .unwrap()
+            .schema()
+            .inner()
+            .clone();
+
+        let DataType::Map(entries_field, false) = declared.field(0).data_type() else {
+            panic!("expected Map");
+        };
+        assert_eq!(
+            entries_field.metadata().get("PARQUET:field_id"),
+            Some(&"20".to_owned())
+        );
+        let DataType::Struct(kv_fields) = entries_field.data_type() else {
+            panic!("expected Map entries struct");
+        };
+        assert_eq!(
+            kv_fields[0].metadata().get("PARQUET:field_id"),
+            Some(&"21".to_owned()),
+            "agreeing Map key field_id must be preserved"
+        );
+        assert_eq!(
+            kv_fields[1].metadata().get("PARQUET:field_id"),
+            None,
+            "conflicting Map value field_id must be dropped"
+        );
+
+        let DataType::LargeList(label_item) = declared.field(1).data_type() else {
+            panic!("expected LargeList");
+        };
+        assert_eq!(
+            label_item.metadata().get("PARQUET:field_id"),
+            Some(&"24".to_owned()),
+            "untagged LargeList branch must preserve tagged branch's element field_id"
+        );
+
+        let batches = frame.collect().await.unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        for batch in batches {
+            assert_eq!(batch.schema(), declared);
+        }
+    }
+
+    #[tokio::test]
+    async fn union_preserves_explicit_user_cast_during_nested_metadata_reconciliation() {
+        use arrow::array::{Int32Array, ListArray};
+        use arrow::buffer::OffsetBuffer;
+
+        // Branch 1 holds List<Int32> with nested field_id=99 and explicitly casts
+        // to List<Int64>; Branch 2 holds List<Int64> with nested field_id=7.
+        // The explicit Int32->Int64 cast must stay intact and not leak field_id=99
+        // across a distinct value type.
+        let i32_item = Arc::new(
+            Field::new("item", DataType::Int32, true)
+                .with_metadata(HashMap::from([("PARQUET:field_id".into(), "99".into())])),
+        );
+        let src_i32_schema = Arc::new(Schema::new(vec![Field::new(
+            "vals",
+            DataType::List(i32_item.clone()),
+            true,
+        )]));
+        let src_i32_batch = RecordBatch::try_new(
+            src_i32_schema,
+            vec![Arc::new(ListArray::new(
+                i32_item,
+                OffsetBuffer::from_lengths([2]),
+                Arc::new(Int32Array::from(vec![10, 20])),
+                None,
+            )) as ArrayRef],
+        )
+        .unwrap();
+
+        let i64_item = Arc::new(
+            Field::new("item", DataType::Int64, true)
+                .with_metadata(HashMap::from([("PARQUET:field_id".into(), "7".into())])),
+        );
+        let src_i64_schema = Arc::new(Schema::new(vec![Field::new(
+            "vals",
+            DataType::List(i64_item.clone()),
+            true,
+        )]));
+        let src_i64_batch = RecordBatch::try_new(
+            src_i64_schema,
+            vec![Arc::new(ListArray::new(
+                i64_item,
+                OffsetBuffer::from_lengths([1]),
+                Arc::new(Int64Array::from(vec![30])),
+                None,
+            )) as ArrayRef],
+        )
+        .unwrap();
+
+        let context = crate::budget::Budget::new(crate::budget::Limits::default())
+            .unwrap()
+            .context();
+        context.register_batch("src_i32", src_i32_batch).unwrap();
+        context.register_batch("src_i64", src_i64_batch).unwrap();
+
+        let frame = context
+            .sql(
+                "SELECT arrow_cast(vals, 'List(Int64)') AS vals FROM src_i32 \
+                 UNION ALL \
+                 SELECT vals FROM src_i64",
+            )
+            .await
+            .unwrap();
+        let declared = frame
+            .clone()
+            .into_optimized_plan()
+            .unwrap()
+            .schema()
+            .inner()
+            .clone();
+
+        let DataType::List(item_field) = declared.field(0).data_type() else {
+            panic!("expected List");
+        };
+        assert_eq!(item_field.data_type(), &DataType::Int64);
+        assert_eq!(
+            item_field.metadata().get("PARQUET:field_id"),
+            Some(&"7".to_owned()),
+            "explicitly cast branch must not inject pre-cast Int32 field_id to conflict with Int64 branch"
         );
 
         let batches = frame.collect().await.unwrap();

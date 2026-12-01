@@ -77,6 +77,7 @@ pub struct Budget {
     runtime: Arc<RuntimeEnv>,
     pool: Arc<PeakRecordingPool>,
     retention_pool: Arc<dyn MemoryPool>,
+    metadata_cache: Arc<metadata_cache::AdmittedMetadataCache>,
     parquet_metadata: Arc<parquet_scan::ParquetMetadataRegistry>,
     retained_files: Option<Arc<std::sync::Mutex<RetainedFiles>>>,
     retained_existing_bytes: u64,
@@ -126,13 +127,13 @@ impl Budget {
         let shared_half = limits.memory_bytes / 2;
         let bytes = Arc::new(Semaphore::new(shared_half));
         let shared_available_min = Arc::new(AtomicUsize::new(shared_half));
-        let cache = metadata_cache::AdmittedMetadataCache::new(
+        let metadata_cache = Arc::new(metadata_cache::AdmittedMetadataCache::new(
             limits.max_metadata_bytes,
             bytes.clone(),
             shared_available_min.clone(),
-        );
+        ));
         let cache = datafusion::execution::cache::cache_manager::CacheManagerConfig::default()
-            .with_file_metadata_cache(Some(Arc::new(cache)))
+            .with_file_metadata_cache(Some(Arc::clone(&metadata_cache) as _))
             .with_metadata_cache_limit(limits.max_metadata_bytes)
             .with_file_statistics_cache_limit(0)
             .with_list_files_cache_limit(0);
@@ -154,6 +155,7 @@ impl Budget {
             runtime: Arc::new(runtime.build()?),
             pool,
             retention_pool: Arc::new(GreedyMemoryPool::new(limits.memory_bytes / 2 / 4)),
+            metadata_cache,
             parquet_metadata: Arc::new(parquet_scan::ParquetMetadataRegistry::default()),
             retained_files: None,
             retained_existing_bytes: 0,
@@ -282,6 +284,10 @@ impl Budget {
 
     pub(crate) fn retention_pool(&self) -> &Arc<dyn MemoryPool> {
         &self.retention_pool
+    }
+
+    fn admitted_metadata_cache(&self) -> &Arc<metadata_cache::AdmittedMetadataCache> {
+        &self.metadata_cache
     }
 
     pub(crate) fn parquet_metadata(&self) -> &Arc<parquet_scan::ParquetMetadataRegistry> {
@@ -512,7 +518,7 @@ impl Budget {
             Ok(permit) => Ok(permit),
             Err(first) if first.code() == "capacity" => {
                 let cache = self.runtime.cache_manager.get_file_metadata_cache();
-                if cache.len() > 0 {
+                if !cache.is_empty() {
                     cache.clear();
                     self.reserve(bytes)
                 } else {

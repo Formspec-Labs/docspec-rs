@@ -130,7 +130,9 @@ pub(crate) async fn admit_spill_footer(
 
 /// Admits every non-empty `.parquet` file under `dir` before native listing and schema inference.
 ///
-/// Each file's footer and declared page-index ranges are validated against
+/// Matches DataFusion's default `ListingTableUrl` subdirectory rule: descends only into
+/// Hive-partitioned subdirectories whose directory name contains `'='`, ignoring non-Hive
+/// subdirectories. Each file's footer and declared page-index ranges are validated against
 /// `max_metadata_bytes` before DataFusion decodes them, and the returned permit
 /// reserves the largest concurrent metadata load bounded by
 /// `compute_threads.min(32)`. Returns `None` when `dir` contains no non-empty
@@ -147,13 +149,18 @@ pub(crate) async fn admit_parquet_directory_footers(
     let mut stack = vec![dir.to_path_buf()];
     let mut files = Vec::new();
     while let Some(current) = stack.pop() {
-        let entries = std::fs::read_dir(&current)?;
-        for entry in entries {
-            let entry = entry?;
+        let mut entries = tokio::fs::read_dir(&current).await?;
+        while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            let file_type = entry.file_type()?;
+            let file_type = entry.file_type().await?;
             if file_type.is_dir() {
-                stack.push(path);
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains('='))
+                {
+                    stack.push(path);
+                }
                 continue;
             }
             let is_parquet = path
@@ -163,7 +170,7 @@ pub(crate) async fn admit_parquet_directory_footers(
             if !is_parquet {
                 continue;
             }
-            let metadata = std::fs::metadata(&path)?;
+            let metadata = tokio::fs::metadata(&path).await?;
             if !metadata.is_file() || metadata.len() == 0 {
                 continue;
             }
@@ -578,5 +585,93 @@ mod tests {
         drop(first);
         drop(stream);
         let _all = budget.reserve(budget.limits.memory_bytes / 2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_admission_ignores_non_hive_subdirs_and_admits_hive_partitions() {
+        use crate::job::Job;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let write_file = |path: &std::path::Path, rows: i64, page_rows: Option<usize>| {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let props = page_rows.map(|page_rows| {
+                WriterProperties::builder()
+                    .set_statistics_enabled(EnabledStatistics::Page)
+                    .set_data_page_row_count_limit(page_rows)
+                    .set_write_batch_size(page_rows)
+                    .build()
+            });
+            let mut writer =
+                ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema.clone(), props)
+                    .unwrap();
+            writer
+                .write(
+                    &RecordBatch::try_new(
+                        schema,
+                        vec![Arc::new(Int64Array::from_iter_values(0..rows))],
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            writer.close().unwrap();
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("dataset");
+        let ignored_dir = data_dir.join("notes");
+        let hive_dir = data_dir.join("part=1");
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+        std::fs::create_dir_all(&hive_dir).unwrap();
+
+        // Valid Hive partition file + corrupt/oversized files inside a non-Hive subdir.
+        write_file(&hive_dir.join("valid.parquet"), 4, None);
+        std::fs::write(ignored_dir.join("corrupt.parquet"), b"not parquet bytes").unwrap();
+        write_file(&ignored_dir.join("oversized.parquet"), 4096, Some(1));
+
+        let limits = Limits {
+            memory_bytes: 128 << 20,
+            scratch_bytes: 8 << 20,
+            max_metadata_bytes: 4096,
+            batch_rows: 32,
+            max_batch_bytes: 128 << 10,
+            compute_threads: 2,
+        };
+        let budget = Budget::in_workspace(limits.clone(), &root.path().join("scratch1")).unwrap();
+        let job = Job::from_budget(budget).unwrap();
+        job.register_parquet("dataset", &data_dir).await.unwrap();
+        let batches = job
+            .sql("SELECT id FROM dataset ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            4,
+            "non-Hive subdirectory files must be ignored while Hive part=1/ files are read"
+        );
+
+        // Now place an oversized file inside a Hive subdirectory (`part=2/`) and verify
+        // directory admission refuses it with `metadata_capacity` before decode.
+        let hive_bad_dir = data_dir.join("part=2");
+        std::fs::create_dir_all(&hive_bad_dir).unwrap();
+        write_file(&hive_bad_dir.join("oversized.parquet"), 4096, Some(1));
+        let budget2 = Budget::in_workspace(limits, &root.path().join("scratch2")).unwrap();
+        let job2 = Job::from_budget(budget2.clone()).unwrap();
+        let error = job2
+            .register_parquet("dataset", &data_dir)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "metadata_capacity", "{error}");
+        assert_eq!(
+            budget2
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache()
+                .len(),
+            0,
+            "oversized Hive partition file must be refused before native schema inference"
+        );
     }
 }

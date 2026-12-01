@@ -46,7 +46,7 @@ share a filesystem for create-only linking.
 Parquet inputs (`JobInput::Parquet`) and retained/spilled steps preserve valid
 scalar and nested `PARQUET:field_id` metadata; `UNION` branches retain only
 tags agreed across tagged inputs without inventing conflicting IDs. For the
-same immutable inputs, SQL and `ExportSettings`, host `Limits` (`memory_bytes`,
+same immutable inputs, deterministic SQL and `ExportSettings`, host `Limits` (`memory_bytes`,
 `compute_threads`, `batch_rows`, `max_batch_bytes`, `scratch_bytes`,
 `max_metadata_bytes`) are execution-capacity bounds only: because exports sort
 by unique keys, coalesce portable write batches to `row_group_rows.min(1024)`
