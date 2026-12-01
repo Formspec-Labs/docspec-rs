@@ -199,9 +199,11 @@ impl From<datafusion::error::DataFusionError> for Error {
     fn from(error: datafusion::error::DataFusionError) -> Self {
         let mut cause: &dyn std::error::Error = &error;
         let mut code = "query";
+        let mut inner_refusal = None;
         loop {
             if let Some(refusal) = cause.downcast_ref::<Self>() {
                 code = refusal.code;
+                inner_refusal = Some(refusal.to_string());
                 break;
             }
             match cause.source() {
@@ -209,9 +211,48 @@ impl From<datafusion::error::DataFusionError> for Error {
                 None => break,
             }
         }
+        // Parquet scan refusals wrap docspec::Error in ParquetError::External, which DataFusion
+        // formats as "Parquet error: External: ...". Normalize to "External error: ..." so
+        // scan-time refusals match operator-time External refusals consistently.
+        if let datafusion::error::DataFusionError::ParquetError(ref parquet_error) = error
+            && matches!(
+                parquet_error.as_ref(),
+                parquet::errors::ParquetError::External(_)
+            )
+            && let Some(refusal) = inner_refusal
+        {
+            return Self {
+                kind: ErrorKind::from_code(code),
+                code,
+                message: format!("External error: {refusal}"),
+                source: Some(Box::new(error)),
+                backtrace: Backtrace::capture(),
+            };
+        }
         Self::caused(code, error)
     }
 }
 
 /// A result whose error retains a stable refusal code.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parquet_external_refusal_formats_like_datafusion_external_refusal() {
+        let capacity = Error::refusal("capacity", "shared memory budget exhausted: test");
+        let parquet_err = datafusion::error::DataFusionError::ParquetError(Box::new(
+            parquet::errors::ParquetError::External(Box::new(capacity)),
+        ));
+        let converted = Error::from(parquet_err);
+        assert_eq!(converted.code(), "capacity");
+        assert_eq!(converted.kind(), ErrorKind::ServiceUnavailable);
+        assert_eq!(
+            converted.message(),
+            "External error: capacity: shared memory budget exhausted: test"
+        );
+        assert!(std::error::Error::source(&converted).is_some());
+    }
+}
