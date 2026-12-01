@@ -47,3 +47,11 @@ Managed-job step reopen field-ID preservation (`Job::reopen_retained` setting `e
 **2026-11-14T14:22:00Z**
 
 Native `Job::register_parquet` (`skip_metadata(false)`), `read_spill` (`skip_metadata = false`), post-simplification `OptimizerRule for schema_metadata::Planner` metadata reconciliation, and integration tests (`tests/field_id_handoffs.rs` including `cross_budget_memory_and_spilled_handoff_output_bytes_are_identical`, conflicting-ID refusal, missing-ID retention, and `tests/job_preparation.rs`) landed and passed full `scripts/check`. Keep `def-9ise` open solely for offline CT 50-body phased qualification (outside `congressional-tech` hands-off boundary here).
+
+**2026-12-01T20:30:00Z**
+
+Merged `Formspec-Labs/docspec-rs#3` (`12151101042be355dcedae7ea80d727429c80ff0`, independent blind review `APPROVE`, `7/7` CI green including all `6/6` CT `production-offline` shards in run `46727227841`):
+- Extended `src/budget/schema_metadata.rs` to reconcile nested `Struct`, list (`List`, `LargeList`, `ListView`, `LargeListView`, `FixedSizeList`), and `Map` `PARQUET:field_id` metadata recursively across `UNION` branches while preserving relation qualifiers and explicit value-converting user casts, with zero-copy nested array re-wrapping in `MetadataExec`.
+- Documented deterministic cross-budget Parquet byte/hash invariance in `docs/sql-jobs.md` and proved `whole` / `ranged` / `lookup` SHA-256 identity across memory-resident vs tiny-batch spilled budgets in `tests/field_id_handoffs.rs`.
+- All `docspec-rs` native capabilities are complete and merged; keeping ticket `open` solely for the external CT 50-body phased qualification.
+

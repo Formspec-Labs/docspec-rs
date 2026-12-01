@@ -31,3 +31,11 @@ Run4 view hardening: measured raw caption width averages463/max593bytes versus67
 
 Reconciliation: Status reconciled from in_progress to open. Wide 24GB reproduction remains explicitly owner-deferred until the first E2 release; narrow 14GiB audit and isolated view memory bounds passed (commits 385c4c6, 3b46a67, 22e44ef). Ticket is not actively running.
 
+**2026-12-01T20:30:00Z**
+
+Merged `Formspec-Labs/docspec-rs#3` (`12151101042be355dcedae7ea80d727429c80ff0`, independent blind review `APPROVE`, `RUSTUP_TOOLCHAIN=1.95.0 ./scripts/check` green, and `7/7` GitHub Actions checks green including `linux-release/build` and all `6/6` CT `production-offline` qualification shards in run `46727227841`):
+- Added `ParquetMetadataRegistry`, `AdmittedParquetReaders`, and `BoundParquetScans` (`src/budget/parquet_scan.rs`) to deduplicate concurrent metadata decodes per `Budget` via `OnceCell`, bound footer + page-index + row-group compressed/decode memory under `AdmittedBytes`, preserve `AdmittedMetadata` across DataFusion 56's Bloom-filter replacement reader, and preload page indexes once under budget on filtered indexed scans.
+- Added `AdmittedMetadataCache::put_with_permit` (eliminating 2× `steady_bytes` cache-insert dip), async Hive-aware `admit_parquet_directory_footers` and `page_index_bounds` (`src/storage/flat.rs`), `ParquetError::External` refusal formatting parity (`src/error.rs`), and isolated RSS regression `wide_parquet_union_all_and_directory_respect_process_memory`.
+- All `docspec-rs` engine fixes are now merged and CT-qualified; keeping ticket `open` strictly for the owner-deferred historical 24 GiB E2 replay check.
+
+
