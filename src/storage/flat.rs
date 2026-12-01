@@ -128,6 +128,146 @@ pub(crate) async fn admit_spill_footer(
     admit_footer(Budget::scratch_path(file)?, budget, None).await
 }
 
+/// Admits every non-empty `.parquet` file under `dir` before native listing and schema inference.
+///
+/// Each file's footer and declared page-index ranges are validated against
+/// `max_metadata_bytes` before DataFusion decodes them, and the returned permit
+/// reserves the largest concurrent metadata load bounded by
+/// `compute_threads.min(32)`. Returns `None` when `dir` contains no non-empty
+/// `.parquet` files so callers preserve their existing `missing_input` refusal.
+///
+/// # Errors
+/// Refuses with `metadata_capacity` when the file inventory, any footer, or
+/// any page-index range exceeds `max_metadata_bytes`, and with `capacity` when
+/// the shared budget cannot hold the concurrent metadata charge.
+pub(crate) async fn admit_parquet_directory_footers(
+    dir: &std::path::Path,
+    budget: &Budget,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(current) = stack.pop() {
+        let entries = std::fs::read_dir(&current)?;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let is_parquet = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".parquet"));
+            if !is_parquet {
+                continue;
+            }
+            let metadata = std::fs::metadata(&path)?;
+            if !metadata.is_file() || metadata.len() == 0 {
+                continue;
+            }
+            files.push(path);
+            if files.len().saturating_mul(256) > budget.limits.max_metadata_bytes {
+                return Err(Error::refusal(
+                    "metadata_capacity",
+                    "Parquet directory file inventory exceeds metadata allowance",
+                ));
+            }
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    files.sort();
+    let allowance = Some(budget.limits.max_metadata_bytes);
+    let mut charges = Vec::with_capacity(files.len());
+    for file in &files {
+        let mut reader = tokio::fs::File::open(file).await?;
+        let bytes = reader.metadata().await?.len();
+        let (footer_len, footer_start) = footer_bounds(&mut reader, bytes, allowance).await?;
+        let transport = usize::try_from(bytes.min(2 << 20)).map_err(|_| capacity())?;
+        let footer_charge = footer_len
+            .checked_mul(16)
+            .and_then(|size| size.checked_add(transport))
+            .ok_or_else(capacity)?;
+        let _decode = budget.reserve_or_evict_metadata(footer_charge)?;
+        let encoded = reader
+            .get_bytes(footer_start..bytes - 8)
+            .await
+            .map_err(|_| invalid())?;
+        if encoded.len() != footer_len {
+            return Err(invalid());
+        }
+        let metadata = ParquetMetaDataReader::decode_metadata(&encoded).map_err(|_| invalid())?;
+        drop(encoded);
+        let bounds = page_index_bounds(&metadata, footer_len, footer_start, allowance)?;
+        let total = footer_charge
+            .checked_add(bounds.charge()?)
+            .ok_or_else(capacity)?;
+        charges.push(total);
+    }
+    charges.sort_unstable_by(|left, right| right.cmp(left));
+    let concurrent = budget.limits.compute_threads.clamp(1, 32);
+    let mut reserved_bytes = 0usize;
+    for charge in charges.into_iter().take(concurrent) {
+        reserved_bytes = reserved_bytes.checked_add(charge).ok_or_else(capacity)?;
+    }
+    let permit = budget.reserve_or_evict_metadata(reserved_bytes)?;
+    Ok(Some(permit))
+}
+
+/// Validated Parquet page-index byte bounds for one file.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PageIndexBounds {
+    pub(crate) span: usize,
+    pub(crate) decoded_bytes: usize,
+}
+impl PageIndexBounds {
+    /// Conservative native/Arrow page-index charge matching `admit_footer`.
+    pub(crate) fn charge(self) -> Result<usize> {
+        self.decoded_bytes
+            .checked_mul(16)
+            .and_then(|bytes| bytes.checked_add(self.span.checked_mul(2)?))
+            .ok_or_else(capacity)
+    }
+
+    /// Temporary decode headroom while fetching and parsing page indexes.
+    pub(crate) fn decode_headroom(self) -> Result<usize> {
+        self.decoded_bytes
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(self.span))
+            .ok_or_else(capacity)
+    }
+}
+
+/// Validates a Parquet file's declared page-index ranges against `allowance`.
+///
+/// # Errors
+/// Refuses malformed ranges with `export_read` and oversized ranges with
+/// `metadata_capacity`.
+pub(crate) fn page_index_bounds(
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    footer_len: usize,
+    footer_start: u64,
+    allowance: Option<usize>,
+) -> Result<PageIndexBounds> {
+    let mut indexes = IndexRanges::default();
+    for column in metadata
+        .row_groups()
+        .iter()
+        .flat_map(|group| group.columns())
+    {
+        for (offset, length) in [
+            (column.column_index_offset(), column.column_index_length()),
+            (column.offset_index_offset(), column.offset_index_length()),
+        ] {
+            indexes.add(offset, length, footer_start)?;
+        }
+    }
+    indexes.bounds(footer_len, allowance)
+}
+
 /// Charges a footer and its index ranges, judging them by `allowance` if one is given.
 async fn admit_footer(
     path: &std::path::Path,
@@ -144,7 +284,7 @@ async fn admit_footer(
     // existing transport ceiling without reserving it for a tiny file; decoded
     // footer and validated enclosing-index allowances remain separate.
     let transport = usize::try_from(bytes.min(2 << 20)).map_err(|_| capacity())?;
-    let mut memory = budget.reserve(
+    let mut memory = budget.reserve_or_evict_metadata(
         footer_len
             .checked_mul(16)
             .and_then(|size| size.checked_add(transport))
@@ -158,25 +298,13 @@ async fn admit_footer(
         return Err(invalid());
     }
     let metadata = ParquetMetaDataReader::decode_metadata(&encoded).map_err(|_| invalid())?;
-    let mut indexes = IndexRanges::default();
-    for column in metadata
-        .row_groups()
-        .iter()
-        .flat_map(|group| group.columns())
-    {
-        for (offset, length) in [
-            (column.column_index_offset(), column.column_index_length()),
-            (column.offset_index_offset(), column.offset_index_length()),
-        ] {
-            indexes.add(offset, length, footer_start)?;
-        }
-    }
-    let index_charge = indexes.charge(footer_len, allowance)?;
+    let index_charge =
+        page_index_bounds(&metadata, footer_len, footer_start, allowance)?.charge()?;
     // Provider/plan ownership retains this allowance through native readers,
     // including bare metadata Arcs that may outlive a cache entry. Sixteen is
     // the same conservative native/Arrow decode estimate as footer admission;
     // it is not a whole-process RSS claim. Cache residency is charged separately.
-    memory.merge(budget.reserve(index_charge)?);
+    memory.merge(budget.reserve_or_evict_metadata(index_charge)?);
     Ok(memory)
 }
 
@@ -199,7 +327,7 @@ impl IndexRanges {
         }
         Ok(())
     }
-    fn charge(&self, footer_bytes: usize, allowance: Option<usize>) -> Result<usize> {
+    fn bounds(&self, footer_bytes: usize, allowance: Option<usize>) -> Result<PageIndexBounds> {
         // Parquet 58.4 fetches one enclosing page-index range, including gaps.
         let span = usize::try_from(self.end.saturating_sub(self.first.unwrap_or(self.end)))
             .map_err(|_| capacity())?;
@@ -213,10 +341,14 @@ impl IndexRanges {
                 "Parquet footer and enclosing page-index range exceed metadata allowance",
             ));
         }
-        self.decoded_bytes
-            .checked_mul(16)
-            .and_then(|bytes| bytes.checked_add(span.checked_mul(2)?))
-            .ok_or_else(capacity)
+        Ok(PageIndexBounds {
+            span,
+            decoded_bytes: self.decoded_bytes,
+        })
+    }
+    #[cfg(test)]
+    fn charge(&self, footer_bytes: usize, allowance: Option<usize>) -> Result<usize> {
+        self.bounds(footer_bytes, allowance)?.charge()
     }
 }
 

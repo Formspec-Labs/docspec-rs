@@ -628,7 +628,7 @@ async fn read_spill(
             ),
             _ => error,
         })?;
-    let reader = retained_reader(budget, |options| {
+    let reader = retained_reader_from(budget.spill_context(), |options| {
         options.execution.collect_statistics = false;
         options.execution.target_partitions = 1;
         options.execution.parquet.skip_metadata = false;
@@ -656,7 +656,13 @@ pub(super) async fn read_retained(
 /// A frame from the job's own catalog would retain the table it backs and
 /// form a cycle. A fresh context shares the budget's runtime, not a catalog.
 fn retained_reader(budget: &Budget, configure: impl FnOnce(&mut ConfigOptions)) -> SessionContext {
-    let reader = budget.context();
+    retained_reader_from(budget.context(), configure)
+}
+
+fn retained_reader_from(
+    reader: SessionContext,
+    configure: impl FnOnce(&mut ConfigOptions),
+) -> SessionContext {
     {
         let shared = reader.state_ref();
         let mut state = shared.write();

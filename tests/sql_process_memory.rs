@@ -686,3 +686,159 @@ fn receipt_schema_charges_measured_allocations_for_both_record_shapes() {
         (2 << 30) + OVERHEAD,
     );
 }
+
+const PARQUET_UNION_ROOT: &str = "DOCSPEC_TEST_PARQUET_UNION_MEMORY_ROOT";
+const WIDE_GROUPS: usize = 16;
+const WIDE_GROUP_ROWS: usize = 256;
+const WIDE_TEXT_LEN: usize = 4 << 10;
+const WIDE_NARROW_COLS: usize = 28;
+
+fn write_wide_parquet(path: &Path, groups: usize, rows_per_group: usize) {
+    use arrow::array::{ArrayRef, Int64Array};
+    use parquet::basic::{Compression, ZstdLevel};
+    let mut fields = vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("t0", DataType::Utf8, false),
+        Field::new("t1", DataType::Utf8, false),
+        Field::new("t2", DataType::Utf8, false),
+    ];
+    for idx in 0..WIDE_NARROW_COLS {
+        fields.push(Field::new(format!("c{idx}"), DataType::Utf8, false));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+        .set_dictionary_enabled(false)
+        .set_max_row_group_row_count(Some(rows_per_group))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(path).unwrap(),
+        schema.clone(),
+        Some(props),
+    )
+    .unwrap();
+    for group in 0..groups {
+        let base = (group * rows_per_group) as i64;
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            base..base + rows_per_group as i64,
+        ));
+        let wide_col = |tag: &str| -> ArrayRef {
+            Arc::new(StringArray::from_iter_values((0..rows_per_group).map(
+                |row| {
+                    let head = format!("{tag}-{group:03}-{row:05}-");
+                    format!("{head}{}", "p".repeat(WIDE_TEXT_LEN - head.len()))
+                },
+            )))
+        };
+        let mut columns = vec![ids, wide_col("a"), wide_col("b"), wide_col("c")];
+        for col in 0..WIDE_NARROW_COLS {
+            columns.push(Arc::new(StringArray::from_iter_values(
+                (0..rows_per_group).map(|row| format!("v-{col}-{row}")),
+            )));
+        }
+        writer
+            .write(&RecordBatch::try_new(schema.clone(), columns).unwrap())
+            .unwrap();
+    }
+    writer.close().unwrap();
+}
+
+#[test]
+fn wide_parquet_union_all_and_directory_respect_process_memory() {
+    if let Some(root) = std::env::var_os(PARQUET_UNION_ROOT) {
+        let root = std::path::PathBuf::from(root);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let job = Job::new(
+                    Limits {
+                        compute_threads: 2,
+                        memory_bytes: MEMORY,
+                        scratch_bytes: 256 << 20,
+                        batch_rows: 64,
+                        max_batch_bytes: 2 << 20,
+                        max_metadata_bytes: 2 << 20,
+                    },
+                    root.join("scratch"),
+                )
+                .unwrap();
+                job.register_parquet("wide", &root.join("wide.parquet"))
+                    .await
+                    .unwrap();
+                job.register_parquet("parts", &root.join("parts"))
+                    .await
+                    .unwrap();
+                let expected_rows = (WIDE_GROUPS * WIDE_GROUP_ROWS * 3) as i64;
+                let batches = job
+                    .sql(
+                        "SELECT count(*) AS n, sum(length(t0) + length(t1) + length(t2)) AS chars \
+                         FROM ( \
+                             SELECT id, t0, t1, t2 FROM wide \
+                             UNION ALL SELECT id, t0, t1, t2 FROM wide \
+                             UNION ALL SELECT id, t0, t1, t2 FROM wide \
+                         )",
+                    )
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                let n = batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .unwrap()
+                    .value(0);
+                let chars = batches[0]
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .unwrap()
+                    .value(0);
+                assert_eq!(n, expected_rows);
+                assert_eq!(chars, expected_rows * (WIDE_TEXT_LEN as i64 * 3));
+
+                let dir_batches = job
+                    .sql("SELECT count(*) AS n FROM parts")
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                let dir_n = dir_batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .unwrap()
+                    .value(0);
+                assert_eq!(dir_n, (4 * 2 * WIDE_GROUP_ROWS) as i64);
+            });
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    write_wide_parquet(
+        &root.path().join("wide.parquet"),
+        WIDE_GROUPS,
+        WIDE_GROUP_ROWS,
+    );
+    let parts = root.path().join("parts");
+    std::fs::create_dir(&parts).unwrap();
+    for part in 0..4 {
+        write_wide_parquet(
+            &parts.join(format!("part-{part}.parquet")),
+            2,
+            WIDE_GROUP_ROWS,
+        );
+    }
+    measure_child(
+        "wide_parquet_union_all_and_directory_respect_process_memory",
+        PARQUET_UNION_ROOT,
+        root.path(),
+        MEMORY,
+        MEMORY + OVERHEAD,
+    );
+}
