@@ -219,6 +219,21 @@ impl Budget {
         &self,
         file: Arc<dyn datafusion::execution::SpillFile>,
     ) -> Result<()> {
+        let file_bytes = file
+            .size()
+            .ok_or_else(|| Error::refusal("scratch_path", "scratch file reports no byte size"))?;
+        self.charge_retained_inner(file_bytes, Some(file))
+    }
+
+    pub(crate) fn charge_retained_bytes(&self, file_bytes: u64) -> Result<()> {
+        self.charge_retained_inner(file_bytes, None)
+    }
+
+    fn charge_retained_inner(
+        &self,
+        file_bytes: u64,
+        file: Option<Arc<dyn datafusion::execution::SpillFile>>,
+    ) -> Result<()> {
         if let Some(files) = &self.retained_files {
             let mut files = files
                 .lock()
@@ -233,9 +248,6 @@ impl Budget {
                     "retained file handles exceed metadata allowance",
                 ));
             }
-            let file_bytes = file.size().ok_or_else(|| {
-                Error::refusal("scratch_path", "scratch file reports no byte size")
-            })?;
             let next_bytes = files
                 .retained_bytes
                 .checked_add(file_bytes)

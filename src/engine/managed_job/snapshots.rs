@@ -1105,6 +1105,92 @@ fn prepare_member_copy<'a>(
     })
 }
 
+fn local_snapshot_source_path(uri: &str) -> Option<PathBuf> {
+    if uri.starts_with("file://") {
+        url::Url::parse(uri)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+    } else {
+        Some(PathBuf::from(uri))
+    }
+}
+
+fn try_hardlink_local_member(
+    source_path: &Path,
+    member_path: &Path,
+    size: u64,
+    expected_sha: Option<&str>,
+    chunk_cap: usize,
+    sync_parent: bool,
+    budget: &Budget,
+) -> Result<Option<(String, String)>> {
+    let Ok(meta) = std::fs::symlink_metadata(source_path) else {
+        return Ok(None);
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    if meta.len() != size {
+        return Err(mismatch());
+    }
+    if std::fs::hard_link(source_path, member_path).is_err() {
+        // Cross-device (EXDEV) or unsupported link errors fall back to verified streaming copy.
+        return Ok(None);
+    }
+    let hashed = (|| -> Result<(String, String)> {
+        let mut input = File::open(member_path)?;
+        if !input.metadata()?.is_file() || input.metadata()?.len() != size {
+            return Err(mismatch());
+        }
+        let mut sha = Sha256::new();
+        let mut digest = blake3::Hasher::new();
+        if size == 0 {
+            if input.read(&mut [0u8; 1])? != 0 {
+                return Err(mismatch());
+            }
+        } else {
+            let buf_len = size.min(chunk_cap as u64) as usize;
+            let mut buffer = vec![0u8; buf_len];
+            let mut total = 0u64;
+            loop {
+                let read = input.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                total = total
+                    .checked_add(read as u64)
+                    .filter(|total| *total <= size)
+                    .ok_or_else(mismatch)?;
+                sha.update(&buffer[..read]);
+                digest.update(&buffer[..read]);
+            }
+            if total != size || input.metadata()?.len() != size {
+                return Err(mismatch());
+            }
+        }
+        let sha256 = format!("{:x}", sha.finalize());
+        if expected_sha.is_some_and(|expected| expected != sha256) {
+            return Err(mismatch());
+        }
+        Ok((sha256, digest.finalize().to_hex().to_string()))
+    })();
+    let (sha256, blake3_hex) = match hashed {
+        Ok(digests) => digests,
+        Err(error) => {
+            let _ = std::fs::remove_file(member_path);
+            return Err(error);
+        }
+    };
+    if let Err(error) = budget.charge_retained_bytes(size) {
+        let _ = std::fs::remove_file(member_path);
+        return Err(error);
+    }
+    if sync_parent {
+        File::open(member_path.parent().ok_or_else(mismatch)?)?.sync_all()?;
+    }
+    Ok(Some((sha256, blake3_hex)))
+}
+
 async fn copy_member_admitted(
     engine: &Engine,
     admitted: &Admission,
@@ -1126,6 +1212,47 @@ async fn copy_member_admitted(
     let chunk_cap = prepared.chunk_cap;
     let member_path = prepared.path;
     let mut permit = permit;
+    // Immutable local Iceberg snapshot files on the same filesystem can be
+    // retained by hard link without writing a duplicate multi-GB temp copy.
+    if !present
+        && !remote
+        && let Some(source_path) = local_snapshot_source_path(uri)
+    {
+        let target_path = member_path.clone();
+        let expected_sha_owned = expected_sha.map(str::to_owned);
+        let budget_link = budget.clone();
+        let (linked, returned_permit) = budget
+            .blocking_admitted_queued(move || {
+                let result = try_hardlink_local_member(
+                    &source_path,
+                    &target_path,
+                    size,
+                    expected_sha_owned.as_deref(),
+                    chunk_cap,
+                    sync_parent,
+                    &budget_link,
+                )?;
+                Ok((result, permit))
+            })
+            .await?;
+        permit = returned_permit;
+        if let Some((sha256, blake3_hex)) = linked {
+            drop(permit);
+            return Ok(SnapshotObject {
+                origin_operation: admitted.request.operation.clone(),
+                uri: uri.into(),
+                role: role.into(),
+                sha256,
+                size,
+                retained: ObjectRef {
+                    owner: admitted.request.dataset.clone(),
+                    path: member_path.to_string_lossy().into_owned(),
+                    digest: blake3_hex,
+                    bytes: size,
+                },
+            });
+        }
+    }
     let reader = if !present && remote {
         #[cfg(feature = "remote")]
         {

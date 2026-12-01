@@ -149,7 +149,15 @@ async fn unknown_delete_reconciles_same_key_without_another_read_or_delete() {
         requests.iter().filter(|method| *method == "DELETE").count(),
         1
     );
-    assert_eq!(requests.iter().filter(|method| *method == "GET").count(), 1);
+    assert_eq!(
+        requests.iter().filter(|method| *method == "GET").count(),
+        0,
+        "default remote removal verifies via HEAD without streaming GET"
+    );
+    assert!(
+        requests.iter().filter(|method| *method == "HEAD").count() >= 2,
+        "HEAD verifies presence before delete and confirms absence on retry"
+    );
 }
 #[tokio::test]
 async fn changed_identity_and_unbound_authority_never_delete() {
@@ -165,6 +173,30 @@ async fn changed_identity_and_unbound_authority_never_delete() {
         )
         .is_err()
     );
+    let budget = Budget::new(crate::budget::Limits::default()).unwrap();
+    // Default HEAD-only mode refuses byte-length mismatches with zero GET and zero DELETE.
+    let mut wrong_size = expected.clone();
+    wrong_size.bytes = 4;
+    let size_actor = RemoteRemoval::new(
+        fixture.objects(true),
+        generation,
+        vec![wrong_size.clone()],
+        removal_now().unwrap() + 60,
+    )
+    .unwrap();
+    assert!(
+        size_actor
+            .remove(&fixture.objects(false), &wrong_size, &budget)
+            .await
+            .is_err()
+    );
+    {
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.iter().filter(|m| *m == "GET").count(), 0);
+        assert_eq!(requests.iter().filter(|m| *m == "DELETE").count(), 0);
+        assert_eq!(requests.iter().filter(|m| *m == "HEAD").count(), 1);
+    }
+    // Explicit deep_audit mode streams GET and refuses same-size digest mismatches.
     let mut wrong = expected.clone();
     wrong.digest = "0".repeat(64);
     let actor = RemoteRemoval::new(
@@ -173,29 +205,51 @@ async fn changed_identity_and_unbound_authority_never_delete() {
         vec![wrong.clone()],
         removal_now().unwrap() + 60,
     )
-    .unwrap();
+    .unwrap()
+    .with_deep_audit(true);
     assert!(
         actor
             .check_plan(uuid::Uuid::new_v4(), &[wrong.clone()])
             .is_err()
     );
-    assert!(fixture.requests.lock().unwrap().is_empty());
-    let budget = Budget::new(crate::budget::Limits::default()).unwrap();
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
     assert!(
         actor
             .remove(&fixture.objects(false), &wrong, &budget)
             .await
             .is_err()
     );
-    assert!(
-        !fixture
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|method| method == "DELETE")
-    );
+    {
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.iter().filter(|m| *m == "GET").count(), 1);
+        assert!(!requests.iter().any(|method| method == "DELETE"));
+    }
     let debug = format!("{actor:?}");
     assert!(!debug.contains("synthetic-secret"));
     assert!(!debug.contains("synthetic-temporary"));
+}
+#[tokio::test]
+async fn deep_audit_removal_verifies_body_before_delete() {
+    let fixture = Fixture::new(false);
+    let generation = uuid::Uuid::new_v4();
+    let expected = object();
+    let actor = RemoteRemoval::new(
+        fixture.objects(true),
+        generation,
+        vec![expected.clone()],
+        removal_now().unwrap() + 60,
+    )
+    .unwrap()
+    .with_deep_audit(true);
+    let budget = Budget::new(crate::budget::Limits::default()).unwrap();
+    assert_eq!(
+        actor
+            .remove(&fixture.objects(false), &expected, &budget)
+            .await
+            .unwrap(),
+        crate::storage::removal::LocalRemovalOutcome::Deleted
+    );
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.iter().filter(|m| *m == "GET").count(), 1);
+    assert_eq!(requests.iter().filter(|m| *m == "DELETE").count(), 1);
 }

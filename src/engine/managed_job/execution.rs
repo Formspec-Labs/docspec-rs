@@ -1349,13 +1349,36 @@ fn copy_input_admitted(
     if present && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(mismatch());
     }
+    // Immutable read-only same-FS inputs can be retained by hard link without
+    // byte-copying multi-GB payloads; writable caller files still copy so
+    // caller in-place overwrites cannot mutate retained custody. Cross-device
+    // (EXDEV) or unsupported link errors fall back to the verified copy path.
+    let hardlinked = if !present
+        && let Ok(meta) = std::fs::symlink_metadata(original)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+        && meta.permissions().readonly()
+        && meta.len() == declared.size
+    {
+        std::fs::hard_link(original, path).is_ok()
+    } else {
+        false
+    };
+    let read_target = if present || hardlinked {
+        path
+    } else {
+        original
+    };
     // Only an uncertain native copy rereads its protected exact destination.
     // A sealed member resolves above without reopening either source or target.
-    let mut input = File::open(if present { path } else { original })?;
+    let mut input = File::open(read_target)?;
     if !input.metadata()?.is_file() || input.metadata()?.len() != declared.size {
+        if hardlinked {
+            let _ = std::fs::remove_file(path);
+        }
         return Err(mismatch());
     }
-    let temporary = if present {
+    let temporary = if present || hardlinked {
         None
     } else {
         Some(
@@ -1375,26 +1398,44 @@ fn copy_input_admitted(
     let chunk = budget.limits.max_batch_bytes.min(64 << 10);
     let _memory = budget.reserve(chunk)?;
     let mut bytes = vec![0u8; chunk];
-    loop {
-        let count = input.read(&mut bytes)?;
-        if count == 0 {
-            break;
+    let verified = (|| -> Result<()> {
+        loop {
+            let count = input.read(&mut bytes)?;
+            if count == 0 {
+                break;
+            }
+            size = size
+                .checked_add(count as u64)
+                .filter(|size| *size <= declared.size)
+                .ok_or_else(mismatch)?;
+            if let Some(output) = &mut output {
+                output.write_all(&bytes[..count])?;
+            }
+            sha.update(&bytes[..count]);
+            digest.update(&bytes[..count]);
         }
-        size = size
-            .checked_add(count as u64)
-            .filter(|size| *size <= declared.size)
-            .ok_or_else(mismatch)?;
-        if let Some(output) = &mut output {
-            output.write_all(&bytes[..count])?;
+        if size != declared.size
+            || input.metadata()?.len() != declared.size
+            || format!("{:x}", sha.finalize()) != declared.sha256
+        {
+            return Err(mismatch());
         }
-        sha.update(&bytes[..count]);
-        digest.update(&bytes[..count]);
-    }
-    if size != declared.size || format!("{:x}", sha.finalize()) != declared.sha256 {
-        return Err(mismatch());
+        Ok(())
+    })();
+    if let Err(error) = verified {
+        drop(output);
+        if hardlinked {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error);
     }
     drop(output);
-    if let Some(temporary) = temporary {
+    if hardlinked {
+        if let Err(error) = budget.charge_retained_bytes(size) {
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+    } else if let Some(temporary) = temporary {
         let scratch = Budget::scratch_path(temporary.as_ref())?;
         File::open(scratch)?.sync_all()?;
         std::fs::hard_link(scratch, path)?;

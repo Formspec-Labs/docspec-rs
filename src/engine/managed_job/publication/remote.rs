@@ -37,6 +37,9 @@ pub enum RemotePublicationCommand {
         expected_etag: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_release_id: Option<String>,
+        /// When `true`, downloads and hashes every catalog artifact and Parquet member via `GET`.
+        #[serde(default)]
+        deep_audit: bool,
     },
     PruneOrphans {
         dataset: Id,
@@ -212,6 +215,9 @@ pub struct RemotePublicationRequest {
     pub private_outputs: Vec<String>,
     pub expected_pointer: ExpectedRemotePointer,
     pub pointer: RemotePointerInput,
+    /// When `true`, performs full-body `GET` SHA-256 and BLAKE3 readback instead of `HEAD` checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deep_audit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +231,9 @@ pub struct RemoteRestoreRequest {
     pub release_id: String,
     pub expected_pointer: ExpectedRemotePointer,
     pub pointer: RemotePointerInput,
+    /// When `true`, downloads and hashes every catalog artifact and Parquet member via `GET`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deep_audit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -921,6 +930,8 @@ fn sanitized_publish_digest(request: &RemotePublicationRequest) -> Result<String
     let mut clone = request.clone();
     clone.destination.properties = clone.destination.sanitized().properties;
     clone.destination.secret_env.clear();
+    // Audit verbosity does not alter the publication intent's logical identity.
+    clone.deep_audit = false;
     json_identity(&clone)
 }
 
@@ -928,6 +939,7 @@ fn sanitized_restore_digest(request: &RemoteRestoreRequest) -> Result<String> {
     let mut clone = request.clone();
     clone.destination.properties = clone.destination.sanitized().properties;
     clone.destination.secret_env.clear();
+    clone.deep_audit = false;
     json_identity(&clone)
 }
 
@@ -990,9 +1002,15 @@ impl Engine {
                 destination,
                 expected_etag,
                 expected_release_id,
+                deep_audit,
             } => {
-                self.remote_verify_readback(destination, expected_etag, expected_release_id)
-                    .await
+                self.remote_verify_readback(
+                    destination,
+                    expected_etag,
+                    expected_release_id,
+                    deep_audit,
+                )
+                .await
             }
             RemotePublicationCommand::PruneOrphans {
                 dataset,
@@ -1134,6 +1152,7 @@ impl Engine {
         _destination: RemoteDestinationConfig,
         _expected_etag: Option<String>,
         _expected_release_id: Option<String>,
+        _deep_audit: bool,
     ) -> Result<RemotePublicationReceipt> {
         Err(Error::refusal(
             "remote_feature",
@@ -1427,13 +1446,14 @@ impl Engine {
                 bytes: pin.size,
             };
             let fresh = remote
-                .create_immutable_bytes_if_absent(
+                .create_immutable_bytes_if_absent_with_audit(
                     &expected,
                     &pin.sha256,
                     raw.clone(),
                     &pin.content_type,
                     Some("public, max-age=31536000, immutable"),
                     budget,
+                    request.deep_audit,
                 )
                 .await?;
             if fresh {
@@ -1453,7 +1473,14 @@ impl Engine {
                 };
                 let source = PathBuf::from(&member.object.path);
                 let fresh = remote
-                    .upload_immutable_file_if_absent(&expected, &member.sha256, source, budget)
+                    .upload_immutable_file_if_absent_with_audit(
+                        &expected,
+                        &member.sha256,
+                        Some(member.md5.as_str()),
+                        source,
+                        budget,
+                        request.deep_audit,
+                    )
                     .await?;
                 if fresh {
                     uploaded_keys.push(member.remote_key.clone());
@@ -1560,6 +1587,15 @@ impl Engine {
             ));
         }
 
+        let pointer_manifest_key: Option<String> =
+            serde_json::from_slice::<serde_json::Value>(&pointer_bytes)
+                .ok()
+                .and_then(|doc| {
+                    doc.get("release_manifest")
+                        .and_then(|rm| rm.get("remote_key"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                });
         let mut catalog_contents = BTreeMap::new();
         let mut reused_keys = Vec::new();
         for pin in &src_intent.catalog_artifacts {
@@ -1570,21 +1606,48 @@ impl Engine {
                 digest: pin.blake3.clone(),
                 bytes: pin.size,
             };
-            if remote
-                .verify_if_present_with_sha256(&expected, &pin.sha256, budget)
-                .await?
-                .is_none()
-            {
-                return Err(Error::refusal(
-                    "remote_read",
-                    format!(
-                        "restore target catalog artifact {} is missing remotely",
-                        pin.remote_key
-                    ),
-                ));
-            }
-            if let Some((bytes, _)) = remote.read_bytes_with_etag(&uri, budget).await? {
+            if pointer_manifest_key.as_deref() == Some(pin.remote_key.as_str()) {
+                // Download the referenced release manifest once and verify both digests in memory.
+                let Some((bytes, _)) = remote.read_bytes_with_etag(&uri, budget).await? else {
+                    return Err(Error::refusal(
+                        "remote_read",
+                        format!(
+                            "restore target catalog artifact {} is missing remotely",
+                            pin.remote_key
+                        ),
+                    ));
+                };
+                if bytes.len() as u64 != pin.size
+                    || sha256(&bytes) != pin.sha256
+                    || blake3::hash(&bytes).to_hex().as_str() != pin.blake3
+                {
+                    return Err(Error::refusal(
+                        "object_changed",
+                        "remote object differs from retained object identity",
+                    ));
+                }
                 catalog_contents.insert(pin.remote_key.clone(), bytes);
+            } else {
+                let present = if request.deep_audit {
+                    remote
+                        .verify_if_present_with_sha256(&expected, &pin.sha256, budget)
+                        .await?
+                        .is_some()
+                } else {
+                    remote
+                        .stat_if_present(&expected, None, budget)
+                        .await?
+                        .is_some()
+                };
+                if !present {
+                    return Err(Error::refusal(
+                        "remote_read",
+                        format!(
+                            "restore target catalog artifact {} is missing remotely",
+                            pin.remote_key
+                        ),
+                    ));
+                }
             }
             reused_keys.push(pin.remote_key.clone());
         }
@@ -1597,11 +1660,18 @@ impl Engine {
                     digest: member.blake3.clone(),
                     bytes: member.size,
                 };
-                if remote
-                    .verify_if_present_with_sha256(&expected, &member.sha256, budget)
-                    .await?
-                    .is_none()
-                {
+                let present = if request.deep_audit {
+                    remote
+                        .verify_if_present_with_sha256(&expected, &member.sha256, budget)
+                        .await?
+                        .is_some()
+                } else {
+                    remote
+                        .stat_if_present(&expected, Some(member.md5.as_str()), budget)
+                        .await?
+                        .is_some()
+                };
+                if !present {
                     return Err(Error::refusal(
                         "remote_read",
                         format!(
@@ -1829,6 +1899,7 @@ impl Engine {
         destination: RemoteDestinationConfig,
         expected_etag: Option<String>,
         expected_release_id: Option<String>,
+        deep_audit: bool,
     ) -> Result<RemotePublicationReceipt> {
         let budget = &self.inner.lifecycle.budget;
         destination.validate_paths()?;
@@ -1859,34 +1930,35 @@ impl Engine {
                 .and_then(|v| v.as_str())
                 .ok_or_else(invalid)?;
             let uri = destination.remote_uri(key)?;
-            let exp_ref = ObjectRef {
-                owner: Id::new("readback").unwrap(),
-                path: uri.clone(),
-                digest: rm
-                    .get("blake3")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(invalid)?
-                    .to_owned(),
-                bytes: rm
-                    .get("size")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(invalid)?,
-            };
+            let exp_blake3 = rm
+                .get("blake3")
+                .and_then(|v| v.as_str())
+                .ok_or_else(invalid)?;
+            let exp_bytes = rm
+                .get("size")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(invalid)?;
             let exp_sha = rm
                 .get("sha256")
                 .and_then(|v| v.as_str())
                 .ok_or_else(invalid)?;
-            remote
-                .verify_if_present_with_sha256(&exp_ref, exp_sha, budget)
+            // Fetch the referenced release manifest once and verify size and both digests in memory.
+            let (raw, _) = remote
+                .read_bytes_with_etag(&uri, budget)
                 .await?
                 .ok_or_else(|| {
                     Error::refusal("remote_read", "referenced release manifest missing")
                 })?;
+            if raw.len() as u64 != exp_bytes
+                || sha256(&raw) != exp_sha
+                || blake3::hash(&raw).to_hex().as_str() != exp_blake3
+            {
+                return Err(Error::refusal(
+                    "object_changed",
+                    "remote object differs from retained object identity",
+                ));
+            }
             verified += 1;
-            let (raw, _) = remote
-                .read_bytes_with_etag(&uri, budget)
-                .await?
-                .ok_or_else(|| Error::refusal("remote_read", "release manifest disappeared"))?;
             serde_json::from_slice(&raw).map_err(|_| invalid())?
         } else {
             ptr_doc
@@ -1908,15 +1980,23 @@ impl Engine {
                 digest: cat.blake3.clone(),
                 bytes: cat.size,
             };
-            remote
-                .verify_if_present_with_sha256(&expected, &cat.sha256, budget)
-                .await?
-                .ok_or_else(|| {
-                    Error::refusal(
-                        "remote_read",
-                        format!("remote catalog artifact {} missing", cat.remote_key),
-                    )
-                })?;
+            let present = if deep_audit {
+                remote
+                    .verify_if_present_with_sha256(&expected, &cat.sha256, budget)
+                    .await?
+                    .is_some()
+            } else {
+                remote
+                    .stat_if_present(&expected, None, budget)
+                    .await?
+                    .is_some()
+            };
+            if !present {
+                return Err(Error::refusal(
+                    "remote_read",
+                    format!("remote catalog artifact {} missing", cat.remote_key),
+                ));
+            }
             verified += 1;
         }
         for table in &logical_tables {
@@ -1928,15 +2008,24 @@ impl Engine {
                     digest: member.blake3.clone(),
                     bytes: member.size,
                 };
-                remote
-                    .verify_if_present_with_sha256(&expected, &member.sha256, budget)
-                    .await?
-                    .ok_or_else(|| {
-                        Error::refusal(
-                            "remote_read",
-                            format!("remote member {} missing", member.remote_key),
-                        )
-                    })?;
+                let md5_opt = (!member.md5.is_empty()).then_some(member.md5.as_str());
+                let present = if deep_audit {
+                    remote
+                        .verify_if_present_with_sha256(&expected, &member.sha256, budget)
+                        .await?
+                        .is_some()
+                } else {
+                    remote
+                        .stat_if_present(&expected, md5_opt, budget)
+                        .await?
+                        .is_some()
+                };
+                if !present {
+                    return Err(Error::refusal(
+                        "remote_read",
+                        format!("remote member {} missing", member.remote_key),
+                    ));
+                }
                 verified += 1;
             }
         }

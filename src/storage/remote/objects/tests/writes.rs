@@ -13,10 +13,9 @@ const UPLOAD_ID: &str = "owned-upload";
 
 #[tokio::test]
 async fn bad_digest_after_part_upload_aborts_only_its_unpublished_upload() {
-    // A full part is cached by native MultipartWriter, and WriteGenerator can
-    // hold a partial chunk. Two full chunks guarantee initiation/part I/O before
-    // the final digest check; the trailing bytes stay unpublished until close.
-    let bytes = vec![17; 2 * CHUNK + 31];
+    // Upload more parts than the bounded parallel concurrency window so at least
+    // one part PUT must complete before EOF triggers the BLAKE3 check and abort.
+    let bytes = vec![17; (DEFAULT_UPLOAD_CONCURRENCY + 2) * CHUNK + 31];
     let mut expected = object(&bytes);
     expected.digest = blake3::hash(b"wrong retained digest").to_hex().to_string();
     let source = tempfile::NamedTempFile::new().unwrap();
@@ -335,6 +334,7 @@ impl WriteFixture {
         let server = thread::spawn(move || {
             let mut report = WriteReport::default();
             let mut started = Some(started);
+            let mut multipart_aborted = false;
             loop {
                 let (mut socket, _) = listener.accept().unwrap();
                 if server_stop.load(Ordering::Acquire) {
@@ -343,7 +343,9 @@ impl WriteFixture {
                 socket.set_nonblocking(false).unwrap();
                 socket.set_read_timeout(Some(DEADLINE)).unwrap();
                 socket.set_write_timeout(Some(DEADLINE)).unwrap();
-                let request = Request::read(&mut socket, max_body);
+                let Some(request) = Request::read(&mut socket, max_body) else {
+                    continue;
+                };
                 report
                     .requests
                     .push((request.method.clone(), request.range.clone()));
@@ -378,6 +380,15 @@ impl WriteFixture {
                     }
                     "PUT" if upload.is_some() => {
                         assert_eq!(upload, Some(UPLOAD_ID));
+                        if multipart_aborted {
+                            respond(
+                                &mut socket,
+                                "404 Not Found",
+                                "",
+                                b"<Error><Code>NoSuchUpload</Code></Error>",
+                            );
+                            continue;
+                        }
                         let number = query_value(query, "partNumber")
                             .unwrap()
                             .parse::<u64>()
@@ -403,6 +414,7 @@ impl WriteFixture {
                             Some(UPLOAD_ID),
                             "only this unfinished upload can abort"
                         );
+                        multipart_aborted = true;
                         report.parts.clear();
                         respond(&mut socket, "204 No Content", "", b"");
                     }
@@ -611,13 +623,29 @@ struct Request {
 }
 
 impl Request {
-    fn read(socket: &mut TcpStream, max_body: usize) -> Self {
+    fn read(socket: &mut TcpStream, max_body: usize) -> Option<Self> {
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
             let mut byte = [0];
-            assert_eq!(socket.read(&mut byte).unwrap(), 1);
-            header.push(byte[0]);
-            assert!(header.len() < 16 << 10);
+            match socket.read(&mut byte) {
+                Ok(0) => return None,
+                Ok(1) => {
+                    header.push(byte[0]);
+                    assert!(header.len() < 16 << 10);
+                }
+                Ok(_) => unreachable!(),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return None;
+                }
+                Err(error) => panic!("fixture header read failed: {error}"),
+            }
         }
         let header = String::from_utf8(header).unwrap();
         let mut line = header.lines().next().unwrap().split_whitespace();
@@ -637,15 +665,25 @@ impl Request {
             .unwrap_or(0);
         assert!(length <= max_body);
         let mut body = vec![0; length];
-        socket.read_exact(&mut body).unwrap();
-        Self {
+        if let Err(error) = socket.read_exact(&mut body) {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) {
+                return None;
+            }
+            panic!("fixture body read failed: {error}");
+        }
+        Some(Self {
             method,
             target,
             range,
             create_only,
             content_md5,
             body,
-        }
+        })
     }
 }
 
@@ -657,13 +695,15 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn respond(socket: &mut TcpStream, status: &str, headers: &str, body: &[u8]) {
-    write!(
+    if write!(
         socket,
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
         body.len()
     )
-    .unwrap();
-    socket.write_all(body).unwrap();
+    .is_ok()
+    {
+        let _ = socket.write_all(body);
+    }
 }
 
 // Rust guideline compliant 2026-02-21
@@ -1240,4 +1280,484 @@ fn location_at(
         .unwrap()
         .metadata;
     iceberg::MetadataLocation::try_new_with_metadata(&metadata).unwrap()
+}
+
+#[derive(Default)]
+struct ConcurrentS3State {
+    objects: BTreeMap<String, (Vec<u8>, String)>,
+    parts: BTreeMap<u64, Vec<u8>>,
+    part_lengths: Vec<usize>,
+    requests: Vec<(String, String)>,
+    content_md5s: Vec<Option<String>>,
+    override_complete_etag: Option<String>,
+    in_flight_parts: usize,
+    peak_in_flight_parts: usize,
+    hold_first_part: bool,
+}
+
+struct ConcurrentS3Server {
+    endpoint: String,
+    state: Arc<std::sync::Mutex<ConcurrentS3State>>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for ConcurrentS3Server {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl ConcurrentS3Server {
+    async fn start(hold_first_part: bool) -> Self {
+        use axum::{
+            Router,
+            body::{Body, to_bytes},
+            extract::State,
+            http::{HeaderMap, Method, StatusCode, Uri},
+            response::Response,
+        };
+        use md5::Digest as _;
+
+        let state = Arc::new(std::sync::Mutex::new(ConcurrentS3State {
+            hold_first_part,
+            ..ConcurrentS3State::default()
+        }));
+        let barrier = Arc::new(tokio::sync::Notify::new());
+        let router_state = (Arc::clone(&state), Arc::clone(&barrier));
+        let router = Router::new()
+            .fallback(
+                move |State((st, notify)): State<(
+                    Arc<std::sync::Mutex<ConcurrentS3State>>,
+                    Arc<tokio::sync::Notify>,
+                )>,
+                      method: Method,
+                      uri: Uri,
+                      headers: HeaderMap,
+                      body: Body| async move {
+                    let path = uri.path().to_owned();
+                    let query = uri.query().unwrap_or("").to_owned();
+                    let upload = query_value(&query, "uploadId").map(str::to_owned);
+                    let part_number = query_value(&query, "partNumber")
+                        .and_then(|value| value.parse::<u64>().ok());
+                    let is_part_put = method == Method::PUT && upload.is_some();
+
+                    if is_part_put {
+                        let should_wait = {
+                            let mut guard = st.lock().unwrap();
+                            guard.in_flight_parts += 1;
+                            if guard.in_flight_parts > guard.peak_in_flight_parts {
+                                guard.peak_in_flight_parts = guard.in_flight_parts;
+                            }
+                            if guard.hold_first_part && guard.in_flight_parts == 1 {
+                                true
+                            } else {
+                                if guard.in_flight_parts >= 2 {
+                                    guard.hold_first_part = false;
+                                    notify.notify_waiters();
+                                }
+                                false
+                            }
+                        };
+                        if should_wait {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                notify.notified(),
+                            )
+                            .await;
+                        }
+                    }
+
+                    let raw = to_bytes(body, 64 << 20).await.unwrap().to_vec();
+                    let content_md5 = headers
+                        .get("content-md5")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let range = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let if_none_match = headers
+                        .get("if-none-match")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+
+                    let mut guard = st.lock().unwrap();
+                    if is_part_put {
+                        guard.in_flight_parts -= 1;
+                    }
+                    guard
+                        .requests
+                        .push((method.as_str().to_owned(), path.clone()));
+                    guard.content_md5s.push(content_md5);
+                    match method {
+                        Method::HEAD => match guard.objects.get(&path) {
+                            Some((bytes, etag)) => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", bytes.len().to_string())
+                                .header("etag", etag)
+                                .body(Body::empty())
+                                .unwrap(),
+                            None => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::from("<Error><Code>NoSuchKey</Code></Error>"))
+                                .unwrap(),
+                        },
+                        Method::GET => match guard.objects.get(&path).cloned() {
+                            Some((bytes, etag)) => {
+                                if range.is_some() && !bytes.is_empty() {
+                                    Response::builder()
+                                        .status(StatusCode::PARTIAL_CONTENT)
+                                        .header("content-length", bytes.len().to_string())
+                                        .header(
+                                            "content-range",
+                                            format!(
+                                                "bytes 0-{}/{}",
+                                                bytes.len() - 1,
+                                                bytes.len()
+                                            ),
+                                        )
+                                        .header("etag", etag)
+                                        .body(Body::from(bytes))
+                                        .unwrap()
+                                } else {
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-length", bytes.len().to_string())
+                                        .header("etag", etag)
+                                        .body(Body::from(bytes))
+                                        .unwrap()
+                                }
+                            }
+                            None => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::from("<Error><Code>NoSuchKey</Code></Error>"))
+                                .unwrap(),
+                        },
+                        Method::POST
+                            if query
+                                .split('&')
+                                .any(|item| item == "uploads" || item == "uploads=") =>
+                        {
+                            let xml = format!(
+                                "<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>owned/file.bin</Key><UploadId>{UPLOAD_ID}</UploadId></InitiateMultipartUploadResult>"
+                            );
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Body::from(xml))
+                                .unwrap()
+                        }
+                        Method::PUT if is_part_put => {
+                            let part_no = part_number.unwrap();
+                            let part_etag = format!("\"{:x}\"", md5::Md5::digest(&raw));
+                            guard.part_lengths.push(raw.len());
+                            guard.parts.insert(part_no, raw);
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("etag", part_etag)
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                        Method::POST if upload.is_some() => {
+                            let parts = std::mem::take(&mut guard.parts);
+                            let part_count = parts.len();
+                            let mut composite = md5::Md5::new();
+                            let mut assembled = Vec::new();
+                            for bytes in parts.into_values() {
+                                composite.update(md5::Md5::digest(&bytes));
+                                assembled.extend_from_slice(&bytes);
+                            }
+                            let etag = guard.override_complete_etag.take().unwrap_or_else(|| {
+                                format!("\"{:x}-{part_count}\"", composite.finalize())
+                            });
+                            guard.objects.insert(path, (assembled, etag.clone()));
+                            let xml = format!(
+                                "<CompleteMultipartUploadResult><ETag>{etag}</ETag></CompleteMultipartUploadResult>"
+                            );
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Body::from(xml))
+                                .unwrap()
+                        }
+                        Method::PUT => {
+                            if if_none_match.as_deref() == Some("*")
+                                && guard.objects.contains_key(&path)
+                            {
+                                Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .body(Body::from(
+                                        "<Error><Code>PreconditionFailed</Code></Error>",
+                                    ))
+                                    .unwrap()
+                            } else {
+                                let etag = format!("\"{:x}\"", md5::Md5::digest(&raw));
+                                guard.objects.insert(path, (raw, etag.clone()));
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("etag", etag)
+                                    .body(Body::empty())
+                                    .unwrap()
+                            }
+                        }
+                        _ => Response::builder()
+                            .status(StatusCode::METHOD_NOT_ALLOWED)
+                            .body(Body::empty())
+                            .unwrap(),
+                    }
+                },
+            )
+            .with_state(router_state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        Self {
+            endpoint: format!("http://{addr}"),
+            state,
+            shutdown: Some(tx),
+        }
+    }
+
+    fn objects(&self) -> RemoteObjects {
+        let mut config = properties();
+        config.insert("s3.endpoint".into(), self.endpoint.clone());
+        RemoteObjects::from_resolved(&config, "s3://bucket/owned/").unwrap()
+    }
+
+    fn count_method(&self, method: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(m, _)| m == method)
+            .count()
+    }
+
+    fn clear_requests(&self) {
+        self.state.lock().unwrap().requests.clear();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_immutable_file_if_absent_uses_head_without_get_and_honors_deep_audit() {
+    use md5::Digest as _;
+
+    let server = ConcurrentS3Server::start(false).await;
+    let objects = server.objects();
+    let budget = Budget::new(Limits::default()).unwrap();
+
+    let payload = b"immutable parquet release bytes for zero-get upload verification".to_vec();
+    let expected = object(&payload);
+    let expected_sha256 = crate::evidence::sha256_hex(&payload);
+    let expected_md5 = format!("{:x}", md5::Md5::digest(&payload));
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), &payload).unwrap();
+
+    // 1. Fresh upload (default deep_audit = false): HEAD(404) + PUT(with Content-MD5) + HEAD(200), 0 GETs.
+    let uploaded = objects
+        .upload_immutable_file_if_absent_with_audit(
+            &expected,
+            &expected_sha256,
+            Some(&expected_md5),
+            source.path().to_owned(),
+            &budget,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(uploaded);
+    assert_eq!(
+        server.count_method("GET"),
+        0,
+        "fresh upload must issue 0 GETs"
+    );
+    assert_eq!(server.count_method("PUT"), 1);
+    assert_eq!(server.count_method("HEAD"), 2);
+
+    // 2. Dedup hit (default deep_audit = false): HEAD(200) matching size & MD5 ETag, 0 PUTs, 0 GETs.
+    server.clear_requests();
+    let uploaded_again = objects
+        .upload_immutable_file_if_absent_with_audit(
+            &expected,
+            &expected_sha256,
+            Some(&expected_md5),
+            source.path().to_owned(),
+            &budget,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!uploaded_again);
+    assert_eq!(server.count_method("GET"), 0, "dedup hit must issue 0 GETs");
+    assert_eq!(server.count_method("PUT"), 0, "dedup hit must issue 0 PUTs");
+    assert_eq!(server.count_method("HEAD"), 1);
+
+    // 3. Mismatched plain single-part MD5 ETag is rejected via HEAD with 0 GETs and 0 PUTs.
+    server.clear_requests();
+    let key = "/bucket/owned/file.bin".to_owned();
+    server.state.lock().unwrap().objects.insert(
+        key.clone(),
+        (payload.clone(), format!("\"{}\"", "a".repeat(32))),
+    );
+    let etag_err = objects
+        .upload_immutable_file_if_absent_with_audit(
+            &expected,
+            &expected_sha256,
+            Some(&expected_md5),
+            source.path().to_owned(),
+            &budget,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(etag_err.code(), "object_changed");
+    assert_eq!(server.count_method("GET"), 0);
+    assert_eq!(server.count_method("PUT"), 0);
+
+    // 4. Existing R2-style multipart ETag ("<32-hex>-4") with exact byte length is accepted
+    //    in-place with 0 PUTs and 0 GETs (zero-retransfer invariant).
+    server.clear_requests();
+    let mut corrupted_same_len = payload.clone();
+    corrupted_same_len[0] ^= 0xff;
+    server.state.lock().unwrap().objects.insert(
+        key,
+        (corrupted_same_len, format!("\"{}-4\"", "b".repeat(32))),
+    );
+    let reused_multipart = objects
+        .upload_immutable_file_if_absent_with_audit(
+            &expected,
+            &expected_sha256,
+            Some(&expected_md5),
+            source.path().to_owned(),
+            &budget,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!reused_multipart);
+    assert_eq!(server.count_method("GET"), 0);
+    assert_eq!(server.count_method("PUT"), 0);
+    assert_eq!(server.count_method("HEAD"), 1);
+
+    // 5. Explicit deep_audit = true streams GET and catches same-size body corruption.
+    server.clear_requests();
+    let deep_err = objects
+        .upload_immutable_file_if_absent_with_audit(
+            &expected,
+            &expected_sha256,
+            Some(&expected_md5),
+            source.path().to_owned(),
+            &budget,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(deep_err.code(), "object_changed");
+    assert_eq!(server.count_method("GET"), 1);
+    assert_eq!(server.count_method("PUT"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_multipart_upload_runs_concurrent_parts_and_verifies_composite_etag() {
+    let payload = vec![41_u8; 4 * CHUNK + 17];
+    let expected = object(&payload);
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), &payload).unwrap();
+
+    let server = ConcurrentS3Server::start(true).await;
+    let budget = Budget::new(Limits::default()).unwrap();
+    tokio::time::timeout(
+        DEADLINE,
+        server
+            .objects()
+            .upload_file(&expected, source.path().to_owned(), &budget),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    {
+        let st = server.state.lock().unwrap();
+        assert!(
+            st.peak_in_flight_parts >= 2,
+            "expected bounded parallel part uploads, observed peak_in_flight_parts={}",
+            st.peak_in_flight_parts
+        );
+        assert_eq!(st.part_lengths.len(), 5);
+        assert_eq!(
+            st.part_lengths.iter().filter(|&&len| len == CHUNK).count(),
+            4,
+            "all four non-trailing parts must share equal CHUNK length"
+        );
+        assert_eq!(
+            st.part_lengths.iter().filter(|&&len| len == 17).count(),
+            1,
+            "trailing part carries the remaining 17 bytes"
+        );
+        let (stored, _) = st.objects.get("/bucket/owned/file.bin").unwrap();
+        assert_eq!(stored.as_slice(), payload.as_slice());
+    }
+
+    // A mismatched composite multipart ETag returned on CompleteMultipartUpload must fail.
+    let bad_server = ConcurrentS3Server::start(false).await;
+    bad_server.state.lock().unwrap().override_complete_etag =
+        Some(format!("\"{}-5\"", "f".repeat(32)));
+    let err = tokio::time::timeout(
+        DEADLINE,
+        bad_server
+            .objects()
+            .upload_file(&expected, source.path().to_owned(), &budget),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code(), "object_changed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_out_of_line_witness_uploads_from_memory_without_get_on_fresh_or_resume() {
+    let server = ConcurrentS3Server::start(false).await;
+    let objects = crate::storage::Objects::Remote(server.objects());
+    let budget = Budget::new(Limits::default()).unwrap();
+
+    let payload = br#"{"witness":"out-of-line","rows":42}"#.to_vec();
+    let expected = object(&payload);
+    let expected_sha256 = crate::evidence::sha256_hex(&payload);
+
+    // Fresh upload from in-memory bytes: single PUT with Content-MD5, 0 GETs.
+    objects
+        .create_out_of_line_witness(&expected, &expected_sha256, payload.clone(), &budget, false)
+        .await
+        .unwrap();
+    assert_eq!(server.count_method("PUT"), 1);
+    assert_eq!(server.count_method("GET"), 0);
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .get("/bucket/owned/file.bin")
+            .map(|(b, _)| b.as_slice()),
+        Some(payload.as_slice())
+    );
+
+    // Resumed dedup hit: HEAD only, 0 PUTs, 0 GETs.
+    server.clear_requests();
+    objects
+        .create_out_of_line_witness(&expected, &expected_sha256, payload, &budget, true)
+        .await
+        .unwrap();
+    assert_eq!(server.count_method("PUT"), 0);
+    assert_eq!(server.count_method("GET"), 0);
+    assert_eq!(server.count_method("HEAD"), 1);
 }

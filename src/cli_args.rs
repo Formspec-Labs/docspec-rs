@@ -88,6 +88,7 @@ fn is_boolean_flag(flag: &str) -> bool {
     matches!(
         flag,
         "--allow-unregistered-import"
+            | "--deep-audit"
             | "--occurrences"
             | "--values"
             | "--force-full"

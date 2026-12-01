@@ -23,12 +23,30 @@ use super::PART_BYTES as CHUNK;
 // Shared admission allowance for a streaming read. The HTTP transport manages
 // response buffers; this is not a configured chunk limit or exact RSS bound.
 pub(in crate::storage) const READ_ADMISSION: usize = 2 << 20;
+// Larger fixed part size used for multi-hundred-MiB multipart uploads so multi-GB
+// objects stay well below S3's 10,000-part limit while reducing per-part RTTs.
+// All non-trailing parts within one upload still share one exact size for R2.
+const LARGE_PART_BYTES: usize = 32 << 20;
+// File size threshold above which multipart uploads switch from 8 MiB `CHUNK`
+// parts to 32 MiB `LARGE_PART_BYTES` parts when memory budget headroom permits.
+const LARGE_UPLOAD_THRESHOLD: u64 = 256 << 20;
+// Bounded in-flight multipart part concurrency for 8 MiB `CHUNK` uploads. Four
+// parts saturate typical object-store links while keeping admission within
+// constrained host and test budgets.
+const DEFAULT_UPLOAD_CONCURRENCY: usize = 4;
+// Bounded in-flight multipart part concurrency for multi-part uploads when
+// memory budget headroom permits up to eight concurrent parts in flight.
+const MAX_UPLOAD_CONCURRENCY: usize = 8;
 // S3 supports at most 10,000 multipart parts. Fixed part size also bounds
 // retained native part metadata; reject larger transfers before writing.
-const MAX_UPLOAD_BYTES: u64 = CHUNK as u64 * 10_000;
-// Admission covers source/buffered/in-flight chunks and bounded part metadata.
-// This is a conservative payload allowance, not a measured whole-process RSS cap.
-const UPLOAD_ADMISSION: usize = 4 * CHUNK + (4 << 20);
+const MAX_MULTIPART_PARTS: u64 = 10_000;
+const MAX_UPLOAD_BYTES: u64 = LARGE_PART_BYTES as u64 * MAX_MULTIPART_PARTS;
+// Overhead allowance covering HTTP transport headers, signer buffers, and
+// bounded native multipart part metadata alongside in-flight part buffers.
+const UPLOAD_OVERHEAD_BYTES: usize = 4 << 20;
+// Minimum admission covering source/buffered/in-flight chunks and bounded part
+// metadata for serial fallback. Conservative allowance, not a process RSS cap.
+const UPLOAD_ADMISSION: usize = 4 * CHUNK + UPLOAD_OVERHEAD_BYTES;
 
 struct ConditionalPutClient(HttpTransporter);
 impl HttpTransport for ConditionalPutClient {
@@ -309,6 +327,7 @@ pub struct RemoteRemoval {
     generation: uuid::Uuid,
     exact: Arc<std::collections::BTreeMap<String, ObjectRef>>,
     expires: u64,
+    deep_audit: bool,
 }
 
 /// Nonsecret exact authority description and named temporary credential bindings.
@@ -321,6 +340,9 @@ pub struct RemoteRemovalConfig {
     pub expires: u64,
     pub properties: HashMap<String, String>,
     pub secret_env: HashMap<String, String>,
+    /// When `true`, streams full remote bytes via `GET` before deleting.
+    #[serde(default)]
+    pub deep_audit: bool,
 }
 impl RemoteRemovalConfig {
     /// Resolves named temporary credentials without connecting a catalog.
@@ -348,7 +370,10 @@ impl RemoteRemovalConfig {
             return Err(removal_authority());
         }
         let objects = super::remote_objects(&self.owned_prefix, self.properties, self.secret_env)?;
-        RemoteRemoval::new(objects, self.generation, self.objects, self.expires)
+        Ok(
+            RemoteRemoval::new(objects, self.generation, self.objects, self.expires)?
+                .with_deep_audit(self.deep_audit),
+        )
     }
 }
 
@@ -357,6 +382,7 @@ impl fmt::Debug for RemoteRemoval {
         f.debug_struct("RemoteRemoval")
             .field("generation", &self.generation)
             .field("expires", &self.expires)
+            .field("deep_audit", &self.deep_audit)
             .finish_non_exhaustive()
     }
 }
@@ -403,7 +429,17 @@ impl RemoteRemoval {
             generation,
             exact: Arc::new(exact),
             expires,
+            deep_audit: false,
         })
+    }
+
+    /// Configures whether remote deletion streams a full `GET` digest audit first.
+    ///
+    /// Defaults to `false`, verifying existence, file kind, and exact byte length via
+    /// `HEAD` (`stat`) before issuing `DELETE`.
+    pub fn with_deep_audit(mut self, deep_audit: bool) -> Self {
+        self.deep_audit = deep_audit;
+        self
     }
 
     pub(crate) fn check(&self, generation: uuid::Uuid, expected: &[ObjectRef]) -> Result<()> {
@@ -430,6 +466,17 @@ impl RemoteRemoval {
         reader: &RemoteObjects,
         expected: &ObjectRef,
         budget: &Budget,
+    ) -> Result<crate::storage::removal::LocalRemovalOutcome> {
+        self.remove_with_audit(reader, expected, budget, self.deep_audit)
+            .await
+    }
+
+    pub(crate) async fn remove_with_audit(
+        &self,
+        reader: &RemoteObjects,
+        expected: &ObjectRef,
+        budget: &Budget,
+        deep_audit: bool,
     ) -> Result<crate::storage::removal::LocalRemovalOutcome> {
         self.check(self.generation, std::slice::from_ref(expected))?;
         let key = self.objects.scope.key(&expected.path)?;
@@ -459,11 +506,13 @@ impl RemoteRemoval {
                     if !metadata.is_file() || metadata.content_length() != expected.bytes {
                         return Err(mismatch());
                     }
-                    let (digest, _) = reader
-                        .identity_by_key(&reader_key, Some(expected.bytes))
-                        .await?;
-                    if digest != expected.digest {
-                        return Err(mismatch());
+                    if deep_audit {
+                        let (digest, _) = reader
+                            .identity_by_key(&reader_key, Some(expected.bytes))
+                            .await?;
+                        if digest != expected.digest {
+                            return Err(mismatch());
+                        }
                     }
                     actor.check(actor.generation, std::slice::from_ref(&expected))?;
                     actor
@@ -978,12 +1027,14 @@ impl RemoteObjects {
 
     /// Streams a retained local file into a create-only remote object.
     ///
-    /// Copies and hashes once with eight MiB chunks and one native part in flight.
-    /// Checks retained length and digest before closing the writer. Acknowledged
-    /// writes still require explicit independent readback for qualification.
-    /// Admission and the file/writer live in the worker through actual completion,
-    /// even if its caller is canceled. Keep the caller's runtime driving I/O.
-    /// No durable partial multipart resume or automatic retransmission is provided.
+    /// Uses a single conditional `PUT` with native `Content-MD5` for files up to
+    /// `PART_BYTES`, and bounded parallel multipart uploads (up to 4–8 concurrent
+    /// uniform parts) for larger files. Verifies local length and BLAKE3 before
+    /// closing, and checks any returned single-part or composite multipart MD5
+    /// `ETag`. Admission and the file/writer live in the worker through actual
+    /// completion, even if its caller is canceled. Keep the caller's runtime
+    /// driving I/O. No durable partial multipart resume or automatic
+    /// retransmission is provided.
     ///
     /// # Errors
     /// Refuses out-of-scope destinations, oversized transfers, changed source,
@@ -994,6 +1045,8 @@ impl RemoteObjects {
         source: PathBuf,
         budget: &Budget,
     ) -> Result<ObjectRef> {
+        use md5::Digest as _;
+
         let key = self.scope.key(&expected.path)?;
         if expected.bytes > MAX_UPLOAD_BYTES {
             return Err(Error::refusal(
@@ -1001,7 +1054,57 @@ impl RemoteObjects {
                 "remote transfer exceeds bounded part inventory",
             ));
         }
-        let memory = budget.reserve(UPLOAD_ADMISSION)?;
+        if expected.bytes <= CHUNK as u64 {
+            let size = usize::try_from(expected.bytes)
+                .map_err(|_| Error::refusal("capacity", "file transfer size is not addressable"))?;
+            let allowance = size
+                .saturating_mul(2)
+                .saturating_add(UPLOAD_OVERHEAD_BYTES)
+                .min(UPLOAD_ADMISSION);
+            let memory = budget.reserve(allowance)?;
+            let single_put = self.single_put.clone();
+            let expected = expected.clone();
+            let handle = tokio::runtime::Handle::current();
+            return budget
+                .blocking_admitted(move || {
+                    let _memory = memory;
+                    let mut source = File::open(source)?;
+                    if source.metadata()?.len() != expected.bytes {
+                        return Err(source_changed());
+                    }
+                    let mut bytes = vec![0; size];
+                    let mut total = 0usize;
+                    let mut hasher = blake3::Hasher::new();
+                    let mut md5_hasher = md5::Md5::new();
+                    while total < size {
+                        let end = total.saturating_add(65536).min(size);
+                        let read = source.read(&mut bytes[total..end])?;
+                        if read == 0 {
+                            return Err(source_changed());
+                        }
+                        let slice = &bytes[total..total + read];
+                        hasher.update(slice);
+                        md5_hasher.update(slice);
+                        total += read;
+                    }
+                    if source.read(&mut [0; 1])? != 0
+                        || source.metadata()?.len() != expected.bytes
+                        || hasher.finalize().to_hex().as_str() != expected.digest
+                    {
+                        return Err(source_changed());
+                    }
+                    let expected_md5 = format!("{:x}", md5_hasher.finalize());
+                    let meta = handle
+                        .block_on(async {
+                            single_put.write_with(&key, bytes).if_not_exists(true).await
+                        })
+                        .map_err(write_error)?;
+                    verify_single_part_etag(meta.etag(), &expected_md5)?;
+                    Ok(expected)
+                })
+                .await;
+        }
+        let (part_bytes, concurrency, memory) = plan_multipart_upload(expected.bytes, budget)?;
         let operator = self.operator.clone();
         let expected = expected.clone();
         let handle = tokio::runtime::Handle::current();
@@ -1016,17 +1119,19 @@ impl RemoteObjects {
                     let mut writer = operator
                         .writer_with(&key)
                         .if_not_exists(true)
-                        .chunk(CHUNK)
-                        .concurrent(1)
+                        .chunk(part_bytes)
+                        .concurrent(concurrency)
                         .await
                         .map_err(write_error)?;
+                    let mut composite_md5 = md5::Md5::new();
+                    let mut part_count = 0_u64;
                     let copied = async {
                         let mut hasher = blake3::Hasher::new();
                         let mut total = 0_u64;
                         loop {
-                            let mut bytes = vec![0; CHUNK];
+                            let mut bytes = vec![0; part_bytes];
                             let mut filled = 0;
-                            while filled < CHUNK {
+                            while filled < part_bytes {
                                 let read = source.read(&mut bytes[filled..])?;
                                 if read == 0 {
                                     break;
@@ -1044,7 +1149,10 @@ impl RemoteObjects {
                             }
                             bytes.truncate(filled);
                             hasher.update(&bytes);
+                            composite_md5.update(md5::Md5::digest(&bytes));
+                            part_count += 1;
                             writer.write(bytes).await.map_err(write_error)?;
+                            tokio::task::yield_now().await;
                         }
                         if total != expected.bytes
                             || source.metadata()?.len() != expected.bytes
@@ -1061,11 +1169,79 @@ impl RemoteObjects {
                         let _ = writer.abort().await;
                         return Err(error);
                     }
-                    writer.close().await.map_err(write_error)?;
+                    let meta = writer.close().await.map_err(write_error)?;
+                    let expected_etag = format!("{:x}-{part_count}", composite_md5.finalize());
+                    verify_multipart_etag(meta.etag(), &expected_etag)?;
                     Ok(expected)
                 })
             })
             .await
+    }
+
+    /// Streams already-verified in-memory bytes into a create-only remote object
+    /// without staging a temporary file on disk.
+    pub(in crate::storage) async fn upload_bytes(
+        &self,
+        expected: &ObjectRef,
+        bytes: Vec<u8>,
+        budget: &Budget,
+    ) -> Result<ObjectRef> {
+        use md5::Digest as _;
+
+        let key = self.scope.key(&expected.path)?;
+        if bytes.len() as u64 != expected.bytes {
+            return Err(source_changed());
+        }
+        if expected.bytes > MAX_UPLOAD_BYTES {
+            return Err(Error::refusal(
+                "capacity",
+                "remote transfer exceeds bounded part inventory",
+            ));
+        }
+        if expected.bytes <= CHUNK as u64 {
+            let allowance = bytes
+                .len()
+                .saturating_add(UPLOAD_OVERHEAD_BYTES)
+                .min(UPLOAD_ADMISSION);
+            let _memory = budget.reserve(allowance)?;
+            let expected_md5 = format!("{:x}", md5::Md5::digest(&bytes));
+            let meta = self
+                .single_put
+                .write_with(&key, bytes)
+                .if_not_exists(true)
+                .await
+                .map_err(write_error)?;
+            verify_single_part_etag(meta.etag(), &expected_md5)?;
+            return Ok(expected.clone());
+        }
+        let (part_bytes, concurrency, _memory) = plan_multipart_upload(expected.bytes, budget)?;
+        let shared = bytes::Bytes::from(bytes);
+        let mut writer = self
+            .operator
+            .writer_with(&key)
+            .if_not_exists(true)
+            .chunk(part_bytes)
+            .concurrent(concurrency)
+            .await
+            .map_err(write_error)?;
+        let mut composite_md5 = md5::Md5::new();
+        let mut part_count = 0_u64;
+        let mut offset = 0usize;
+        while offset < shared.len() {
+            let end = offset.saturating_add(part_bytes).min(shared.len());
+            let slice = shared.slice(offset..end);
+            composite_md5.update(md5::Md5::digest(&slice));
+            part_count += 1;
+            if let Err(error) = writer.write(slice).await.map_err(write_error) {
+                let _ = writer.abort().await;
+                return Err(error);
+            }
+            offset = end;
+        }
+        let meta = writer.close().await.map_err(write_error)?;
+        let expected_etag = format!("{:x}-{part_count}", composite_md5.finalize());
+        verify_multipart_etag(meta.etag(), &expected_etag)?;
+        Ok(expected.clone())
     }
 
     /// Independently checks exact remote length and digest through one streamed range.
@@ -1247,6 +1423,37 @@ impl RemoteObjects {
             })
     }
 
+    /// Checks remote object presence, file kind, byte length, and single-part MD5 `ETag` via `HEAD`.
+    ///
+    /// Returns `Ok(None)` when absent. When `expected_md5` is supplied and the provider
+    /// returns a plain 32-hex single-part MD5 `ETag`, verifies an exact case-insensitive
+    /// match; multipart (`<md5>-<parts>`) and non-MD5 `ETag`s are accepted on exact byte
+    /// length so existing R2/Iceberg objects remain valid in place without retransfer.
+    ///
+    /// # Errors
+    /// Refuses invalid scope, capacity exhaustion, remote `HEAD` failures, or size/`ETag` mismatches.
+    pub async fn stat_if_present(
+        &self,
+        expected: &ObjectRef,
+        expected_md5: Option<&str>,
+        budget: &Budget,
+    ) -> Result<Option<ObjectRef>> {
+        let key = self.scope.key(&expected.path)?;
+        let _memory = budget.reserve(READ_ADMISSION)?;
+        let metadata = match self.operator.stat(&key).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(read_error()),
+        };
+        if !metadata.is_file() || metadata.content_length() != expected.bytes {
+            return Err(mismatch());
+        }
+        if let Some(exp_md5) = expected_md5.filter(|value| is_plain_md5_hex(value)) {
+            verify_single_part_etag(metadata.etag(), exp_md5)?;
+        }
+        Ok(Some(expected.clone()))
+    }
+
     /// Streams an existing remote object and checks byte length, BLAKE3, and SHA-256 digests.
     pub async fn verify_if_present_with_sha256(
         &self,
@@ -1297,8 +1504,14 @@ impl RemoteObjects {
         Ok(Some(expected.clone()))
     }
 
-    /// Idempotently creates immutable bytes on remote storage if absent; returns `true` if
-    /// uploaded fresh, `false` if already present with identical size and digests.
+    /// Idempotently creates immutable bytes on remote storage if absent.
+    ///
+    /// Returns `true` if uploaded fresh and `false` if already present with matching
+    /// size and `ETag` metadata (verified via `HEAD` without a full-body `GET`).
+    ///
+    /// # Errors
+    /// Refuses changed local bytes, out-of-scope URIs, size/`ETag` mismatches, or
+    /// unconfirmed remote writes.
     pub async fn create_immutable_bytes_if_absent(
         &self,
         expected: &ObjectRef,
@@ -1308,17 +1521,59 @@ impl RemoteObjects {
         cache_control: Option<&str>,
         budget: &Budget,
     ) -> Result<bool> {
+        self.create_immutable_bytes_if_absent_with_audit(
+            expected,
+            expected_sha256,
+            bytes,
+            content_type,
+            cache_control,
+            budget,
+            false,
+        )
+        .await
+    }
+
+    /// Idempotently creates immutable bytes on remote storage with configurable audit mode.
+    ///
+    /// Checks existing keys via `HEAD` (`stat`) when `deep_audit` is `false`, or performs
+    /// full-body `GET` SHA-256 and BLAKE3 verification when `deep_audit` is `true`.
+    ///
+    /// # Errors
+    /// Refuses changed local bytes, out-of-scope URIs, metadata or digest mismatches, or
+    /// unconfirmed remote writes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors create_immutable_bytes_if_absent with an explicit deep_audit toggle"
+    )]
+    pub async fn create_immutable_bytes_if_absent_with_audit(
+        &self,
+        expected: &ObjectRef,
+        expected_sha256: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        cache_control: Option<&str>,
+        budget: &Budget,
+        deep_audit: bool,
+    ) -> Result<bool> {
+        use md5::Digest as _;
+
         if bytes.len() as u64 != expected.bytes
             || crate::evidence::sha256_hex(&bytes) != expected_sha256
             || blake3::hash(&bytes).to_hex().as_str() != expected.digest
         {
             return Err(source_changed());
         }
-        if self
-            .verify_if_present_with_sha256(expected, expected_sha256, budget)
-            .await?
-            .is_some()
-        {
+        let expected_md5 = format!("{:x}", md5::Md5::digest(&bytes));
+        let already_present = if deep_audit {
+            self.verify_if_present_with_sha256(expected, expected_sha256, budget)
+                .await?
+                .is_some()
+        } else {
+            self.stat_if_present(expected, Some(&expected_md5), budget)
+                .await?
+                .is_some()
+        };
+        if already_present {
             return Ok(false);
         }
         match self
@@ -1332,13 +1587,29 @@ impl RemoteObjects {
             )
             .await
         {
-            Ok(_) => Ok(true),
-            Err(error) if matches!(error.code(), "remote_conflict" | "remote_unconfirmed") => {
-                if self
-                    .verify_if_present_with_sha256(expected, expected_sha256, budget)
-                    .await?
-                    .is_some()
+            Ok(etag) => {
+                verify_single_part_etag(Some(&etag), &expected_md5)?;
+                if deep_audit
+                    && self
+                        .verify_if_present_with_sha256(expected, expected_sha256, budget)
+                        .await?
+                        .is_none()
                 {
+                    return Err(read_error());
+                }
+                Ok(true)
+            }
+            Err(error) if matches!(error.code(), "remote_conflict" | "remote_unconfirmed") => {
+                let present = if deep_audit {
+                    self.verify_if_present_with_sha256(expected, expected_sha256, budget)
+                        .await?
+                        .is_some()
+                } else {
+                    self.stat_if_present(expected, Some(&expected_md5), budget)
+                        .await?
+                        .is_some()
+                };
+                if present {
                     return Ok(false);
                 }
                 Err(error)
@@ -1347,8 +1618,15 @@ impl RemoteObjects {
         }
     }
 
-    /// Idempotently uploads an immutable local file if absent on remote storage; returns `true` if
-    /// uploaded fresh, `false` if already present with identical size and digests.
+    /// Idempotently uploads an immutable local file if absent on remote storage.
+    ///
+    /// Returns `true` if uploaded fresh and `false` if already present. Uses `HEAD`
+    /// (`stat`) plus transport checksum/`ETag` verification without issuing full-body
+    /// `GET` readbacks.
+    ///
+    /// # Errors
+    /// Refuses out-of-scope destinations, changed local bytes, metadata mismatches, or
+    /// unconfirmed remote writes.
     pub async fn upload_immutable_file_if_absent(
         &self,
         expected: &ObjectRef,
@@ -1356,30 +1634,75 @@ impl RemoteObjects {
         source: PathBuf,
         budget: &Budget,
     ) -> Result<bool> {
-        if self
-            .verify_if_present_with_sha256(expected, expected_sha256, budget)
-            .await?
-            .is_some()
-        {
+        self.upload_immutable_file_if_absent_with_audit(
+            expected,
+            expected_sha256,
+            None,
+            source,
+            budget,
+            false,
+        )
+        .await
+    }
+
+    /// Idempotently uploads an immutable local file with configurable audit mode.
+    ///
+    /// When `deep_audit` is `false`, checks dedup hits, post-upload visibility, and
+    /// conflict reconciliation via `HEAD` (`stat` size + single-part MD5 `ETag` when
+    /// available) with zero `GET` calls. When `deep_audit` is `true`, performs full-body
+    /// `GET` SHA-256 and BLAKE3 verification.
+    ///
+    /// # Errors
+    /// Refuses out-of-scope destinations, changed local bytes, metadata or digest
+    /// mismatches, or unconfirmed remote writes.
+    pub async fn upload_immutable_file_if_absent_with_audit(
+        &self,
+        expected: &ObjectRef,
+        expected_sha256: &str,
+        expected_md5: Option<&str>,
+        source: PathBuf,
+        budget: &Budget,
+        deep_audit: bool,
+    ) -> Result<bool> {
+        let already_present = if deep_audit {
+            self.verify_if_present_with_sha256(expected, expected_sha256, budget)
+                .await?
+                .is_some()
+        } else {
+            self.stat_if_present(expected, expected_md5, budget)
+                .await?
+                .is_some()
+        };
+        if already_present {
             return Ok(false);
         }
         match self.upload_file(expected, source, budget).await {
             Ok(_) => {
-                if self
-                    .verify_if_present_with_sha256(expected, expected_sha256, budget)
-                    .await?
-                    .is_none()
-                {
+                let confirmed = if deep_audit {
+                    self.verify_if_present_with_sha256(expected, expected_sha256, budget)
+                        .await?
+                        .is_some()
+                } else {
+                    self.stat_if_present(expected, expected_md5, budget)
+                        .await?
+                        .is_some()
+                };
+                if !confirmed {
                     return Err(read_error());
                 }
                 Ok(true)
             }
             Err(error) if matches!(error.code(), "remote_conflict" | "remote_unconfirmed") => {
-                if self
-                    .verify_if_present_with_sha256(expected, expected_sha256, budget)
-                    .await?
-                    .is_some()
-                {
+                let present = if deep_audit {
+                    self.verify_if_present_with_sha256(expected, expected_sha256, budget)
+                        .await?
+                        .is_some()
+                } else {
+                    self.stat_if_present(expected, expected_md5, budget)
+                        .await?
+                        .is_some()
+                };
+                if present {
                     return Ok(false);
                 }
                 Err(error)
@@ -1708,6 +2031,98 @@ fn split_s3(uri: &str) -> Result<(&str, &str)> {
         return Err(scope_error());
     }
     Ok((bucket, key))
+}
+
+fn plan_multipart_upload(
+    expected_bytes: u64,
+    budget: &Budget,
+) -> Result<(usize, usize, tokio::sync::OwnedSemaphorePermit)> {
+    if expected_bytes > MAX_UPLOAD_BYTES {
+        return Err(Error::refusal(
+            "capacity",
+            "remote transfer exceeds bounded part inventory",
+        ));
+    }
+    let try_plan = |part_bytes: usize,
+                    concurrency: usize|
+     -> Option<(usize, usize, tokio::sync::OwnedSemaphorePermit)> {
+        let parts = expected_bytes.div_ceil(part_bytes as u64);
+        if parts > MAX_MULTIPART_PARTS {
+            return None;
+        }
+        let bounded = concurrency
+            .min(usize::try_from(parts).unwrap_or(concurrency))
+            .max(1);
+        let admission = bounded
+            .saturating_add(2)
+            .saturating_mul(part_bytes)
+            .saturating_add(UPLOAD_OVERHEAD_BYTES);
+        budget
+            .reserve(admission)
+            .ok()
+            .map(|permit| (part_bytes, bounded, permit))
+    };
+    if expected_bytes >= LARGE_UPLOAD_THRESHOLD {
+        if let Some(plan) = try_plan(LARGE_PART_BYTES, MAX_UPLOAD_CONCURRENCY) {
+            return Ok(plan);
+        }
+        if let Some(plan) = try_plan(LARGE_PART_BYTES, DEFAULT_UPLOAD_CONCURRENCY) {
+            return Ok(plan);
+        }
+        if expected_bytes > CHUNK as u64 * MAX_MULTIPART_PARTS
+            && let Some(plan) = try_plan(LARGE_PART_BYTES, 1)
+        {
+            return Ok(plan);
+        }
+    }
+    if expected_bytes > CHUNK as u64 * MAX_MULTIPART_PARTS {
+        return Err(Error::refusal(
+            "capacity",
+            "remote transfer exceeds available memory for large multipart parts",
+        ));
+    }
+    let parts = expected_bytes.div_ceil(CHUNK as u64);
+    if parts >= MAX_UPLOAD_CONCURRENCY as u64
+        && let Some(plan) = try_plan(CHUNK, MAX_UPLOAD_CONCURRENCY)
+    {
+        return Ok(plan);
+    }
+    if let Some(plan) = try_plan(CHUNK, DEFAULT_UPLOAD_CONCURRENCY) {
+        return Ok(plan);
+    }
+    let memory = budget.reserve(UPLOAD_ADMISSION)?;
+    Ok((CHUNK, 1, memory))
+}
+
+fn is_plain_md5_hex(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn verify_single_part_etag(etag: Option<&str>, expected_md5: &str) -> Result<()> {
+    let Some(raw) = etag.map(|value| value.trim().trim_matches('"')) else {
+        return Ok(());
+    };
+    if is_plain_md5_hex(raw) && !raw.eq_ignore_ascii_case(expected_md5) {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn verify_multipart_etag(etag: Option<&str>, expected_multipart_etag: &str) -> Result<()> {
+    let Some(raw) = etag.map(|value| value.trim().trim_matches('"')) else {
+        return Ok(());
+    };
+    let Some((hex, count)) = raw.split_once('-') else {
+        return Ok(());
+    };
+    if is_plain_md5_hex(hex)
+        && !count.is_empty()
+        && count.bytes().all(|byte| byte.is_ascii_digit())
+        && !raw.eq_ignore_ascii_case(expected_multipart_etag)
+    {
+        return Err(mismatch());
+    }
+    Ok(())
 }
 
 fn config() -> Error {

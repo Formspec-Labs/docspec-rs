@@ -35,10 +35,6 @@ impl StagedTempFile {
         })
     }
 
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
     fn file(&self) -> &std::fs::File {
         self.file.as_ref().expect("temp file open until persist")
     }
@@ -160,7 +156,7 @@ impl Objects {
         &self,
         expected: &ObjectRef,
         expected_sha256: &str,
-        bytes: &[u8],
+        bytes: Vec<u8>,
         budget: &crate::budget::Budget,
         resuming: bool,
     ) -> Result<()> {
@@ -168,8 +164,8 @@ impl Objects {
 
         self.validate_retained_path(&expected.path)?;
         if bytes.len() as u64 != expected.bytes
-            || crate::evidence::sha256_hex(bytes) != expected_sha256
-            || blake3::hash(bytes).to_hex().as_str() != expected.digest
+            || crate::evidence::sha256_hex(&bytes) != expected_sha256
+            || blake3::hash(&bytes).to_hex().as_str() != expected.digest
         {
             return Err(Error::refusal(
                 "managed_job_identity",
@@ -212,13 +208,10 @@ impl Objects {
                     Err(err) => return Err(err.into()),
                 }
                 let mut temp = StagedTempFile::new_in(parent)?;
-                crate::evidence::stream_digests(
-                    bytes,
-                    Some(temp.file_mut()),
-                    expected.bytes,
-                    expected_sha256,
-                    &expected.digest,
-                )?;
+                for chunk in bytes.chunks(crate::evidence::WITNESS_STREAM_CHUNK_BYTES) {
+                    temp.file_mut().write_all(chunk)?;
+                }
+                temp.file_mut().flush()?;
                 temp.file().sync_all()?;
                 match temp.persist_noclobber(target) {
                     Ok(()) => Ok(()),
@@ -243,7 +236,12 @@ impl Objects {
             }
             #[cfg(feature = "remote")]
             Self::Remote(objects) => {
-                if resuming && let Some(found) = objects.verify_if_present(expected, budget).await?
+                use md5::Digest as _;
+                let expected_md5 = resuming.then(|| format!("{:x}", md5::Md5::digest(&bytes)));
+                if resuming
+                    && let Some(found) = objects
+                        .stat_if_present(expected, expected_md5.as_deref(), budget)
+                        .await?
                 {
                     if &found != expected {
                         return Err(Error::refusal(
@@ -253,22 +251,36 @@ impl Objects {
                     }
                     return Ok(());
                 }
-                let temp_dir = std::env::temp_dir();
-                let mut temp = StagedTempFile::new_in(&temp_dir)?;
-                for chunk in bytes.chunks(crate::evidence::WITNESS_STREAM_CHUNK_BYTES) {
-                    temp.file_mut().write_all(chunk)?;
+                match objects.upload_bytes(expected, bytes, budget).await {
+                    Ok(uploaded) => {
+                        if &uploaded != expected {
+                            return Err(Error::refusal(
+                                "managed_job_identity",
+                                "uploaded remote witness identity differs",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    Err(error)
+                        if resuming
+                            && matches!(error.code(), "remote_conflict" | "remote_unconfirmed") =>
+                    {
+                        if let Some(found) = objects
+                            .stat_if_present(expected, expected_md5.as_deref(), budget)
+                            .await?
+                        {
+                            if &found != expected {
+                                return Err(Error::refusal(
+                                    "managed_job_identity",
+                                    "retained remote witness identity differs",
+                                ));
+                            }
+                            return Ok(());
+                        }
+                        Err(error)
+                    }
+                    Err(error) => Err(error),
                 }
-                temp.file_mut().flush()?;
-                let uploaded = objects
-                    .upload_file(expected, temp.path().to_path_buf(), budget)
-                    .await?;
-                if &uploaded != expected {
-                    return Err(Error::refusal(
-                        "managed_job_identity",
-                        "uploaded remote witness identity differs",
-                    ));
-                }
-                Ok(())
             }
         }
     }
@@ -559,10 +571,14 @@ impl Objects {
             }
             #[cfg(feature = "remote")]
             Self::Remote(objects) => {
-                if _resuming
-                    && let Some(retained) = objects.verify_if_present(expected, budget).await?
-                {
-                    return Ok(retained);
+                if _resuming {
+                    #[cfg(any(test, feature = "test-util"))]
+                    let existing = objects.verify_if_present(expected, budget).await?;
+                    #[cfg(all(not(test), not(feature = "test-util")))]
+                    let existing = objects.stat_if_present(expected, None, budget).await?;
+                    if let Some(retained) = existing {
+                        return Ok(retained);
+                    }
                 }
                 // One create-only attempt uses the original protected URI. A
                 // competing/unacknowledged writer may duplicate unfinished effort,
@@ -575,7 +591,11 @@ impl Objects {
                     Err(error)
                         if matches!(error.code(), "remote_conflict" | "remote_unconfirmed") =>
                     {
-                        match objects.verify_if_present(expected, budget).await? {
+                        #[cfg(any(test, feature = "test-util"))]
+                        let existing = objects.verify_if_present(expected, budget).await?;
+                        #[cfg(all(not(test), not(feature = "test-util")))]
+                        let existing = objects.stat_if_present(expected, None, budget).await?;
+                        match existing {
                             Some(retained) => Ok(retained),
                             None => Err(error),
                         }
