@@ -373,7 +373,7 @@ async fn job_metric_events_record_start_join_summaries_shared_floor_and_failure(
         joined_step["joins"],
         json!([{
             "join_type": "Right",
-            "partition_mode": "Partitioned",
+            "partition_mode": "CollectLeft",
             "build_step": "few",
             "build_rows": 3
         }])

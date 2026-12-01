@@ -4,7 +4,9 @@ use crate::{Error, Result, budget::Budget};
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use datafusion::{
     catalog::{Session, TableProvider, streaming::StreamingTable},
-    common::{Statistics, internal_err, stats::Precision, tree_node::TreeNodeRecursion},
+    common::{
+        ColumnStatistics, Statistics, internal_err, stats::Precision, tree_node::TreeNodeRecursion,
+    },
     config::ConfigOptions,
     execution::{
         SpillFile, SpillWriter, TaskContext,
@@ -13,8 +15,11 @@ use datafusion::{
     logical_expr::{Expr, TableType},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
-        SendableRecordBatchStream, StatisticsArgs, metrics::MetricsSet, projection::ProjectionExec,
-        stream::RecordBatchStreamAdapter, streaming::PartitionStream,
+        SendableRecordBatchStream, StatisticsArgs,
+        metrics::MetricsSet,
+        projection::ProjectionExec,
+        stream::RecordBatchStreamAdapter,
+        streaming::{PartitionStream, StreamingTableExec},
     },
     prelude::{ParquetReadOptions, SessionContext},
 };
@@ -114,6 +119,7 @@ struct ReservedTable {
     step: Arc<str>,
     rows: usize,
     bytes: usize,
+    column_bytes: Arc<[usize]>,
     storage: StepStorage,
 }
 #[async_trait::async_trait]
@@ -142,6 +148,8 @@ impl TableProvider for ReservedTable {
             input: self.table.scan(session, projection, filters, limit).await?,
             step: self.step.clone(),
             rows: self.rows,
+            bytes: self.bytes,
+            column_bytes: self.column_bytes.clone(),
             storage: self.storage,
         }))
     }
@@ -158,19 +166,22 @@ impl TableProvider for ReservedTable {
 /// count is `step_rows`, which no reader can take for a metric such as
 /// `output_rows`.
 ///
-/// All else is the scan's: its projection, limit and partition (which keeps
-/// the step's reservation or scratch file alive), properties, metrics and
-/// statistics. The planner sees what it saw before, and no row count: handing
-/// row counts without byte widths to DataFusion 53.1's `try_collect_left` swaps
-/// empty (`0`-row) steps, `json_lines` inputs (`Absent`) and narrow key steps
-/// off the build side in favor of wide steps under `131,072` rows or `FilterExec`'s
-/// `0.2` selectivity guess. The optimizer sees a leaf, so it can put nothing
-/// between the two.
+/// `statistics_from_inputs` publishes `Precision::Inexact` row and byte
+/// estimates collected during materialization without rescanning, adjusted for
+/// pushed column projections and `fetch` limits. Providing both row counts and
+/// projected byte widths lets DataFusion 56's `JoinSelection` build on the
+/// smaller side in bytes, collect empty (`0`-row) steps, avoid collecting wide
+/// steps against uncounted (`Absent`) inputs, and weigh filtered wide steps
+/// against narrow key steps. Inexact estimates never authorize exact aggregate
+/// folding or limit elimination. The optimizer sees a leaf, so it cannot insert
+/// operators between this node and its underlying streaming scan.
 #[derive(Debug)]
 pub(super) struct RetainedScan {
     input: Arc<dyn ExecutionPlan>,
     step: Arc<str>,
     rows: usize,
+    bytes: usize,
+    column_bytes: Arc<[usize]>,
     storage: StepStorage,
 }
 impl RetainedScan {
@@ -180,9 +191,68 @@ impl RetainedScan {
             input,
             step: self.step.clone(),
             rows: self.rows,
+            bytes: self.bytes,
+            column_bytes: self.column_bytes.clone(),
             storage: self.storage,
         })
     }
+
+    /// Computes inexact row and byte estimates for the scan's current projection and limit.
+    fn estimated_statistics(&self) -> Statistics {
+        let clamped_rows = self.fetch().map_or(self.rows, |fetch| self.rows.min(fetch));
+        let scale = |bytes: usize| scale_retained_bytes(bytes, self.rows, clamped_rows);
+        let projection = self
+            .input
+            .downcast_ref::<StreamingTableExec>()
+            .and_then(|stream| stream.projection().as_deref());
+        let (total_bytes, column_statistics) = match projection {
+            Some(indices) if indices.iter().all(|&idx| idx < self.column_bytes.len()) => {
+                let mut total = 0usize;
+                let mut cols = Vec::with_capacity(indices.len());
+                for &idx in indices {
+                    let col_bytes = scale(self.column_bytes[idx]);
+                    total = total.saturating_add(col_bytes);
+                    cols.push(ColumnStatistics {
+                        byte_size: Precision::Inexact(col_bytes),
+                        ..ColumnStatistics::new_unknown()
+                    });
+                }
+                (total, cols)
+            }
+            None if self.schema().fields().len() == self.column_bytes.len() => {
+                let cols = self
+                    .column_bytes
+                    .iter()
+                    .map(|&bytes| ColumnStatistics {
+                        byte_size: Precision::Inexact(scale(bytes)),
+                        ..ColumnStatistics::new_unknown()
+                    })
+                    .collect();
+                (scale(self.bytes), cols)
+            }
+            _ => (
+                scale(self.bytes),
+                Statistics::unknown_column(&self.schema()),
+            ),
+        };
+        Statistics {
+            num_rows: Precision::Inexact(clamped_rows),
+            total_byte_size: Precision::Inexact(total_bytes),
+            column_statistics,
+        }
+    }
+}
+
+fn scale_retained_bytes(bytes: usize, total_rows: usize, clamped_rows: usize) -> usize {
+    if clamped_rows == 0 || total_rows == 0 || bytes == 0 {
+        return 0;
+    }
+    if clamped_rows >= total_rows {
+        return bytes;
+    }
+    usize::try_from((bytes as u128 * clamped_rows as u128).div_ceil(total_rows as u128))
+        .unwrap_or(usize::MAX)
+        .max(1)
 }
 impl DisplayAs for RetainedScan {
     fn fmt_as(&self, format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -237,7 +307,18 @@ impl ExecutionPlan for RetainedScan {
         _input_stats: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> datafusion::common::Result<Arc<Statistics>> {
-        self.input.statistics_from_inputs(&[], args)
+        let partition_count = self.properties().partitioning.partition_count();
+        if let Some(index) = args.partition()
+            && index >= partition_count
+        {
+            return internal_err!(
+                "retained step partition {index} is out of range for {partition_count} partitions"
+            );
+        }
+        if args.partition().is_some() && partition_count != 1 {
+            return self.input.statistics_from_inputs(&[], args);
+        }
+        Ok(Arc::new(self.estimated_statistics()))
     }
     fn fetch(&self) -> Option<usize> {
         self.input.fetch()
@@ -342,13 +423,19 @@ pub(super) async fn retain(
     let mut batches = Vec::new();
     let mut rows = 0;
     let mut bytes = 0;
+    let mut column_bytes = vec![0usize; schema.fields().len()];
     let mut file = None;
     let mut writer_memory = None;
     let mut spill_metadata: Option<(usize, tokio::sync::OwnedSemaphorePermit)> = None;
     let mut writer: Option<ArrowWriter<Box<dyn SpillWriter>>> = None;
     while let Some(batch) = stream.try_next().await? {
         rows += batch.num_rows();
-        let size = batch.get_array_memory_size();
+        let mut size = 0usize;
+        for (column, col_bytes) in batch.columns().iter().zip(&mut column_bytes) {
+            let col_size = column.get_array_memory_size();
+            size = size.saturating_add(col_size);
+            *col_bytes = col_bytes.saturating_add(col_size);
+        }
         if size > budget.limits.max_batch_bytes {
             return Err(Error::refusal(
                 "capacity",
@@ -468,6 +555,7 @@ pub(super) async fn retain(
         step: name.into(),
         rows,
         bytes,
+        column_bytes: column_bytes.into(),
         storage,
     };
     context.register_table(name, Arc::new(table))?;
@@ -643,13 +731,12 @@ mod tests {
         frame.create_physical_plan().await.unwrap()
     }
 
-    /// Each query's physical plan as text, every operator with its statistics.
+    /// Each query's physical plan operator tree as text.
     async fn plans(job: &Job, queries: &[String]) -> Vec<String> {
         let mut plans = Vec::new();
         for sql in queries {
             let plan = physical_plan(job, sql).await;
-            let text = displayable(plan.as_ref()).set_show_statistics(true);
-            plans.push(text.indent(true).to_string());
+            plans.push(displayable(plan.as_ref()).indent(true).to_string());
         }
         plans
     }
@@ -731,55 +818,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plans_over_retained_steps_match_the_bare_scans() {
+    async fn non_join_plans_over_retained_steps_match_the_bare_scans() {
         let root = tempfile::tempdir().unwrap();
         let job = job(&root);
-        // Given row counts, DataFusion's join selection would swap a strictly
-        // larger left input: `big LEFT JOIN mid` would build on mid,
-        // partitioned (both are over its 131,072-row single-partition
-        // ceiling), and `big LEFT JOIN few` on few, collected. Without them
-        // every join builds on its left input as written. The other shapes
-        // cover each join operator and type, a window, an aggregate, a sort
-        // under a limit and a union. Queries are planned, not run.
-        let steps = [
-            ("big", 300_000),
-            ("twin", 300_000),
-            ("mid", 150_000),
-            ("few", 3),
-            ("trio", 3),
-        ];
+        // Non-join operators keep the same operator shape over named retained
+        // scans as over bare streaming scans; every scan stays a leaf naming
+        // its step.
+        let steps = [("big", 300_000), ("few", 3)];
         for (name, rows) in steps {
             retain_keys(&job, name, rows).await;
         }
-        let pairs = [
-            ("big", "mid"),
-            ("big", "few"),
-            ("mid", "big"),
-            ("big", "twin"),
-            ("few", "trio"),
-        ];
-        let mut queries = Vec::from(pairs.map(|(left, right)| {
-            format!(
-                "SELECT {left}.k, {right}.v FROM {left} LEFT JOIN {right} ON {left}.k = {right}.k"
-            )
-        }));
-        for kind in ["INNER", "RIGHT", "FULL", "LEFT SEMI", "LEFT ANTI"] {
-            queries.push(format!(
-                "SELECT * FROM big {kind} JOIN few ON big.k = few.k"
-            ));
-        }
-        queries.extend(
-            [
-                "SELECT big.k, few.v FROM big JOIN few ON big.k < few.k",
-                "SELECT big.k, few.v FROM big CROSS JOIN few",
-                "SELECT k FROM big WHERE k NOT IN (SELECT k FROM few)",
-                "SELECT k, row_number() OVER (PARTITION BY k % 7 ORDER BY v) AS n FROM big",
-                "SELECT k % 7 AS g, count(*) AS n FROM big GROUP BY k % 7",
-                "SELECT k, v FROM big ORDER BY v DESC LIMIT 5",
-                "SELECT k FROM big UNION ALL SELECT k FROM few",
-            ]
-            .map(String::from),
-        );
+        let queries = [
+            "SELECT k, row_number() OVER (PARTITION BY k % 7 ORDER BY v) AS n FROM big",
+            "SELECT k % 7 AS g, count(*) AS n FROM big GROUP BY k % 7",
+            "SELECT k, v FROM big ORDER BY v DESC LIMIT 5",
+            "SELECT k FROM big UNION ALL SELECT k FROM few",
+        ]
+        .map(String::from);
         let named = plans(&job, &queries).await;
         for (name, _) in steps {
             let step = job.context.deregister_table(name).unwrap().unwrap();
@@ -789,8 +844,6 @@ mod tests {
         }
         let bare = plans(&job, &queries).await;
         for ((sql, named), bare) in queries.iter().zip(named).zip(bare) {
-            // Every scan names its step, and nothing else in the plan moved,
-            // the statistics of every operator included.
             let scans = named.matches("StreamingTableExec:").count();
             assert!(scans > 0, "{sql}\n{named}");
             assert_eq!(named.matches(", step=").count(), scans, "{sql}\n{named}");
@@ -800,6 +853,329 @@ mod tests {
             });
             assert_eq!(unnamed, bare, "{sql}");
         }
+    }
+
+    /// Registers `sql`'s batches as an uncounted `StreamingTable` (`Absent` stats).
+    async fn register_uncounted(job: &Job, name: &str, sql: &str) {
+        #[derive(Debug)]
+        struct Uncounted {
+            schema: SchemaRef,
+            batches: Vec<RecordBatch>,
+        }
+        impl PartitionStream for Uncounted {
+            fn schema(&self) -> &SchemaRef {
+                &self.schema
+            }
+            fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+                Box::pin(RecordBatchStreamAdapter::new(
+                    self.schema.clone(),
+                    stream::iter(self.batches.clone().into_iter().map(Ok)),
+                ))
+            }
+        }
+        let frame = job.sql(sql).await.unwrap();
+        let schema = Arc::new(frame.schema().as_arrow().clone());
+        let batches = frame.collect().await.unwrap();
+        let partition = Arc::new(Uncounted {
+            schema: schema.clone(),
+            batches,
+        });
+        let table = StreamingTable::try_new(schema, vec![partition]).unwrap();
+        job.context.register_table(name, Arc::new(table)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_scan_publishes_inexact_row_and_byte_estimates() {
+        use datafusion::physical_plan::StatisticsContext;
+        let root = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            compute_threads: 2,
+            memory_bytes: 8 << 20,
+            max_batch_bytes: 64 << 10,
+            batch_rows: 1024,
+            scratch_bytes: 8 << 20,
+            ..Limits::default()
+        };
+        let job = Job::new(limits.clone(), root.path().join("scratch")).unwrap();
+        // Memory step with one narrow and one wide column.
+        let (storage, rows, full_bytes) = job
+            .materialize_detailed(
+                "wide_mem",
+                "SELECT value AS k, lpad(cast(value AS varchar), 200, 'x') AS body \
+                 FROM generate_series(1, 200) AS t(value)",
+            )
+            .await
+            .unwrap();
+        assert_eq!((storage, rows), (StepStorage::Memory, 200));
+
+        // Empty step.
+        let (empty_storage, empty_rows, empty_bytes) = job
+            .materialize_detailed(
+                "empty_mem",
+                "SELECT value AS k, lpad(cast(value AS varchar), 200, 'x') AS body \
+                 FROM generate_series(1, 1) AS t(value) WHERE value < 0",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (empty_storage, empty_rows, empty_bytes),
+            (StepStorage::Memory, 0, 0)
+        );
+
+        // Scratch (spilled) step under temporary pool pressure.
+        let pool = job.budget.runtime_env().memory_pool.clone();
+        let pressure = MemoryConsumer::new("pressure").register(&pool);
+        pressure
+            .try_grow(limits.memory_bytes / 2 - pool.reserved() - (32 << 10))
+            .unwrap();
+        let (scratch_storage, scratch_rows, scratch_bytes) = job
+            .materialize_detailed(
+                "spilled_step",
+                "SELECT value AS k, lpad(cast(value AS varchar), 120, 's') AS body \
+                 FROM generate_series(1, 2000) AS t(value)",
+            )
+            .await
+            .unwrap();
+        pressure.free();
+        assert_eq!(scratch_storage, StepStorage::Scratch);
+        assert_eq!(scratch_rows, 2000);
+        assert!(scratch_bytes > 0);
+
+        let stats_of = |plan: &Arc<dyn ExecutionPlan>, partition: Option<usize>| {
+            let mut args = StatisticsArgs::new();
+            if let Some(index) = partition {
+                args = args.with_partition(Some(index));
+            }
+            StatisticsContext::new().compute(plan.as_ref(), &args)
+        };
+
+        // Full memory scan: inexact rows, total bytes, and per-column byte sizes.
+        let full_plan = physical_plan(&job, "SELECT k, body FROM wide_mem").await;
+        let full_leaf = scan(&full_plan);
+        let full_stats = stats_of(full_leaf, None).unwrap();
+        assert_eq!(full_stats.num_rows, Precision::Inexact(200));
+        assert_eq!(full_stats.total_byte_size, Precision::Inexact(full_bytes));
+        assert_eq!(full_stats.column_statistics.len(), 2);
+        let k_bytes = *full_stats.column_statistics[0]
+            .byte_size
+            .get_value()
+            .expect("projected column k byte size");
+        let body_bytes = *full_stats.column_statistics[1]
+            .byte_size
+            .get_value()
+            .expect("projected column body byte size");
+        assert!(body_bytes > k_bytes * 10, "body={body_bytes}, k={k_bytes}");
+        assert_eq!(k_bytes + body_bytes, full_bytes);
+        // Partition 0 returns the same estimate; partition 1 is out of range.
+        assert_eq!(stats_of(full_leaf, Some(0)).unwrap(), full_stats);
+        assert!(stats_of(full_leaf, Some(1)).is_err());
+
+        // Projected scan only sums the projected column bytes.
+        let proj_plan = physical_plan(&job, "SELECT k FROM wide_mem").await;
+        let proj_leaf = scan(&proj_plan);
+        let proj_stats = stats_of(proj_leaf, None).unwrap();
+        assert_eq!(proj_stats.num_rows, Precision::Inexact(200));
+        assert_eq!(proj_stats.total_byte_size, Precision::Inexact(k_bytes));
+        assert_eq!(proj_stats.column_statistics.len(), 1);
+        assert_eq!(
+            proj_stats.column_statistics[0].byte_size,
+            Precision::Inexact(k_bytes)
+        );
+
+        // Fetch clamps rows and scales byte sizes proportionally.
+        let limited_leaf = full_leaf.with_fetch(Some(20)).unwrap();
+        let limited_stats = stats_of(&limited_leaf, None).unwrap();
+        assert_eq!(limited_stats.num_rows, Precision::Inexact(20));
+        let limited_bytes = *limited_stats.total_byte_size.get_value().unwrap();
+        assert!(limited_bytes > 0 && limited_bytes < full_bytes);
+        let zero_fetch = full_leaf.with_fetch(Some(0)).unwrap();
+        let zero_fetch_stats = stats_of(&zero_fetch, None).unwrap();
+        assert_eq!(zero_fetch_stats.num_rows, Precision::Inexact(0));
+        assert_eq!(zero_fetch_stats.total_byte_size, Precision::Inexact(0));
+
+        // Empty step publishes Inexact(0) rows and Inexact(0) bytes.
+        let empty_plan = physical_plan(&job, "SELECT k, body FROM empty_mem").await;
+        let empty_stats = stats_of(scan(&empty_plan), None).unwrap();
+        assert_eq!(empty_stats.num_rows, Precision::Inexact(0));
+        assert_eq!(empty_stats.total_byte_size, Precision::Inexact(0));
+
+        // Scratch step publishes its recorded inexact rows and bytes.
+        let scratch_plan = physical_plan(&job, "SELECT k, body FROM spilled_step").await;
+        let scratch_stats = stats_of(scan(&scratch_plan), None).unwrap();
+        assert_eq!(scratch_stats.num_rows, Precision::Inexact(2000));
+        assert_eq!(
+            scratch_stats.total_byte_size,
+            Precision::Inexact(scratch_bytes)
+        );
+
+        // Exact aggregate queries are never folded from inexact estimates.
+        let count_batches = job
+            .sql("SELECT count(*) FROM wide_mem")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            count_batches[0]
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0),
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn join_selection_builds_on_smaller_retained_step_by_rows_and_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let job = job(&root);
+        // Both big (~9.6 MiB) and mid (~4.8 MiB) exceed DataFusion's 4 MiB
+        // single-partition threshold, so the swap stays Partitioned.
+        retain_keys(&job, "big", 600_000).await;
+        retain_keys(&job, "mid", 300_000).await;
+        retain_keys(&job, "few", 3).await;
+
+        // Partitioned swap: big (~9.6 MiB) LEFT JOIN mid (~4.8 MiB) builds on mid.
+        let plan_mid = physical_plan(
+            &job,
+            "SELECT big.k, big.v, mid.v FROM big LEFT JOIN mid ON big.k = mid.k",
+        )
+        .await;
+        let joins_mid = summarize_joins(&plan_mid);
+        assert_eq!(joins_mid.len(), 1);
+        assert_eq!(joins_mid[0].build_step.as_deref(), Some("mid"));
+        assert_eq!(joins_mid[0].partition_mode, "Partitioned");
+
+        // CollectLeft swap: big LEFT JOIN few builds on few in CollectLeft.
+        let plan_few = physical_plan(
+            &job,
+            "SELECT big.k, few.v FROM big LEFT JOIN few ON big.k = few.k",
+        )
+        .await;
+        let joins_few = summarize_joins(&plan_few);
+        assert_eq!(joins_few.len(), 1);
+        assert_eq!(joins_few[0].build_step.as_deref(), Some("few"));
+        assert_eq!(joins_few[0].partition_mode, "CollectLeft");
+
+        // Byte-size dominance: wide (2 rows, ~128 KiB) LEFT JOIN narrow (64 rows, ~1 KiB)
+        // builds on narrow even though narrow has 32x more rows.
+        job.materialize(
+            "wide_small",
+            "SELECT value AS k, repeat('w', 65536) AS body FROM generate_series(1, 2) AS t(value)",
+        )
+        .await
+        .unwrap();
+        retain_keys(&job, "narrow_many", 64).await;
+        let plan_bytes = physical_plan(
+            &job,
+            "SELECT wide_small.k, wide_small.body, narrow_many.v \
+             FROM wide_small LEFT JOIN narrow_many ON wide_small.k = narrow_many.k",
+        )
+        .await;
+        let joins_bytes = summarize_joins(&plan_bytes);
+        assert_eq!(joins_bytes.len(), 1);
+        assert_eq!(joins_bytes[0].build_step.as_deref(), Some("narrow_many"));
+        assert_eq!(joins_bytes[0].partition_mode, "CollectLeft");
+        assert_eq!(
+            job.sql(
+                "SELECT wide_small.k, narrow_many.v \
+                 FROM wide_small LEFT JOIN narrow_many ON wide_small.k = narrow_many.k"
+            )
+            .await
+            .unwrap()
+            .count()
+            .await
+            .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn join_selection_handles_empty_uncounted_and_filtered_wide_regressions() {
+        let root = tempfile::tempdir().unwrap();
+        let job = job(&root);
+        // Wide step: 15,000 rows (< 131,072 row threshold) x ~2 KiB/row (~30 MiB >> 4 MiB).
+        let (storage, rows, wide_bytes) = job
+            .materialize_detailed(
+                "wide",
+                "SELECT value AS k, \
+                 lpad(cast(value AS varchar), 400, 'a') AS c1, \
+                 lpad(cast(value AS varchar), 400, 'b') AS c2, \
+                 lpad(cast(value AS varchar), 400, 'c') AS c3, \
+                 lpad(cast(value AS varchar), 400, 'd') AS c4, \
+                 lpad(cast(value AS varchar), 400, 'e') AS c5 \
+                 FROM generate_series(1, 15000) AS t(value)",
+            )
+            .await
+            .unwrap();
+        assert_eq!((storage, rows), (StepStorage::Memory, 15_000));
+        assert!(wide_bytes > 25 << 20, "wide_bytes={wide_bytes}");
+
+        // 1. Empty (0-row) step joined against wide step collects empty, never wide.
+        job.materialize(
+            "empty_step",
+            "SELECT value AS k FROM generate_series(1, 1) AS t(value) WHERE value < 0",
+        )
+        .await
+        .unwrap();
+        for sql in [
+            "SELECT wide.k, wide.c1 FROM wide LEFT JOIN empty_step ON wide.k = empty_step.k",
+            "SELECT empty_step.k, wide.c1 FROM empty_step LEFT JOIN wide ON empty_step.k = wide.k",
+        ] {
+            let plan = physical_plan(&job, sql).await;
+            let joins = summarize_joins(&plan);
+            assert_eq!(joins.len(), 1, "{sql}");
+            assert_eq!(joins[0].build_step.as_deref(), Some("empty_step"), "{sql}");
+            assert_eq!(joins[0].partition_mode, "CollectLeft", "{sql}");
+        }
+
+        // 2. Uncounted streaming input (like json_lines) joined against wide step
+        // (> 4 MiB, < 131,072 rows) must NOT swap wide onto CollectLeft build side.
+        register_uncounted(
+            &job,
+            "uncounted",
+            "SELECT value AS k FROM generate_series(1, 50) AS t(value)",
+        )
+        .await;
+        let plan_uncounted_wide = physical_plan(
+            &job,
+            "SELECT uncounted.k, wide.c1, wide.c2, wide.c3, wide.c4, wide.c5 \
+             FROM uncounted LEFT JOIN wide ON uncounted.k = wide.k",
+        )
+        .await;
+        let joins_uw = summarize_joins(&plan_uncounted_wide);
+        assert_eq!(joins_uw.len(), 1);
+        assert_ne!(joins_uw[0].build_step.as_deref(), Some("wide"));
+        assert_eq!(joins_uw[0].partition_mode, "Partitioned");
+
+        // Contrast: uncounted joined against a tiny retained step (< 4 MiB) collects tiny.
+        retain_keys(&job, "tiny", 10).await;
+        let plan_uncounted_tiny = physical_plan(
+            &job,
+            "SELECT uncounted.k, tiny.v FROM uncounted LEFT JOIN tiny ON uncounted.k = tiny.k",
+        )
+        .await;
+        let joins_ut = summarize_joins(&plan_uncounted_tiny);
+        assert_eq!(joins_ut.len(), 1);
+        assert_eq!(joins_ut[0].build_step.as_deref(), Some("tiny"));
+        assert_eq!(joins_ut[0].partition_mode, "CollectLeft");
+
+        // 3. Filtered wide step (default FilterExec 0.2 selectivity -> ~3,000 est. rows, ~6 MiB)
+        // joined against a narrow key step with 100x MORE rows (300,000 rows, ~4.8 MiB > 4 MiB):
+        // JoinSelection compares total_byte_size first and builds on narrow keys in Partitioned
+        // mode, rather than building on the filtered wide step.
+        retain_keys(&job, "narrow_keys", 300_000).await;
+        let plan_filtered = physical_plan(
+            &job,
+            "SELECT w.k, w.c1, w.c2, w.c3, w.c4, w.c5, narrow_keys.v \
+             FROM (SELECT * FROM wide WHERE k % 2 = 0) AS w \
+             LEFT JOIN narrow_keys ON w.k = narrow_keys.k",
+        )
+        .await;
+        let joins_filtered = summarize_joins(&plan_filtered);
+        assert_eq!(joins_filtered.len(), 1);
+        assert_eq!(joins_filtered[0].build_step.as_deref(), Some("narrow_keys"));
+        assert_eq!(joins_filtered[0].partition_mode, "Partitioned");
     }
 
     #[tokio::test]
