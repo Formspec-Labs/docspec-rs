@@ -43,6 +43,18 @@ ordering fields. Encoding selectors name exact Parquet leaf paths; profiles
 choose whole-file, ranged or key-lookup layout. Local output and scratch must
 share a filesystem for create-only linking.
 
+Parquet inputs (`JobInput::Parquet`) and retained/spilled steps preserve valid
+scalar and nested `PARQUET:field_id` metadata; `UNION` branches retain only
+tags agreed across tagged inputs without inventing conflicting IDs. For the
+same immutable inputs, SQL and `ExportSettings`, host `Limits` (`memory_bytes`,
+`compute_threads`, `batch_rows`, `max_batch_bytes`, `scratch_bytes`,
+`max_metadata_bytes`) are execution-capacity bounds only: because exports sort
+by unique keys, coalesce portable write batches to `row_group_rows.min(1024)`
+and disable budget-triggered early row-group flushes, varying host limits
+(including memory-resident vs spilled steps) cannot alter exported Parquet
+bytes or release hashes—tighter limits either emit the identical file or refuse
+with a capacity error before publication.
+
 The result contains file hashes, sizes and row counts. Named `queries` return
 engine-serialized JSON arrays within the metadata allowance, suitable for
 manifest counts. Their retained memory remains admitted until the result drops.

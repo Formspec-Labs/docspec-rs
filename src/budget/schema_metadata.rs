@@ -141,9 +141,9 @@ impl Reconcile {
         // Derive the schema with the native constructor, then keep only the
         // tags every input agrees on.
         let union = if union.inputs.len() > 1 && self.coerced {
-            agreed_tags(Union::try_new(union.inputs)?)?
+            agreed_tags(Union::try_new(union.inputs)?, true)?
         } else if union.inputs.len() > 1 {
-            agreed_tags(union)?
+            agreed_tags(union, false)?
         } else {
             union
         };
@@ -166,29 +166,252 @@ impl Reconcile {
 /// Keeps the schema and field tags that every tagged input states with the
 /// same value, as DataFusion 55 did. DataFusion 56 merges them instead, so on
 /// disagreement the last input wins and every output row would claim it.
-fn agreed_tags(union: Union) -> Result<Union> {
-    let inputs: Vec<&DFSchemaRef> = union.inputs.iter().map(|input| input.schema()).collect();
+/// Nested `Struct`, list, and `Map` fields reconcile recursively so conflicting
+/// child tags such as `PARQUET:field_id` are dropped rather than invented,
+/// including when `TypeCoercion` has already cast a branch to the first
+/// branch's nested field metadata.
+fn agreed_tags(union: Union, coerced: bool) -> Result<Union> {
     let width = union.schema.fields().len();
-    if inputs.iter().any(|schema| schema.fields().len() != width) {
+    if union
+        .inputs
+        .iter()
+        .any(|input| input.schema().fields().len() != width)
+    {
         return Ok(union);
     }
-    let fields = union
+    let source_fields: Vec<Vec<Field>> = union
+        .inputs
+        .iter()
+        .map(|input| {
+            (0..width)
+                .map(|index| union_input_source_field(input, index))
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let fields: Vec<_> = union
         .schema
         .iter()
         .enumerate()
         .map(|(index, (qualifier, field))| {
-            let tags = intersect(inputs.iter().map(|schema| schema.field(index).metadata()));
+            let col_inputs: Vec<&Field> =
+                source_fields.iter().map(|fields| &fields[index]).collect();
             (
                 qualifier.cloned(),
-                Arc::new(field.as_ref().clone().with_metadata(tags)),
+                Arc::new(agreed_field(field.as_ref(), &col_inputs)),
             )
         })
         .collect();
-    let tags = intersect(inputs.iter().map(|schema| schema.metadata()));
-    Ok(Union {
-        inputs: union.inputs,
-        schema: Arc::new(DFSchema::new_with_metadata(fields, tags)?),
-    })
+    let tags = intersect(union.inputs.iter().map(|input| input.schema().metadata()));
+    let schema = Arc::new(DFSchema::new_with_metadata(fields, tags)?);
+    let inputs = if coerced {
+        union
+            .inputs
+            .into_iter()
+            .map(|input| align_union_input_nested_types(input, &schema))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        union.inputs
+    };
+    Ok(Union { inputs, schema })
+}
+
+/// Recovers the pre-cast source field for column `index` of a `Union` input so
+/// `TypeCoercion`-inserted `CAST`s cannot mask conflicting nested field tags.
+fn union_input_source_field(plan: &LogicalPlan, index: usize) -> Result<Field> {
+    use datafusion::logical_expr::{ExprSchemable, expr::Alias};
+    if let LogicalPlan::Projection(proj) = plan
+        && let Some(expr) = proj.expr.get(index)
+    {
+        let inner = match expr {
+            Expr::Alias(Alias { expr, .. }) => expr.as_ref(),
+            other => other,
+        };
+        if let Expr::Cast(cast) = inner {
+            let (_, source_field) = cast.expr.to_field(proj.input.schema())?;
+            return Ok(source_field.as_ref().clone());
+        }
+    }
+    Ok(plan.schema().field(index).as_ref().clone())
+}
+
+/// Aligns a `Union` branch's nested `DataType` field metadata to `target` when
+/// recursive reconciliation dropped or preserved nested tags, leaving branches
+/// whose `DataType`s already match untouched.
+fn align_union_input_nested_types(
+    input: Arc<LogicalPlan>,
+    target: &DFSchemaRef,
+) -> Result<Arc<LogicalPlan>> {
+    use datafusion::logical_expr::{
+        expr::{Alias, Cast},
+        logical_plan::Projection,
+    };
+    let needs_align = input
+        .schema()
+        .fields()
+        .iter()
+        .zip(target.fields().iter())
+        .any(|(actual, expected)| actual.data_type() != expected.data_type());
+    if !needs_align {
+        return Ok(input);
+    }
+    let rewritten = match input.as_ref() {
+        LogicalPlan::Projection(proj) => {
+            let new_exprs = proj
+                .expr
+                .iter()
+                .enumerate()
+                .map(|(idx, expr)| {
+                    let actual_field = proj.schema.field(idx);
+                    let target_dt = target.field(idx).data_type();
+                    if actual_field.data_type() == target_dt {
+                        return expr.clone();
+                    }
+                    let cast_field = Arc::new(
+                        actual_field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(target_dt.clone()),
+                    );
+                    match expr {
+                        Expr::Alias(Alias {
+                            expr: inner,
+                            relation,
+                            name,
+                            metadata,
+                        }) => {
+                            let cast_inner = match inner.as_ref() {
+                                Expr::Cast(cast) => {
+                                    Expr::Cast(Cast::new_from_field(cast.expr.clone(), cast_field))
+                                }
+                                _ => Expr::Cast(Cast::new_from_field(inner.clone(), cast_field)),
+                            };
+                            Expr::Alias(Alias {
+                                expr: Box::new(cast_inner),
+                                relation: relation.clone(),
+                                name: name.clone(),
+                                metadata: metadata.clone(),
+                            })
+                        }
+                        Expr::Cast(cast) => {
+                            Expr::Cast(Cast::new_from_field(cast.expr.clone(), cast_field))
+                        }
+                        other => {
+                            Expr::Cast(Cast::new_from_field(Box::new(other.clone()), cast_field))
+                                .alias(actual_field.name())
+                        }
+                    }
+                })
+                .collect();
+            LogicalPlan::Projection(Projection::try_new(new_exprs, proj.input.clone())?)
+        }
+        _ => {
+            let new_exprs = input
+                .schema()
+                .iter()
+                .enumerate()
+                .map(|(idx, (qualifier, actual_field))| {
+                    let col = Expr::Column(datafusion::common::Column::new(
+                        qualifier.cloned(),
+                        actual_field.name(),
+                    ));
+                    let target_dt = target.field(idx).data_type();
+                    if actual_field.data_type() == target_dt {
+                        col
+                    } else {
+                        let cast_field = Arc::new(
+                            actual_field
+                                .as_ref()
+                                .clone()
+                                .with_data_type(target_dt.clone()),
+                        );
+                        Expr::Cast(Cast::new_from_field(Box::new(col), cast_field))
+                            .alias(actual_field.name())
+                    }
+                })
+                .collect();
+            LogicalPlan::Projection(Projection::try_new(new_exprs, input)?)
+        }
+    };
+    Ok(Arc::new(rewritten))
+}
+
+/// Reconciles `target`'s own metadata and any nested child field metadata
+/// across the corresponding `inputs`.
+fn agreed_field(target: &Field, inputs: &[&Field]) -> Field {
+    let tags = intersect(inputs.iter().map(|field| field.metadata()));
+    let input_types: Vec<&DataType> = inputs.iter().map(|field| field.data_type()).collect();
+    let data_type = agreed_data_type(target.data_type(), &input_types);
+    target.clone().with_data_type(data_type).with_metadata(tags)
+}
+
+fn agreed_data_type(target: &DataType, inputs: &[&DataType]) -> DataType {
+    match target {
+        DataType::Struct(target_fields) => {
+            let matching_structs: Vec<&arrow::datatypes::Fields> = inputs
+                .iter()
+                .filter_map(|ty| match ty {
+                    DataType::Struct(fields) if fields.len() == target_fields.len() => Some(fields),
+                    _ => None,
+                })
+                .collect();
+            let fields = target_fields
+                .iter()
+                .enumerate()
+                .map(|(idx, child)| {
+                    let child_inputs: Vec<&Field> = matching_structs
+                        .iter()
+                        .map(|fields| fields[idx].as_ref())
+                        .collect();
+                    Arc::new(agreed_field(child.as_ref(), &child_inputs))
+                })
+                .collect();
+            DataType::Struct(fields)
+        }
+        DataType::List(target_item) => {
+            DataType::List(Arc::new(agreed_list_item(target_item, inputs)))
+        }
+        DataType::LargeList(target_item) => {
+            DataType::LargeList(Arc::new(agreed_list_item(target_item, inputs)))
+        }
+        DataType::ListView(target_item) => {
+            DataType::ListView(Arc::new(agreed_list_item(target_item, inputs)))
+        }
+        DataType::LargeListView(target_item) => {
+            DataType::LargeListView(Arc::new(agreed_list_item(target_item, inputs)))
+        }
+        DataType::FixedSizeList(target_item, size) => {
+            DataType::FixedSizeList(Arc::new(agreed_list_item(target_item, inputs)), *size)
+        }
+        DataType::Map(target_entries, keys_sorted) => {
+            let entry_inputs: Vec<&Field> = inputs
+                .iter()
+                .filter_map(|ty| match ty {
+                    DataType::Map(entries, _) => Some(entries.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            DataType::Map(
+                Arc::new(agreed_field(target_entries.as_ref(), &entry_inputs)),
+                *keys_sorted,
+            )
+        }
+        _ => target.clone(),
+    }
+}
+
+fn agreed_list_item(target_item: &Field, inputs: &[&DataType]) -> Field {
+    let item_inputs: Vec<&Field> = inputs
+        .iter()
+        .filter_map(|ty| match ty {
+            DataType::List(item)
+            | DataType::LargeList(item)
+            | DataType::ListView(item)
+            | DataType::LargeListView(item)
+            | DataType::FixedSizeList(item, _) => Some(item.as_ref()),
+            _ => None,
+        })
+        .collect();
+    agreed_field(target_item, &item_inputs)
 }
 
 /// Tags present with equal values in every non-empty map. Untagged inputs,
@@ -918,5 +1141,103 @@ mod tests {
         ]));
         let input2 = MemorySourceConfig::try_new_exec(&[vec![]], original, None).unwrap();
         assert!(MetadataExec::new(input2, wrong_name).is_err());
+    }
+
+    #[tokio::test]
+    async fn union_reconciles_nested_struct_and_list_field_ids_recursively() {
+        use arrow::array::{Float64Array, ListArray, StringArray, StructArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::Fields;
+
+        let make_branch = |lat_id: Option<&str>, lon_id: Option<&str>, item_id: Option<&str>| {
+            let mut lat = Field::new("lat", DataType::Float64, false);
+            if let Some(id) = lat_id {
+                lat = lat.with_metadata(HashMap::from([("PARQUET:field_id".into(), id.into())]));
+            }
+            let mut lon = Field::new("lon", DataType::Float64, false);
+            if let Some(id) = lon_id {
+                lon = lon.with_metadata(HashMap::from([("PARQUET:field_id".into(), id.into())]));
+            }
+            let struct_fields = Fields::from(vec![lat, lon]);
+            let mut item = Field::new("element", DataType::Utf8, false);
+            if let Some(id) = item_id {
+                item = item.with_metadata(HashMap::from([("PARQUET:field_id".into(), id.into())]));
+            }
+            let item = Arc::new(item);
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("loc", DataType::Struct(struct_fields.clone()), true)
+                    .with_metadata(HashMap::from([("PARQUET:field_id".into(), "3".into())])),
+                Field::new("tags", DataType::List(item.clone()), true)
+                    .with_metadata(HashMap::from([("PARQUET:field_id".into(), "6".into())])),
+            ]));
+            let loc = Arc::new(StructArray::new(
+                struct_fields,
+                vec![
+                    Arc::new(Float64Array::from(vec![1.0])) as ArrayRef,
+                    Arc::new(Float64Array::from(vec![2.0])) as ArrayRef,
+                ],
+                None,
+            )) as ArrayRef;
+            let tags = Arc::new(ListArray::new(
+                item,
+                OffsetBuffer::from_lengths([1]),
+                Arc::new(StringArray::from(vec!["tag"])),
+                None,
+            )) as ArrayRef;
+            RecordBatch::try_new(schema, vec![loc, tags]).unwrap()
+        };
+
+        // Branch 1: lat=4, lon=5, tags.element=7
+        // Branch 2: lat=4 (agrees), lon=50 (conflicts!), tags.element=untagged (missing)
+        let context = crate::budget::Budget::new(crate::budget::Limits::default())
+            .unwrap()
+            .context();
+        context
+            .register_batch("left_nested", make_branch(Some("4"), Some("5"), Some("7")))
+            .unwrap();
+        context
+            .register_batch("right_nested", make_branch(Some("4"), Some("50"), None))
+            .unwrap();
+
+        let frame = context
+            .sql("SELECT loc, tags FROM left_nested UNION ALL SELECT loc, tags FROM right_nested")
+            .await
+            .unwrap();
+        let declared = frame
+            .clone()
+            .into_optimized_plan()
+            .unwrap()
+            .schema()
+            .inner()
+            .clone();
+
+        let DataType::Struct(loc_fields) = declared.field(0).data_type() else {
+            panic!("expected struct");
+        };
+        assert_eq!(
+            loc_fields[0].metadata().get("PARQUET:field_id"),
+            Some(&"4".to_owned()),
+            "agreeing nested field_id must be preserved"
+        );
+        assert_eq!(
+            loc_fields[1].metadata().get("PARQUET:field_id"),
+            None,
+            "conflicting nested field_id must be dropped without inventing an id"
+        );
+
+        let DataType::List(tag_item) = declared.field(1).data_type() else {
+            panic!("expected list");
+        };
+        assert_eq!(
+            tag_item.metadata().get("PARQUET:field_id"),
+            Some(&"7".to_owned()),
+            "untagged branch must not strip valid nested field_id from tagged branch"
+        );
+
+        let batches = frame.collect().await.unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        for batch in batches {
+            assert_eq!(batch.schema(), declared);
+        }
     }
 }
