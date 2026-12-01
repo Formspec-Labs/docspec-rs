@@ -418,9 +418,9 @@ mod tests {
     async fn parents_plan_alike_over_an_admitted_and_a_bare_parquet_input() {
         // Declining partitioning must not take it from a parent that wants it:
         // a filter, an aggregate and a join get their repartition above the
-        // wrapper, as over the bare scan. A file is admitted when registered;
-        // a directory is not (`Job::register_parquet`), so the same rows give
-        // both forms.
+        // wrapper, as over the bare scan. Both file and directory inputs are
+        // admitted by `Job::register_parquet`, so register `bare` directly in
+        // the underlying session context to compare against an unwrapped scan.
         let root = tempfile::tempdir().unwrap();
         let job = bounded_job(&root);
         let folder = root.path().join("folder");
@@ -428,7 +428,15 @@ mod tests {
         let path = folder.join("part.parquet");
         write_input(&path);
         job.register_parquet("admitted", &path).await.unwrap();
-        job.register_parquet("bare", &folder).await.unwrap();
+        job.register_parquet("admitted_dir", &folder).await.unwrap();
+        job.context
+            .register_parquet(
+                "bare",
+                path.to_string_lossy().as_ref(),
+                datafusion::prelude::ParquetReadOptions::default().skip_metadata(false),
+            )
+            .await
+            .unwrap();
         for statement in [
             "SELECT id FROM {t} WHERE id % 3 = 0",
             "SELECT text, count(*) AS n FROM {t} GROUP BY text",
@@ -437,12 +445,20 @@ mod tests {
             "SELECT id, text FROM {t} ORDER BY id DESC LIMIT 5",
         ] {
             let admitted = plan_of(&job, &statement.replace("{t}", "admitted")).await;
+            let admitted_dir = plan_of(&job, &statement.replace("{t}", "admitted_dir")).await;
             let bare = plan_of(&job, &statement.replace("{t}", "bare")).await;
             assert_eq!(
                 operators_beside_admission(&admitted),
                 operators_beside_admission(&bare),
                 "{statement}\nadmitted:\n{}\nbare:\n{}",
                 displayable(admitted.as_ref()).indent(true),
+                displayable(bare.as_ref()).indent(true)
+            );
+            assert_eq!(
+                operators_beside_admission(&admitted_dir),
+                operators_beside_admission(&bare),
+                "{statement}\nadmitted_dir:\n{}\nbare:\n{}",
+                displayable(admitted_dir.as_ref()).indent(true),
                 displayable(bare.as_ref()).indent(true)
             );
         }

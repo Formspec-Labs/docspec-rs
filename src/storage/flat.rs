@@ -128,6 +128,153 @@ pub(crate) async fn admit_spill_footer(
     admit_footer(Budget::scratch_path(file)?, budget, None).await
 }
 
+/// Admits every non-empty `.parquet` file under `dir` before native listing and schema inference.
+///
+/// Matches DataFusion's default `ListingTableUrl` subdirectory rule: descends only into
+/// Hive-partitioned subdirectories whose directory name contains `'='`, ignoring non-Hive
+/// subdirectories. Each file's footer and declared page-index ranges are validated against
+/// `max_metadata_bytes` before DataFusion decodes them, and the returned permit
+/// reserves the largest concurrent metadata load bounded by
+/// `compute_threads.min(32)`. Returns `None` when `dir` contains no non-empty
+/// `.parquet` files so callers preserve their existing `missing_input` refusal.
+///
+/// # Errors
+/// Refuses with `metadata_capacity` when the file inventory, any footer, or
+/// any page-index range exceeds `max_metadata_bytes`, and with `capacity` when
+/// the shared budget cannot hold the concurrent metadata charge.
+pub(crate) async fn admit_parquet_directory_footers(
+    dir: &std::path::Path,
+    budget: &Budget,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(current) = stack.pop() {
+        let mut entries = tokio::fs::read_dir(&current).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            let file_type = entry.file_type().await?;
+            if file_type.is_dir() {
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains('='))
+                {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let is_parquet = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".parquet"));
+            if !is_parquet {
+                continue;
+            }
+            let metadata = tokio::fs::metadata(&path).await?;
+            if !metadata.is_file() || metadata.len() == 0 {
+                continue;
+            }
+            files.push(path);
+            if files.len().saturating_mul(256) > budget.limits.max_metadata_bytes {
+                return Err(Error::refusal(
+                    "metadata_capacity",
+                    "Parquet directory file inventory exceeds metadata allowance",
+                ));
+            }
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    files.sort();
+    let allowance = Some(budget.limits.max_metadata_bytes);
+    let mut charges = Vec::with_capacity(files.len());
+    for file in &files {
+        let mut reader = tokio::fs::File::open(file).await?;
+        let bytes = reader.metadata().await?.len();
+        let (footer_len, footer_start) = footer_bounds(&mut reader, bytes, allowance).await?;
+        let transport = usize::try_from(bytes.min(2 << 20)).map_err(|_| capacity())?;
+        let footer_charge = footer_len
+            .checked_mul(16)
+            .and_then(|size| size.checked_add(transport))
+            .ok_or_else(capacity)?;
+        let _decode = budget.reserve_or_evict_metadata(footer_charge)?;
+        let encoded = reader
+            .get_bytes(footer_start..bytes - 8)
+            .await
+            .map_err(|_| invalid())?;
+        if encoded.len() != footer_len {
+            return Err(invalid());
+        }
+        let metadata = ParquetMetaDataReader::decode_metadata(&encoded).map_err(|_| invalid())?;
+        drop(encoded);
+        let bounds = page_index_bounds(&metadata, footer_len, footer_start, allowance)?;
+        let total = footer_charge
+            .checked_add(bounds.charge()?)
+            .ok_or_else(capacity)?;
+        charges.push(total);
+    }
+    charges.sort_unstable_by(|left, right| right.cmp(left));
+    let concurrent = budget.limits.compute_threads.clamp(1, 32);
+    let mut reserved_bytes = 0usize;
+    for charge in charges.into_iter().take(concurrent) {
+        reserved_bytes = reserved_bytes.checked_add(charge).ok_or_else(capacity)?;
+    }
+    let permit = budget.reserve_or_evict_metadata(reserved_bytes)?;
+    Ok(Some(permit))
+}
+
+/// Validated Parquet page-index byte bounds for one file.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PageIndexBounds {
+    pub(crate) span: usize,
+    pub(crate) decoded_bytes: usize,
+}
+impl PageIndexBounds {
+    /// Conservative native/Arrow page-index charge matching `admit_footer`.
+    pub(crate) fn charge(self) -> Result<usize> {
+        self.decoded_bytes
+            .checked_mul(16)
+            .and_then(|bytes| bytes.checked_add(self.span.checked_mul(2)?))
+            .ok_or_else(capacity)
+    }
+
+    /// Temporary decode headroom while fetching and parsing page indexes.
+    pub(crate) fn decode_headroom(self) -> Result<usize> {
+        self.decoded_bytes
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(self.span))
+            .ok_or_else(capacity)
+    }
+}
+
+/// Validates a Parquet file's declared page-index ranges against `allowance`.
+///
+/// # Errors
+/// Refuses malformed ranges with `export_read` and oversized ranges with
+/// `metadata_capacity`.
+pub(crate) fn page_index_bounds(
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    footer_len: usize,
+    footer_start: u64,
+    allowance: Option<usize>,
+) -> Result<PageIndexBounds> {
+    let mut indexes = IndexRanges::default();
+    for column in metadata
+        .row_groups()
+        .iter()
+        .flat_map(|group| group.columns())
+    {
+        for (offset, length) in [
+            (column.column_index_offset(), column.column_index_length()),
+            (column.offset_index_offset(), column.offset_index_length()),
+        ] {
+            indexes.add(offset, length, footer_start)?;
+        }
+    }
+    indexes.bounds(footer_len, allowance)
+}
+
 /// Charges a footer and its index ranges, judging them by `allowance` if one is given.
 async fn admit_footer(
     path: &std::path::Path,
@@ -144,7 +291,7 @@ async fn admit_footer(
     // existing transport ceiling without reserving it for a tiny file; decoded
     // footer and validated enclosing-index allowances remain separate.
     let transport = usize::try_from(bytes.min(2 << 20)).map_err(|_| capacity())?;
-    let mut memory = budget.reserve(
+    let mut memory = budget.reserve_or_evict_metadata(
         footer_len
             .checked_mul(16)
             .and_then(|size| size.checked_add(transport))
@@ -158,25 +305,13 @@ async fn admit_footer(
         return Err(invalid());
     }
     let metadata = ParquetMetaDataReader::decode_metadata(&encoded).map_err(|_| invalid())?;
-    let mut indexes = IndexRanges::default();
-    for column in metadata
-        .row_groups()
-        .iter()
-        .flat_map(|group| group.columns())
-    {
-        for (offset, length) in [
-            (column.column_index_offset(), column.column_index_length()),
-            (column.offset_index_offset(), column.offset_index_length()),
-        ] {
-            indexes.add(offset, length, footer_start)?;
-        }
-    }
-    let index_charge = indexes.charge(footer_len, allowance)?;
+    let index_charge =
+        page_index_bounds(&metadata, footer_len, footer_start, allowance)?.charge()?;
     // Provider/plan ownership retains this allowance through native readers,
     // including bare metadata Arcs that may outlive a cache entry. Sixteen is
     // the same conservative native/Arrow decode estimate as footer admission;
     // it is not a whole-process RSS claim. Cache residency is charged separately.
-    memory.merge(budget.reserve(index_charge)?);
+    memory.merge(budget.reserve_or_evict_metadata(index_charge)?);
     Ok(memory)
 }
 
@@ -199,7 +334,7 @@ impl IndexRanges {
         }
         Ok(())
     }
-    fn charge(&self, footer_bytes: usize, allowance: Option<usize>) -> Result<usize> {
+    fn bounds(&self, footer_bytes: usize, allowance: Option<usize>) -> Result<PageIndexBounds> {
         // Parquet 58.4 fetches one enclosing page-index range, including gaps.
         let span = usize::try_from(self.end.saturating_sub(self.first.unwrap_or(self.end)))
             .map_err(|_| capacity())?;
@@ -213,10 +348,14 @@ impl IndexRanges {
                 "Parquet footer and enclosing page-index range exceed metadata allowance",
             ));
         }
-        self.decoded_bytes
-            .checked_mul(16)
-            .and_then(|bytes| bytes.checked_add(span.checked_mul(2)?))
-            .ok_or_else(capacity)
+        Ok(PageIndexBounds {
+            span,
+            decoded_bytes: self.decoded_bytes,
+        })
+    }
+    #[cfg(test)]
+    fn charge(&self, footer_bytes: usize, allowance: Option<usize>) -> Result<usize> {
+        self.bounds(footer_bytes, allowance)?.charge()
     }
 }
 
@@ -446,5 +585,93 @@ mod tests {
         drop(first);
         drop(stream);
         let _all = budget.reserve(budget.limits.memory_bytes / 2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_admission_ignores_non_hive_subdirs_and_admits_hive_partitions() {
+        use crate::job::Job;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let write_file = |path: &std::path::Path, rows: i64, page_rows: Option<usize>| {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let props = page_rows.map(|page_rows| {
+                WriterProperties::builder()
+                    .set_statistics_enabled(EnabledStatistics::Page)
+                    .set_data_page_row_count_limit(page_rows)
+                    .set_write_batch_size(page_rows)
+                    .build()
+            });
+            let mut writer =
+                ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema.clone(), props)
+                    .unwrap();
+            writer
+                .write(
+                    &RecordBatch::try_new(
+                        schema,
+                        vec![Arc::new(Int64Array::from_iter_values(0..rows))],
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            writer.close().unwrap();
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("dataset");
+        let ignored_dir = data_dir.join("notes");
+        let hive_dir = data_dir.join("part=1");
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+        std::fs::create_dir_all(&hive_dir).unwrap();
+
+        // Valid Hive partition file + corrupt/oversized files inside a non-Hive subdir.
+        write_file(&hive_dir.join("valid.parquet"), 4, None);
+        std::fs::write(ignored_dir.join("corrupt.parquet"), b"not parquet bytes").unwrap();
+        write_file(&ignored_dir.join("oversized.parquet"), 4096, Some(1));
+
+        let limits = Limits {
+            memory_bytes: 128 << 20,
+            scratch_bytes: 8 << 20,
+            max_metadata_bytes: 4096,
+            batch_rows: 32,
+            max_batch_bytes: 128 << 10,
+            compute_threads: 2,
+        };
+        let budget = Budget::in_workspace(limits.clone(), &root.path().join("scratch1")).unwrap();
+        let job = Job::from_budget(budget).unwrap();
+        job.register_parquet("dataset", &data_dir).await.unwrap();
+        let batches = job
+            .sql("SELECT id FROM dataset ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            4,
+            "non-Hive subdirectory files must be ignored while Hive part=1/ files are read"
+        );
+
+        // Now place an oversized file inside a Hive subdirectory (`part=2/`) and verify
+        // directory admission refuses it with `metadata_capacity` before decode.
+        let hive_bad_dir = data_dir.join("part=2");
+        std::fs::create_dir_all(&hive_bad_dir).unwrap();
+        write_file(&hive_bad_dir.join("oversized.parquet"), 4096, Some(1));
+        let budget2 = Budget::in_workspace(limits, &root.path().join("scratch2")).unwrap();
+        let job2 = Job::from_budget(budget2.clone()).unwrap();
+        let error = job2
+            .register_parquet("dataset", &data_dir)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "metadata_capacity", "{error}");
+        assert_eq!(
+            budget2
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache()
+                .len(),
+            0,
+            "oversized Hive partition file must be refused before native schema inference"
+        );
     }
 }

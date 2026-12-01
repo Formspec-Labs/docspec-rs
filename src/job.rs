@@ -233,6 +233,11 @@ impl Job {
                     .await
                     .map_err(|error| unreadable_parquet(name, path, error))?,
             ))
+        } else if path.is_dir() {
+            crate::storage::admit_parquet_directory_footers(path, &self.budget)
+                .await
+                .map_err(|error| unreadable_parquet(name, path, error))?
+                .map(Arc::new)
         } else {
             None
         };

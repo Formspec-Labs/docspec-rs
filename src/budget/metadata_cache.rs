@@ -22,6 +22,14 @@ pub(super) struct AdmittedMetadataCache {
     bytes: Arc<Semaphore>,
     shared_available_min: Arc<AtomicUsize>,
 }
+impl std::fmt::Debug for AdmittedMetadataCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmittedMetadataCache")
+            .field("len", &self.inner.len())
+            .field("limit", &self.inner.cache_limit())
+            .finish()
+    }
+}
 impl AdmittedMetadataCache {
     pub(super) fn new(
         limit: usize,
@@ -33,6 +41,32 @@ impl AdmittedMetadataCache {
             bytes,
             shared_available_min,
         }
+    }
+
+    /// Inserts `value` backed by an already-reserved `permit` without a duplicate charge.
+    ///
+    /// Transfers `permit` directly into the cache's [`HeldMetadata`] so caching never
+    /// requires `2 * steady_bytes` of concurrent headroom. If the cache declines or evicts
+    /// the entry (for example because `key + value` exceeds `cache_limit`), the returned
+    /// handle still keeps `permit` alive until dropped.
+    pub(super) fn put_with_permit(
+        &self,
+        key: &Path,
+        value: CachedFileMetadataEntry,
+        permit: OwnedSemaphorePermit,
+    ) -> Arc<dyn FileMetadata> {
+        debug_assert_eq!(
+            permit.num_permits(),
+            value.file_metadata.memory_size().saturating_add(128)
+        );
+        let held: Arc<dyn FileMetadata> = Arc::new(HeldMetadata {
+            inner: value.file_metadata,
+            _memory: permit,
+        });
+        let cached = CachedFileMetadataEntry::new(value.meta, Arc::clone(&held));
+        let _previous = self.inner.remove(key);
+        let _ = self.inner.put(key, cached);
+        held
     }
 }
 
@@ -171,6 +205,31 @@ mod tests {
         );
         drop(reader);
         assert_eq!(bytes.available_permits(), 1280);
+    }
+
+    #[test]
+    fn put_with_permit_transfers_reservation_without_double_charge() {
+        let bytes = Arc::new(Semaphore::new(1024));
+        let floor = Arc::new(AtomicUsize::new(1024));
+        let cache = AdmittedMetadataCache::new(4096, bytes.clone(), floor.clone());
+        let key = Path::from("transferred.parquet");
+        let steady = 768 + 128;
+        let permit = bytes.clone().try_acquire_many_owned(steady as u32).unwrap();
+        assert_eq!(bytes.available_permits(), 1024 - steady);
+        // Remaining free permits (128) are strictly less than `steady` (896),
+        // so a duplicate acquire would fail; transferring `permit` succeeds.
+        let held = cache.put_with_permit(&key, entry(&key), permit);
+        assert!(cache.contains_key(&key));
+        assert_eq!(bytes.available_permits(), 1024 - steady);
+        assert_eq!(floor.load(Ordering::Relaxed), 1024);
+        cache.clear();
+        assert_eq!(
+            bytes.available_permits(),
+            1024 - steady,
+            "returned handle retains transferred permit after cache eviction"
+        );
+        drop(held);
+        assert_eq!(bytes.available_permits(), 1024);
     }
 
     #[tokio::test]

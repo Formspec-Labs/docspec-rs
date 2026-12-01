@@ -26,6 +26,7 @@ mod array_admission;
 mod distinct;
 pub(crate) use array_admission::{array as admit_array, clean_null_views, dirty_view_bytes};
 mod metadata_cache;
+mod parquet_scan;
 mod portable_aggregates;
 mod schema_metadata;
 mod subqueries;
@@ -76,6 +77,8 @@ pub struct Budget {
     runtime: Arc<RuntimeEnv>,
     pool: Arc<PeakRecordingPool>,
     retention_pool: Arc<dyn MemoryPool>,
+    metadata_cache: Arc<metadata_cache::AdmittedMetadataCache>,
+    parquet_metadata: Arc<parquet_scan::ParquetMetadataRegistry>,
     retained_files: Option<Arc<std::sync::Mutex<RetainedFiles>>>,
     retained_existing_bytes: u64,
     /// The workspace scratch root, or `None` for the OS temporary directory.
@@ -124,13 +127,13 @@ impl Budget {
         let shared_half = limits.memory_bytes / 2;
         let bytes = Arc::new(Semaphore::new(shared_half));
         let shared_available_min = Arc::new(AtomicUsize::new(shared_half));
-        let cache = metadata_cache::AdmittedMetadataCache::new(
+        let metadata_cache = Arc::new(metadata_cache::AdmittedMetadataCache::new(
             limits.max_metadata_bytes,
             bytes.clone(),
             shared_available_min.clone(),
-        );
+        ));
         let cache = datafusion::execution::cache::cache_manager::CacheManagerConfig::default()
-            .with_file_metadata_cache(Some(Arc::new(cache)))
+            .with_file_metadata_cache(Some(Arc::clone(&metadata_cache) as _))
             .with_metadata_cache_limit(limits.max_metadata_bytes)
             .with_file_statistics_cache_limit(0)
             .with_list_files_cache_limit(0);
@@ -152,6 +155,8 @@ impl Budget {
             runtime: Arc::new(runtime.build()?),
             pool,
             retention_pool: Arc::new(GreedyMemoryPool::new(limits.memory_bytes / 2 / 4)),
+            metadata_cache,
+            parquet_metadata: Arc::new(parquet_scan::ParquetMetadataRegistry::default()),
             retained_files: None,
             retained_existing_bytes: 0,
             scratch: scratch.map(Arc::from),
@@ -281,6 +286,14 @@ impl Budget {
         &self.retention_pool
     }
 
+    fn admitted_metadata_cache(&self) -> &Arc<metadata_cache::AdmittedMetadataCache> {
+        &self.metadata_cache
+    }
+
+    pub(crate) fn parquet_metadata(&self) -> &Arc<parquet_scan::ParquetMetadataRegistry> {
+        &self.parquet_metadata
+    }
+
     /// Highest native pool total since [`Self::restart_pool_peak`], in charged bytes.
     ///
     /// It counts every consumer of the shared pool, retained results included.
@@ -324,6 +337,15 @@ impl Budget {
     }
 
     pub(crate) fn context(&self) -> SessionContext {
+        self.context_with_parquet_policy(false)
+    }
+
+    /// Context for replaying engine-owned spill files whose footers may exceed `max_metadata_bytes`.
+    pub(crate) fn spill_context(&self) -> SessionContext {
+        self.context_with_parquet_policy(true)
+    }
+
+    fn context_with_parquet_policy(&self, allow_oversize_parquet_footer: bool) -> SessionContext {
         let mut rules: Vec<
             Arc<dyn datafusion::physical_optimizer::PhysicalOptimizerRule + Send + Sync>,
         > = Vec::new();
@@ -335,8 +357,12 @@ impl Budget {
             }
             rules.push(rule);
         }
-        // Fit and compact the final native plan. The physical planner checks
-        // the result's ordering and distribution once, after all rules.
+        // Bound native Parquet scans, then fit and compact the final native plan.
+        // The physical planner checks ordering and distribution once, after all rules.
+        rules.push(Arc::new(parquet_scan::BoundParquetScans::new(
+            self.clone(),
+            allow_oversize_parquet_footer,
+        )));
         rules.push(Arc::new(crate::job::fitting::FitFunctions));
         rules.push(Arc::new(view_compaction::Planner(self.clone())));
         let config = SessionConfig::new()
@@ -351,6 +377,12 @@ impl Budget {
             .sort_spill_reservation_bytes
             .min((self.limits.memory_bytes / 2 / self.limits.compute_threads / 16).max(1));
         let mut config = config.with_sort_spill_reservation_bytes(sort_spill_bytes);
+        // Bound concurrent footer reads during listing/inference to configured threads.
+        config.options_mut().execution.meta_fetch_concurrency =
+            datafusion::common::config::ConfigNonZeroUsize::try_new(
+                self.limits.compute_threads.clamp(1, 32),
+            )
+            .expect("clamped thread count is non-zero");
         // DataFusion 55's migrated final aggregate overcharges shared nested state.
         // Keep the supported grouped stream until the columnar ordered accumulator lands.
         config.options_mut().execution.enable_migration_aggregate = false;
@@ -472,6 +504,30 @@ impl Budget {
             .fetch_min(self.bytes.available_permits(), Ordering::Relaxed);
         Ok(permit)
     }
+
+    /// Reserves `bytes`, evicting idle file-metadata cache entries once before refusing.
+    ///
+    /// Live streams retain their own `HeldMetadata` handles, so clearing the
+    /// cache releases only unreferenced cached metadata permits.
+    ///
+    /// # Errors
+    /// Refuses oversized allocations or exhausted shared capacity.
+    #[track_caller]
+    pub(crate) fn reserve_or_evict_metadata(&self, bytes: usize) -> Result<OwnedSemaphorePermit> {
+        match self.reserve(bytes) {
+            Ok(permit) => Ok(permit),
+            Err(first) if first.code() == "capacity" => {
+                let cache = self.runtime.cache_manager.get_file_metadata_cache();
+                if !cache.is_empty() {
+                    cache.clear();
+                    self.reserve(bytes)
+                } else {
+                    Err(first)
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
 }
 
 /// An OS-held lock; process death releases ownership without guessing from timestamps.
@@ -563,8 +619,12 @@ mod tests {
             "{names:?}"
         );
         assert_eq!(
-            &names[names.len() - 2..],
-            ["fit_function_output", view_compaction::NAME],
+            &names[names.len() - 3..],
+            [
+                parquet_scan::NAME,
+                "fit_function_output",
+                view_compaction::NAME
+            ],
             "{names:?}"
         );
     }

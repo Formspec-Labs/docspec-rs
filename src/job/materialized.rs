@@ -340,14 +340,14 @@ pub(super) async fn retain(
     let retention =
         MemoryConsumer::new(format!("SQL retention {name}")).register(budget.retention_pool());
     let mut batches = Vec::new();
-    let mut rows = 0;
-    let mut bytes = 0;
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
     let mut file = None;
     let mut writer_memory = None;
     let mut spill_metadata: Option<(usize, tokio::sync::OwnedSemaphorePermit)> = None;
     let mut writer: Option<ArrowWriter<Box<dyn SpillWriter>>> = None;
     while let Some(batch) = stream.try_next().await? {
-        rows += batch.num_rows();
+        rows = rows.saturating_add(batch.num_rows());
         let size = batch.get_array_memory_size();
         if size > budget.limits.max_batch_bytes {
             return Err(Error::refusal(
@@ -355,7 +355,7 @@ pub(super) async fn retain(
                 "named step batch exceeds configured byte allowance",
             ));
         }
-        bytes += size;
+        bytes = bytes.saturating_add(size);
         if writer.is_none()
             && (retention.try_grow(size).is_err() || reservation.try_grow(size).is_err())
         {
@@ -540,7 +540,7 @@ async fn read_spill(
             ),
             _ => error,
         })?;
-    let reader = retained_reader(budget, |options| {
+    let reader = retained_reader_from(budget.spill_context(), |options| {
         options.execution.collect_statistics = false;
         options.execution.target_partitions = 1;
         options.execution.parquet.skip_metadata = false;
@@ -568,7 +568,13 @@ pub(super) async fn read_retained(
 /// A frame from the job's own catalog would retain the table it backs and
 /// form a cycle. A fresh context shares the budget's runtime, not a catalog.
 fn retained_reader(budget: &Budget, configure: impl FnOnce(&mut ConfigOptions)) -> SessionContext {
-    let reader = budget.context();
+    retained_reader_from(budget.context(), configure)
+}
+
+fn retained_reader_from(
+    reader: SessionContext,
+    configure: impl FnOnce(&mut ConfigOptions),
+) -> SessionContext {
     {
         let shared = reader.state_ref();
         let mut state = shared.write();
