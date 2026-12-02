@@ -3,7 +3,7 @@
 // HTTP 412 fault injection, Dynamic Shard-Scoped Disjoint Union,
 // tombstone exclusion, 0 remote key reads on disjoint shards, and column aliasing.
 
-use arrow::array::{ArrayRef, BooleanArray, Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use axum::{
     Router,
@@ -13,8 +13,7 @@ use axum::{
     routing::get,
 };
 use docspec::storage::external_overlay::{
-    ExternalInspectionResult, OverlayDisjointUnionProvider, PartitionBound, RemoteShardSpec,
-    inspect_external, read_local_parquet_footer,
+    ExternalInspectionResult, inspect_external, read_local_parquet_footer,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
@@ -22,7 +21,6 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use parquet::schema::types::ColumnPath;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -175,188 +173,6 @@ async fn test_inspect_external_local_parquet() {
     assert!(col_names.contains(&"agency_code".to_string()));
     assert!(col_names.contains(&"comment".to_string()));
     assert!(col_names.contains(&"posted_date".to_string()));
-}
-
-#[tokio::test]
-async fn test_disjoint_union_shard_classification_and_zero_key_reads() {
-    let temp = TempDir::new().unwrap();
-    let acf_shard = temp.path().join("shard_acf.parquet");
-    let uscg_shard = temp.path().join("shard_uscg.parquet");
-    let local_active = temp.path().join("local_active.parquet");
-
-    let (acf_footer, _) = make_test_parquet_with_page_index(&acf_shard, "ACF", 1000, 100);
-    let (uscg_footer, _) = make_test_parquet_with_page_index(&uscg_shard, "USCG", 2000, 100);
-
-    // Create local active with 5 ACF overrides and 1 tombstone
-    let local_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("agency_code", DataType::Utf8, false),
-        Field::new("comment_text", DataType::Utf8, false),
-        Field::new("posted_at", DataType::Utf8, false),
-        Field::new("is_tombstone", DataType::Boolean, false),
-    ]));
-
-    let local_batch = RecordBatch::try_new(
-        local_schema.clone(),
-        vec![
-            Arc::new(StringArray::from(vec![
-                "ACF-2026-001000",
-                "ACF-2026-001001",
-                "ACF-2026-001002",
-                "ACF-2026-001003",
-                "ACF-2026-001004",
-                "ACF-2026-001005", // tombstone
-            ])) as ArrayRef,
-            Arc::new(StringArray::from(vec!["ACF"; 6])) as ArrayRef,
-            Arc::new(StringArray::from(vec![
-                "Curated 1000",
-                "Curated 1001",
-                "Curated 1002",
-                "Curated 1003",
-                "Curated 1004",
-                "Deleted 1005",
-            ])) as ArrayRef,
-            Arc::new(StringArray::from(vec!["2026-06-01"; 6])) as ArrayRef,
-            Arc::new(BooleanArray::from(vec![
-                false, false, false, false, false, true,
-            ])) as ArrayRef,
-        ],
-    )
-    .unwrap();
-
-    let mut l_writer =
-        ArrowWriter::try_new(File::create(&local_active).unwrap(), local_schema, None).unwrap();
-    l_writer.write(&local_batch).unwrap();
-    l_writer.close().unwrap();
-
-    let mut acf_bounds = BTreeMap::new();
-    acf_bounds.insert(
-        "agency_code".to_string(),
-        PartitionBound {
-            min: "ACF".to_string(),
-            max: "ACF".to_string(),
-        },
-    );
-
-    let mut uscg_bounds = BTreeMap::new();
-    uscg_bounds.insert(
-        "agency_code".to_string(),
-        PartitionBound {
-            min: "USCG".to_string(),
-            max: "USCG".to_string(),
-        },
-    );
-
-    let remote_shards = vec![
-        RemoteShardSpec {
-            path: acf_shard.to_string_lossy().to_string(),
-            role: "external-observed".to_string(),
-            footer_sha256: Some(acf_footer),
-            etag: None,
-            stat_sig: None,
-            partition_bounds: acf_bounds,
-        },
-        RemoteShardSpec {
-            path: uscg_shard.to_string_lossy().to_string(),
-            role: "external-observed".to_string(),
-            footer_sha256: Some(uscg_footer),
-            etag: None,
-            stat_sig: None,
-            partition_bounds: uscg_bounds,
-        },
-    ];
-
-    let mut aliases = BTreeMap::new();
-    aliases.insert("id".to_string(), "comment_id".to_string());
-    aliases.insert("comment_text".to_string(), "comment".to_string());
-    aliases.insert("posted_at".to_string(), "posted_date".to_string());
-
-    let provider = OverlayDisjointUnionProvider::new(
-        local_active.clone(),
-        "id".to_string(),
-        Some("is_tombstone".to_string()),
-        remote_shards,
-        aliases,
-    );
-
-    // Verify Shard Classification
-    let (disjoint, overlap) = provider
-        .classify_shards()
-        .expect("classification must succeed");
-    assert_eq!(
-        disjoint.len(),
-        1,
-        "USCG shard must be classified as disjoint"
-    );
-    assert_eq!(
-        overlap.len(),
-        1,
-        "ACF shard must be classified as overlapping"
-    );
-    assert_eq!(disjoint[0].partition_bounds["agency_code"].min, "USCG");
-    assert_eq!(overlap[0].partition_bounds["agency_code"].min, "ACF");
-
-    // Verify SQL view generation with contract-driven column aliasing and tombstone filter
-    let sql = provider
-        .build_disjoint_overlay_sql(
-            "comments",
-            &["id", "agency_code", "comment_text", "posted_at"],
-        )
-        .unwrap();
-    assert!(
-        sql.contains("WHERE NOT is_tombstone"),
-        "SQL must filter out tombstones"
-    );
-    assert!(
-        sql.contains("comment_id AS id"),
-        "SQL must include column alias"
-    );
-    assert!(
-        sql.contains("comment AS comment_text"),
-        "SQL must include column alias"
-    );
-    assert!(
-        sql.contains("LEFT ANTI JOIN"),
-        "SQL must perform anti-join on overlap shard"
-    );
-    assert!(
-        sql.contains("disjoint_union"),
-        "SQL must separate disjoint union"
-    );
-
-    // Verify Point Lookup with PageIndex
-    // 1. Curated active record
-    let curated_row = provider
-        .point_lookup("ACF-2026-001000")
-        .unwrap()
-        .expect("must find curated row");
-    let ctext = curated_row
-        .column_by_name("comment_text")
-        .unwrap()
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    assert_eq!(ctext.value(0), "Curated 1000");
-
-    // 2. Tombstoned record must return None
-    let tombstone_row = provider.point_lookup("ACF-2026-001005").unwrap();
-    assert!(
-        tombstone_row.is_none(),
-        "tombstoned row must be returned as None"
-    );
-
-    // 3. Remote disjoint record (USCG)
-    let uscg_row = provider
-        .point_lookup("USCG-2026-002050")
-        .unwrap()
-        .expect("must find remote uscg row");
-    let u_agency = uscg_row
-        .column_by_name("agency_code")
-        .unwrap()
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    assert_eq!(u_agency.value(0), "USCG");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -658,112 +474,4 @@ async fn test_upstream_mutated_http_412_e2e() {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
-}
-
-#[tokio::test]
-async fn test_overlay_query_cli_e2e() {
-    let temp = TempDir::new().unwrap();
-    let local_path = temp.path().join("local.parquet");
-    let remote_path = temp.path().join("remote.parquet");
-
-    make_test_parquet_with_page_index(&local_path, "ACF", 1000, 5);
-    make_test_parquet_with_page_index(&remote_path, "USCG", 2000, 5);
-
-    let bin_path = Path::new(env!("CARGO_BIN_EXE_docspec"));
-    let out = Command::new(bin_path)
-        .args([
-            "overlay-query",
-            "--local",
-            local_path.to_str().unwrap(),
-            "--remote-shard",
-            remote_path.to_str().unwrap(),
-            "--key",
-            "comment_id",
-            "--sql",
-            "SELECT comment_id FROM overlay ORDER BY comment_id",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout_str = String::from_utf8(out.stdout).unwrap();
-    let json_val: Value = serde_json::from_str(stdout_str.trim()).unwrap();
-    let rows = json_val.as_array().expect("output must be JSON array");
-    assert_eq!(rows.len(), 10);
-    assert_eq!(rows[0]["comment_id"], "ACF-2026-001000");
-    assert_eq!(rows[9]["comment_id"], "USCG-2026-002004");
-}
-
-#[tokio::test]
-async fn test_numeric_partition_bounds_and_point_lookup() {
-    let temp = TempDir::new().unwrap();
-
-    // 1. Numeric partition bounds: test that 10 is greater than 9
-    let mut remote_shards = Vec::new();
-    let mut pbounds = BTreeMap::new();
-    pbounds.insert(
-        "month".to_string(),
-        PartitionBound {
-            min: "10".to_string(),
-            max: "12".to_string(),
-        },
-    );
-    remote_shards.push(RemoteShardSpec {
-        path: temp
-            .path()
-            .join("shard_oct_dec.parquet")
-            .to_string_lossy()
-            .to_string(),
-        role: "external-observed".to_string(),
-        footer_sha256: None,
-        etag: None,
-        stat_sig: None,
-        partition_bounds: pbounds,
-    });
-
-    // Write local active with month = 9
-    let local_path = temp.path().join("local_active.parquet");
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("month", DataType::Int32, false),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
-            Arc::new(Int32Array::from(vec![9, 9])) as ArrayRef,
-        ],
-    )
-    .unwrap();
-    let f = File::create(&local_path).unwrap();
-    let mut writer = ArrowWriter::try_new(f, schema.clone(), None).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-
-    let provider = OverlayDisjointUnionProvider::new(
-        local_path.clone(),
-        "id".to_string(),
-        None,
-        remote_shards,
-        BTreeMap::new(),
-    );
-
-    let (disjoint, overlap) = provider.classify_shards().unwrap();
-    // Since month 9 is NOT in range [10, 12], it must be classified as disjoint!
-    assert_eq!(
-        disjoint.len(),
-        1,
-        "shard [10, 12] must be disjoint from local values [9]"
-    );
-    assert_eq!(overlap.len(), 0);
-
-    // 2. Point lookup with Int64Array key
-    let lookup_res = provider.point_lookup("1").unwrap().expect("must find id 1");
-    let col = lookup_res.column_by_name("id").unwrap();
-    let i64_arr = col.as_any().downcast_ref::<Int64Array>().unwrap();
-    assert_eq!(i64_arr.value(0), 1);
 }

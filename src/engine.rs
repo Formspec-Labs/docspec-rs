@@ -33,7 +33,6 @@ mod changes;
 pub use changes::verify_applied_changes;
 mod compaction;
 mod comparison;
-mod connected_components;
 mod corrections;
 mod evidence;
 #[doc(inline)]

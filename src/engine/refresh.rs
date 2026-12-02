@@ -103,15 +103,6 @@ impl Engine {
                     )
                     .await?;
                 }
-                RefreshTransform::ConnectedComponents(cc) => {
-                    connected_components::register_input(
-                        &self.context(),
-                        cc,
-                        &loaded.borrowed(),
-                        budget,
-                    )
-                    .await?;
-                }
             }
             let phase = PhaseResult {
                 operation: spec.operation.clone(),
@@ -266,37 +257,8 @@ impl Engine {
                             )
                             .await?;
                         }
-                        RefreshTransform::ConnectedComponents(cc) => {
-                            let loaded = load_inputs(
-                                processing.coverage.as_ref().ok_or_else(|| {
-                                    invalid(
-                                        "connected-components processing phase is missing its input coverage",
-                                    )
-                                })?,
-                                processing
-                                    .dependencies
-                                    .as_ref()
-                                    .map(|dependencies| &dependencies.input_sources)
-                                    .unwrap_or(&BTreeMap::new()),
-                                &self.inner.lifecycle.budget,
-                            )
-                            .await?;
-                            connected_components::register_input(
-                                &context,
-                                cc,
-                                &loaded.borrowed(),
-                                &self.inner.lifecycle.budget,
-                            )
-                            .await?;
-                        }
                     }
-                    let frame = evidence_frame(
-                        &context,
-                        &spec.transform,
-                        "matches",
-                        &self.inner.lifecycle.budget,
-                    )
-                    .await?;
+                    let frame = evidence_frame(&context, &spec.transform, "matches").await?;
                     self.write_frame_at(&spec.dataset, &directory, frame)
                         .await?
                 };
@@ -475,9 +437,6 @@ pub(super) fn validate(spec: &RefreshSpec) -> Result<()> {
     let spec = match &spec.transform {
         RefreshTransform::Join(spec) => spec,
         RefreshTransform::Aggregate(spec) => return aggregation::validate_transform(spec),
-        RefreshTransform::ConnectedComponents(spec) => {
-            return connected_components::validate(spec);
-        }
     };
     if (spec.left.dataset == spec.right.dataset && spec.left != spec.right)
         || spec.join.keys.is_empty()
@@ -980,17 +939,12 @@ async fn source_frame(
             aggregation::register_input(context, aggregate, releases, budget).await?;
             aggregation::aggregate_frame_with_transform(context, aggregate, "aggregate_input").await
         }
-        RefreshTransform::ConnectedComponents(cc) => {
-            connected_components::register_input(context, cc, releases, budget).await?;
-            connected_components::source_frame(context, cc, "cc_input", budget).await
-        }
     }
 }
 async fn evidence_frame(
     context: &SessionContext,
     transform: &RefreshTransform,
     source: &str,
-    budget: &Budget,
 ) -> Result<DataFrame> {
     match transform {
         RefreshTransform::Join(_) => Ok(context.table(source).await?.select(
@@ -1002,16 +956,12 @@ async fn evidence_frame(
         RefreshTransform::Aggregate(aggregate) => {
             aggregation::evidence_frame_with_transform(context, aggregate, "aggregate_input").await
         }
-        RefreshTransform::ConnectedComponents(cc) => {
-            connected_components::evidence_frame(context, cc, "cc_input", budget).await
-        }
     }
 }
 pub(super) fn output_keys(transform: &RefreshTransform) -> Vec<String> {
     match transform {
         RefreshTransform::Join(_) => TUPLE.map(str::to_owned).to_vec(),
         RefreshTransform::Aggregate(aggregate) => aggregation::keys(&aggregate.grouping),
-        RefreshTransform::ConnectedComponents(cc) => vec![cc.document_id_column.clone()],
     }
 }
 pub(super) fn hidden_field(name: &str) -> bool {
