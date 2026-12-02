@@ -858,7 +858,7 @@ impl Engine {
         if bytes.len() > inline_witness_cap(budget) {
             self.inner
                 .objects
-                .create_out_of_line_witness(&reference, &sha256, &bytes, budget, true)
+                .create_out_of_line_witness(&reference, &sha256, bytes, budget, true)
                 .await?;
             return Ok(JobArtifactWitness {
                 reference,

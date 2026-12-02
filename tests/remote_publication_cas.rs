@@ -160,6 +160,39 @@ impl S3FaultHarness {
         );
     }
 
+    fn seed_object_with_etag(&self, full_key: &str, bytes: Vec<u8>, etag: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.objects.insert(
+            full_key.to_owned(),
+            StoredObject {
+                body: bytes,
+                etag: etag.to_owned(),
+                content_type: "application/vnd.apache.parquet".to_owned(),
+                cache_control: None,
+            },
+        );
+    }
+
+    fn clear_requests(&self) {
+        self.state.lock().unwrap().requests.clear();
+    }
+
+    fn count_requests(&self, method: &str, suffix: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(m, key)| m == method && key.ends_with(suffix))
+            .count()
+    }
+
+    fn corrupt_object_in_place(&self, full_key: &str) {
+        let mut st = self.state.lock().unwrap();
+        let obj = st.objects.get_mut(full_key).unwrap();
+        obj.body[0] ^= 0xff;
+    }
+
     fn object_exists(&self, full_key: &str) -> bool {
         self.state.lock().unwrap().objects.contains_key(full_key)
     }
@@ -1231,4 +1264,180 @@ async fn remote_cas_restore_orphan_cleanup_protection_and_readback() {
             .copied(),
         Some(1)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_cas_publish_restore_and_readback_avoid_parquet_gets_and_honor_deep_audit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let harness = S3FaultHarness::start().await;
+    let engine = Engine::open(tmp.path().join("workspace"), limits())
+        .await
+        .unwrap();
+
+    let dest = harness.destination("zero-get-bucket", true);
+    let job1 = run_selected_multi_table_job(&engine, tmp.path(), "cas-zget", "op-1", 100).await;
+    let b1 = build_release_bundle(
+        &job1,
+        &tmp.path().join("r1"),
+        &dest,
+        json!({"kind": "absent"}),
+        "r1",
+        false,
+        false,
+    );
+
+    // Pre-seed one Parquet member with an existing R2-style multipart ETag to prove
+    // existing remote objects are accepted in place with zero PUT and zero GET.
+    let preseeded_member = &b1.publish_cmd["logical_tables"][0]["members"][0];
+    let preseeded_rel = preseeded_member["remote_key"].as_str().unwrap().to_owned();
+    let preseeded_local = preseeded_member["object"]["path"].as_str().unwrap();
+    let preseeded_bytes = std::fs::read(preseeded_local).unwrap();
+    let preseeded_full = format!("zero-get-bucket/owned/{preseeded_rel}");
+    harness.seed_object_with_etag(
+        &preseeded_full,
+        preseeded_bytes,
+        "\"0123456789abcdef0123456789abcdef-4\"",
+    );
+
+    harness.clear_requests();
+    let c1 = run_pub(&engine, &b1.publish_cmd).await.unwrap();
+    assert_eq!(c1["status"], "committed");
+    assert_eq!(
+        harness.count_requests("GET", ".parquet"),
+        0,
+        "remote publish must not GET Parquet members on upload or dedup hit"
+    );
+    assert_eq!(
+        harness.count_requests("PUT", ".parquet"),
+        2,
+        "pre-seeded multipart Parquet member must be reused without re-upload"
+    );
+    assert!(
+        c1["reused_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(preseeded_rel.as_str()))
+    );
+    let etag1 = c1["committed_etag"].as_str().unwrap().to_owned();
+    let ptr1_bytes = serde_json::to_vec(&b1.pointer_json).unwrap();
+
+    // Publish a second release so we can restore back to b1.
+    let job2 = run_selected_multi_table_job(&engine, tmp.path(), "cas-zget", "op-2", 200).await;
+    let b2 = build_release_bundle(
+        &job2,
+        &tmp.path().join("r2"),
+        &dest,
+        json!({
+            "kind": "present",
+            "etag": etag1,
+            "sha256": sha256_hex(&ptr1_bytes),
+            "size": ptr1_bytes.len(),
+        }),
+        "r2",
+        false,
+        false,
+    );
+    harness.clear_requests();
+    let c2 = run_pub(&engine, &b2.publish_cmd).await.unwrap();
+    assert_eq!(harness.count_requests("GET", ".parquet"), 0);
+    let etag2 = c2["committed_etag"].as_str().unwrap().to_owned();
+    let ptr2_bytes = serde_json::to_vec(&b2.pointer_json).unwrap();
+
+    // Restore back to b1 (default deep_audit = false):
+    // 0 Parquet GETs, 3 Parquet HEADs, and release.manifest.json fetched only once.
+    harness.clear_requests();
+    let restore_cmd = json!({
+        "action": "restore",
+        "dataset": "cas-zget",
+        "operation": "op-restore-fast",
+        "source_operation": "op-1",
+        "expected_epoch": job2.epoch,
+        "destination": dest,
+        "release_id": b1.release_id,
+        "expected_pointer": {
+            "kind": "present",
+            "etag": etag2,
+            "sha256": sha256_hex(&ptr2_bytes),
+            "size": ptr2_bytes.len(),
+        },
+        "pointer": {
+            "content_type": "application/json",
+            "cache_control": "no-store",
+            "bytes_base64": STANDARD.encode(&ptr1_bytes),
+        },
+    });
+    let restored = run_pub(&engine, &restore_cmd).await.unwrap();
+    assert_eq!(restored["status"], "committed");
+    let etag3 = restored["committed_etag"].as_str().unwrap().to_owned();
+    assert_eq!(
+        harness.count_requests("GET", ".parquet"),
+        0,
+        "remote restore must verify Parquet members via HEAD without GET"
+    );
+    assert_eq!(
+        harness.count_requests("HEAD", ".parquet"),
+        3,
+        "every Parquet member must still be verified via HEAD during restore"
+    );
+    assert_eq!(
+        harness.count_requests("GET", "release.manifest.json"),
+        1,
+        "release.manifest.json must be downloaded once, not twice"
+    );
+
+    // Default verify_readback (deep_audit = false): 0 Parquet GETs, 1 manifest GET.
+    harness.clear_requests();
+    let fast_readback = run_pub(
+        &engine,
+        &json!({
+            "action": "verify_readback",
+            "destination": dest,
+            "expected_etag": etag3,
+            "expected_release_id": b1.release_id,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fast_readback["status"], "verified");
+    assert_eq!(fast_readback["readback"]["verified_object_count"], 8);
+    assert_eq!(harness.count_requests("GET", ".parquet"), 0);
+    assert_eq!(harness.count_requests("HEAD", ".parquet"), 3);
+    assert_eq!(harness.count_requests("GET", "release.manifest.json"), 1);
+
+    // Explicit deep_audit = true streams every Parquet member via GET.
+    harness.clear_requests();
+    let deep_readback = run_pub(
+        &engine,
+        &json!({
+            "action": "verify_readback",
+            "destination": dest,
+            "expected_etag": etag3,
+            "expected_release_id": b1.release_id,
+            "deep_audit": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deep_readback["status"], "verified");
+    assert_eq!(deep_readback["readback"]["verified_object_count"], 8);
+    assert_eq!(harness.count_requests("GET", ".parquet"), 3);
+    assert_eq!(harness.count_requests("GET", "release.manifest.json"), 1);
+
+    // Corrupting a Parquet member in place (same byte length, multipart ETag) is caught
+    // when deep_audit = true is requested.
+    harness.corrupt_object_in_place(&preseeded_full);
+    let corrupt_err = run_pub(
+        &engine,
+        &json!({
+            "action": "verify_readback",
+            "destination": dest,
+            "expected_etag": etag3,
+            "expected_release_id": b1.release_id,
+            "deep_audit": true,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(corrupt_err.code(), "object_changed");
 }

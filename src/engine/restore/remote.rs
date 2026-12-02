@@ -226,13 +226,24 @@ impl Engine {
                 objects.create_release_metadata_admitted(&object, bytes, &handle)
             })
             .await;
-        let mut read = 0;
-        let verified: Result<T> =
-            inputs::read_manifest(&self.inner.objects, &expected, budget, &mut read, memory).await;
-        match (creation, verified) {
-            (_, Ok(_)) => Ok(expected),
-            (Err(error), Err(_)) => Err(error),
-            (Ok(()), Err(error)) => Err(error),
+        match creation {
+            Ok(()) => Ok(expected),
+            Err(error) if matches!(error.code(), "remote_conflict" | "remote_unconfirmed") => {
+                let mut read = 0;
+                let verified: Result<T> = inputs::read_manifest(
+                    &self.inner.objects,
+                    &expected,
+                    budget,
+                    &mut read,
+                    memory,
+                )
+                .await;
+                match verified {
+                    Ok(_) => Ok(expected),
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -280,8 +291,34 @@ impl Engine {
         target: storage::remote::RemoteStorage,
         allow_unregistered_import: bool,
     ) -> Result<RestoredRemoteCatalog> {
-        self.restore_remote_request(reference, target, allow_unregistered_import, None)
+        self.restore_remote_request(reference, target, allow_unregistered_import, false, None)
             .await
+    }
+
+    /// Restores a completed catalog-loss point with configurable deep byte auditing.
+    ///
+    /// When `deep_audit` is `false`, immutable objects are verified for presence and
+    /// exact byte length via `HEAD`. When `deep_audit` is `true`, every object in the
+    /// restore point is streamed via `GET` to re-verify its full BLAKE3 digest.
+    ///
+    /// # Errors
+    /// Refuses unqualified scope, retired/conflicting points, reserved deletion
+    /// targets, missing or mismatched objects, foreign target registrations, or unknown outcomes.
+    pub async fn restore_remote_with_audit(
+        &self,
+        reference: &RestorePointRef,
+        target: storage::remote::RemoteStorage,
+        allow_unregistered_import: bool,
+        deep_audit: bool,
+    ) -> Result<RestoredRemoteCatalog> {
+        self.restore_remote_request(
+            reference,
+            target,
+            allow_unregistered_import,
+            deep_audit,
+            None,
+        )
+        .await
     }
 
     /// Stops quiescent restoration after a durable catalog recovery boundary.
@@ -300,6 +337,7 @@ impl Engine {
             reference,
             target,
             allow_unregistered_import,
+            false,
             Some(stop.to_owned()),
         )
         .await
@@ -310,6 +348,7 @@ impl Engine {
         reference: &RestorePointRef,
         target: storage::remote::RemoteStorage,
         allow_unregistered_import: bool,
+        deep_audit: bool,
         stop: Option<String>,
     ) -> Result<RestoredRemoteCatalog> {
         self.remote_maintenance()?;
@@ -335,6 +374,7 @@ impl Engine {
                     target,
                     generation,
                     allow_unregistered_import,
+                    deep_audit,
                     stop.as_deref(),
                 )
                 .await
@@ -348,6 +388,7 @@ impl Engine {
         target: storage::remote::RemoteStorage,
         generation: uuid::Uuid,
         allow_unregistered_import: bool,
+        deep_audit: bool,
         stop: Option<&str>,
     ) -> Result<RestoredRemoteCatalog> {
         let budget = &self.inner.lifecycle.budget;
@@ -398,7 +439,6 @@ impl Engine {
         }
         // A current explicit retirement always wins over a saved point. Import
         // applies only when current authority is absent, never to a known refusal.
-        let mut current_authority = false;
         if self
             .inner
             .lifecycle
@@ -409,9 +449,7 @@ impl Engine {
             let view = self.existing_lifecycle_view(&reference.dataset).await?;
             match restore_reference(&self.inner.lifecycle, &view, &point_key(&reference.id)).await?
             {
-                Some(saved) if saved == reference => {
-                    current_authority = true;
-                }
+                Some(saved) if saved == reference => {}
                 None if allow_unregistered_import => {}
                 _ => return Err(restore::invalid("current restore authority differs")),
             }
@@ -436,19 +474,18 @@ impl Engine {
         let storage::Objects::Remote(objects) = &self.inner.objects else {
             return Err(locations::unsupported());
         };
-        if current_authority || (target_started && !allow_unregistered_import) {
-            // Catalog loss moves no immutable bytes. A live point or saved
-            // non-import intent preserves their qualified identity; check presence.
+        if deep_audit {
+            // Explicit deep audit streams every immutable object to verify full-body BLAKE3.
+            for object in &point.objects {
+                objects.verify(object, budget).await?;
+            }
+        } else {
+            // Catalog loss moves no immutable bytes. Verify presence and exact byte
+            // length via HEAD without downloading multi-GB Parquet payloads.
             self.inner
                 .objects
                 .check_available(point.objects.clone(), budget)
                 .await?;
-        } else {
-            // Explicit import has no surviving live promise to trust. Verify
-            // the saved identities once for this unacknowledged restore attempt.
-            for object in &point.objects {
-                objects.verify(object, budget).await?;
-            }
         }
         for old in &current {
             let ident = TableIdent::from_strs(old.table.split('.'))?;

@@ -37,7 +37,7 @@ impl Engine {
         operation: &ExportOperation,
         stop: Option<&str>,
     ) -> Result<ExportMaterialized> {
-        let attempt = self.reserve_export_attempt(operation).await?;
+        let (attempt, resuming) = self.reserve_export_attempt(operation).await?;
         let suffix = format!("{}/{}", attempt.operation, attempt.operation_revision);
         let staged_key = format!("export-staged/{suffix}");
         let staged_validation_key = format!("export-stage-validation/{suffix}");
@@ -122,7 +122,7 @@ impl Engine {
                 &expected,
                 PathBuf::from(&staged.object.path),
                 &self.inner.lifecycle.budget,
-                true,
+                resuming,
             )
             .await?;
         if transferred != expected {
@@ -144,7 +144,7 @@ impl Engine {
                     &expected_child,
                     PathBuf::from(&staged_child.object.path),
                     &self.inner.lifecycle.budget,
-                    true,
+                    resuming,
                 )
                 .await?;
             if remote_child_obj != expected_child {
@@ -214,7 +214,10 @@ impl Engine {
         Ok(materialized)
     }
 
-    async fn reserve_export_attempt(&self, operation: &ExportOperation) -> Result<ExportAttempt> {
+    async fn reserve_export_attempt(
+        &self,
+        operation: &ExportOperation,
+    ) -> Result<(ExportAttempt, bool)> {
         let dataset = &operation.request.dataset;
         let lock = self.lock(dataset).await;
         let _guard = lock.lock().await;
@@ -240,7 +243,7 @@ impl Engine {
             self.inner
                 .objects
                 .validate_retained_path(&saved.destination)?;
-            return Ok(saved);
+            return Ok((saved, true));
         }
         let id = Id::new(uuid::Uuid::new_v4().simple().to_string())?;
         let retained = self
@@ -306,11 +309,11 @@ impl Engine {
                 self.inner
                     .objects
                     .validate_retained_path(&recovered.destination)?;
-                return Ok(recovered);
+                return Ok((recovered, true));
             }
             return Err(error);
         }
-        Ok(saved)
+        Ok((saved, false))
     }
 
     fn check_export_host(&self, attempt: &ExportAttempt, dataset: &Id) -> Result<()> {

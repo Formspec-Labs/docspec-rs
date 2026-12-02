@@ -3130,3 +3130,191 @@ async fn remote_publication_record_roots_protect_objects_and_reject_mismatches()
         .is_err()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_fs_immutable_file_and_snapshot_inputs_use_hardlinks_while_writable_files_copy() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // Part 1: read-only file inputs hardlink (same dev/ino); writable inputs copy for isolation.
+    let root = tempfile::tempdir().unwrap();
+    let ro_path = root.path().join("source_a.jsonl");
+    let rw_path = root.path().join("source_b.jsonl");
+    std::fs::write(&ro_path, b"{\"id\":1,\"amount\":10}\n").unwrap();
+    std::fs::write(&rw_path, b"{\"id\":1,\"amount\":20}\n").unwrap();
+    let mut ro_perms = std::fs::metadata(&ro_path).unwrap().permissions();
+    ro_perms.set_readonly(true);
+    std::fs::set_permissions(&ro_path, ro_perms).unwrap();
+
+    let ro_meta = std::fs::metadata(&ro_path).unwrap();
+    let rw_meta = std::fs::metadata(&rw_path).unwrap();
+
+    let engine = Engine::open(root.path().join("host"), limits())
+        .await
+        .unwrap();
+    let complete = engine
+        .managed_job(alias_request(root.path(), "hardlink-inputs", None))
+        .await
+        .unwrap();
+    assert_eq!(complete.status, "completed");
+
+    let witness = complete.completion_manifest.as_ref().unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&STANDARD.decode(&witness.bytes_base64).unwrap()).unwrap();
+    let inputs = manifest["inputs"].as_array().unwrap();
+    let ro_retained = inputs
+        .iter()
+        .find(|input| input["name"] == "source_a")
+        .unwrap()["files"][0]["retained"]["path"]
+        .as_str()
+        .unwrap();
+    let rw_retained = inputs
+        .iter()
+        .find(|input| input["name"] == "source_b")
+        .unwrap()["files"][0]["retained"]["path"]
+        .as_str()
+        .unwrap();
+    let ro_retained_meta = std::fs::metadata(ro_retained).unwrap();
+    let rw_retained_meta = std::fs::metadata(rw_retained).unwrap();
+    assert_eq!(
+        (ro_retained_meta.dev(), ro_retained_meta.ino()),
+        (ro_meta.dev(), ro_meta.ino()),
+        "read-only same-FS input must be hardlinked without duplicating bytes"
+    );
+    assert_ne!(
+        rw_retained_meta.ino(),
+        rw_meta.ino(),
+        "writable input must be copied to preserve custody isolation"
+    );
+
+    // Restore owner write bit so tempdir teardown never trips over read-only permissions.
+    let _ = std::fs::set_permissions(
+        &ro_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    );
+
+    // Part 2: immutable local Iceberg snapshot data files hardlink and survive source removal.
+    let snap_root = tempfile::tempdir().unwrap();
+    let snap_cmd = snapshot_request(snap_root.path(), "hardlink-snapshot").await;
+    let snap_engine = Engine::open(snap_root.path().join("host"), limits())
+        .await
+        .unwrap();
+    let snap_complete = snap_engine.managed_job(snap_cmd).await.unwrap();
+    assert_eq!(snap_complete.status, "completed");
+    let snap_witness = snap_complete.completion_manifest.as_ref().unwrap();
+    let snap_manifest: serde_json::Value =
+        serde_json::from_slice(&STANDARD.decode(&snap_witness.bytes_base64).unwrap()).unwrap();
+    let custody_objects = snap_manifest["inputs"][0]["snapshot_custody"]["objects"]
+        .as_array()
+        .unwrap();
+    let data_entries: Vec<_> = custody_objects
+        .iter()
+        .filter(|obj| obj["role"] == "data")
+        .collect();
+    assert!(!data_entries.is_empty());
+    let mut retained_paths = Vec::new();
+    for entry in data_entries {
+        let orig_uri = entry["uri"].as_str().unwrap();
+        let orig_path = orig_uri.strip_prefix("file://").unwrap_or(orig_uri);
+        let retained_path = entry["retained"]["path"].as_str().unwrap().to_owned();
+        let orig_meta = std::fs::metadata(orig_path).unwrap();
+        let ret_meta = std::fs::metadata(&retained_path).unwrap();
+        assert_eq!(
+            (ret_meta.dev(), ret_meta.ino()),
+            (orig_meta.dev(), orig_meta.ino()),
+            "immutable local Iceberg snapshot member must be hardlinked on same FS"
+        );
+        retained_paths.push(retained_path);
+    }
+    // Unlinking the original producer tree must leave hardlinked custody files intact.
+    std::fs::remove_dir_all(snap_root.path().join("producer")).unwrap();
+    for retained_path in retained_paths {
+        assert!(std::fs::metadata(&retained_path).unwrap().len() > 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_hardlink_input_admission_leaves_no_leaked_custody_file() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("readonly_input.jsonl");
+    let dest = root.path().join("custody_member.jsonl");
+    let payload = b"{\"id\":1,\"amount\":10}\n";
+    std::fs::write(&source, payload).unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let owner = Id::new("hardlink-cleanup").unwrap();
+    let valid_declared = JobFileMember {
+        key: Some("k".into()),
+        sha256: sha256(payload),
+        size: payload.len() as u64,
+    };
+
+    // 1. Capacity refusal on chunk memory reservation happens BEFORE hard_link:
+    //    zero file is created at `dest`.
+    let tight_mem_budget = Budget::new(limits()).unwrap();
+    let held_transfer = tight_mem_budget
+        .reserve(tight_mem_budget.limits.memory_bytes / 2)
+        .unwrap();
+    let err =
+        execution::copy_input_admitted(&owner, &source, &dest, &valid_declared, &tight_mem_budget)
+            .unwrap_err();
+    assert_eq!(err.code(), "capacity");
+    assert!(
+        !dest.exists(),
+        "capacity refusal must not leak an unverified hardlink at custody path"
+    );
+    drop(held_transfer);
+
+    // 2. Digest mismatch after hard_link succeeds must unlink `dest` via RAII guard.
+    let budget = Budget::new(limits()).unwrap();
+    let bad_digest = JobFileMember {
+        key: Some("k".into()),
+        sha256: "0".repeat(64),
+        size: payload.len() as u64,
+    };
+    let err =
+        execution::copy_input_admitted(&owner, &source, &dest, &bad_digest, &budget).unwrap_err();
+    assert_eq!(err.code(), "managed_job_identity");
+    assert!(
+        !dest.exists(),
+        "digest mismatch after hard_link must remove unverified custody link"
+    );
+
+    // 3. Scratch-budget refusal at charge_retained_bytes after hashing must unlink `dest`.
+    let tight_scratch_budget = budget
+        .with_retained_disk(budget.limits.scratch_bytes)
+        .unwrap();
+    let err = execution::copy_input_admitted(
+        &owner,
+        &source,
+        &dest,
+        &valid_declared,
+        &tight_scratch_budget,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "disk_capacity");
+    assert!(
+        !dest.exists(),
+        "charge_retained_bytes failure must remove uncharged custody link"
+    );
+
+    // 4. Subsequent clean retry is unwedged and creates the hardlink cleanly.
+    let admitted =
+        execution::copy_input_admitted(&owner, &source, &dest, &valid_declared, &budget).unwrap();
+    assert_eq!(admitted.bytes, payload.len() as u64);
+    assert_eq!(
+        (
+            std::fs::metadata(&dest).unwrap().dev(),
+            std::fs::metadata(&dest).unwrap().ino()
+        ),
+        (
+            std::fs::metadata(&source).unwrap().dev(),
+            std::fs::metadata(&source).unwrap().ino()
+        )
+    );
+
+    let _ = std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644));
+}

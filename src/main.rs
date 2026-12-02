@@ -400,6 +400,9 @@ enum Command {
         target: PathBuf,
         #[arg(long)]
         allow_unregistered_import: bool,
+        /// Stream every immutable object via GET to verify full BLAKE3 digests during restore.
+        #[arg(long)]
+        deep_audit: bool,
     },
     /// Restore an exact local point while excluding every live workspace actor.
     RestoreLocal {
@@ -1585,6 +1588,7 @@ async fn execute_engine_command(
             point,
             target,
             allow_unregistered_import,
+            deep_audit,
         } => {
             let config = read_remote_config(target)?;
             let remote = storage::remote::remote_storage(
@@ -1595,7 +1599,12 @@ async fn execute_engine_command(
             .await?;
             print_json(
                 &engine
-                    .restore_remote(&read_json(point)?, remote, allow_unregistered_import)
+                    .restore_remote_with_audit(
+                        &read_json(point)?,
+                        remote,
+                        allow_unregistered_import,
+                        deep_audit,
+                    )
                     .await?,
             )?;
         }

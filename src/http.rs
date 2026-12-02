@@ -718,6 +718,8 @@ struct RemoteRestoreRequest {
     target_secret_env: std::collections::HashMap<String, String>,
     #[serde(default)]
     allow_unregistered_import: bool,
+    #[serde(default)]
+    deep_audit: bool,
 }
 
 #[cfg(feature = "remote")]
@@ -733,7 +735,12 @@ async fn restore_remote(
     .await?;
     Ok(Json(
         engine
-            .restore_remote(&request.point, target, request.allow_unregistered_import)
+            .restore_remote_with_audit(
+                &request.point,
+                target,
+                request.allow_unregistered_import,
+                request.deep_audit,
+            )
             .await?,
     ))
 }
