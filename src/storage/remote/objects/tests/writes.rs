@@ -1460,24 +1460,42 @@ impl ConcurrentS3Server {
                                 .unwrap()
                         }
                         Method::POST if upload.is_some() => {
-                            let parts = std::mem::take(&mut guard.parts);
-                            let part_count = parts.len();
-                            let mut composite = md5::Md5::new();
-                            let mut assembled = Vec::new();
-                            for bytes in parts.into_values() {
-                                composite.update(md5::Md5::digest(&bytes));
-                                assembled.extend_from_slice(&bytes);
+                            if if_none_match.as_deref() == Some("*")
+                                && guard.objects.contains_key(&path)
+                            {
+                                Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .body(Body::from(
+                                        "<Error><Code>PreconditionFailed</Code></Error>",
+                                    ))
+                                    .unwrap()
+                            } else {
+                                let parts = std::mem::take(&mut guard.parts);
+                                let part_count = parts.len();
+                                let mut composite = md5::Md5::new();
+                                let mut assembled = Vec::new();
+                                for bytes in parts.into_values() {
+                                    composite.update(md5::Md5::digest(&bytes));
+                                    assembled.extend_from_slice(&bytes);
+                                }
+                                let etag = guard.override_complete_etag.take().unwrap_or_else(|| {
+                                    format!("\"{:x}-{part_count}\"", composite.finalize())
+                                });
+                                guard.objects.insert(path, (assembled, etag.clone()));
+                                let xml = format!(
+                                    "<CompleteMultipartUploadResult><ETag>{etag}</ETag></CompleteMultipartUploadResult>"
+                                );
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Body::from(xml))
+                                    .unwrap()
                             }
-                            let etag = guard.override_complete_etag.take().unwrap_or_else(|| {
-                                format!("\"{:x}-{part_count}\"", composite.finalize())
-                            });
-                            guard.objects.insert(path, (assembled, etag.clone()));
-                            let xml = format!(
-                                "<CompleteMultipartUploadResult><ETag>{etag}</ETag></CompleteMultipartUploadResult>"
-                            );
+                        }
+                        Method::DELETE if upload.is_some() => {
+                            guard.parts.clear();
                             Response::builder()
-                                .status(StatusCode::OK)
-                                .body(Body::from(xml))
+                                .status(StatusCode::NO_CONTENT)
+                                .body(Body::empty())
                                 .unwrap()
                         }
                         Method::PUT => {
@@ -1721,6 +1739,30 @@ async fn parallel_multipart_upload_runs_concurrent_parts_and_verifies_composite_
     .unwrap()
     .unwrap_err();
     assert_eq!(err.code(), "object_changed");
+
+    // An explicit 412 PreconditionFailed on CompleteMultipartUpload must return
+    // remote_conflict and abort the orphaned multipart upload via DELETE.
+    let conflict_server = ConcurrentS3Server::start(false).await;
+    conflict_server.state.lock().unwrap().objects.insert(
+        "/bucket/owned/file.bin".into(),
+        (b"existing-racer".to_vec(), "\"existing-etag\"".into()),
+    );
+    let conflict_err = tokio::time::timeout(
+        DEADLINE,
+        conflict_server
+            .objects()
+            .upload_file(&expected, source.path().to_owned(), &budget),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(conflict_err.code(), "remote_conflict");
+    assert_eq!(
+        conflict_server.count_method("DELETE"),
+        1,
+        "explicit 412 on CompleteMultipartUpload must abort orphaned multipart upload"
+    );
+    assert!(conflict_server.state.lock().unwrap().parts.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

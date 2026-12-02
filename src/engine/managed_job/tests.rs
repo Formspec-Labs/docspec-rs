@@ -3232,3 +3232,89 @@ async fn same_fs_immutable_file_and_snapshot_inputs_use_hardlinks_while_writable
         assert!(std::fs::metadata(&retained_path).unwrap().len() > 0);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn failed_hardlink_input_admission_leaves_no_leaked_custody_file() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("readonly_input.jsonl");
+    let dest = root.path().join("custody_member.jsonl");
+    let payload = b"{\"id\":1,\"amount\":10}\n";
+    std::fs::write(&source, payload).unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let owner = Id::new("hardlink-cleanup").unwrap();
+    let valid_declared = JobFileMember {
+        key: Some("k".into()),
+        sha256: sha256(payload),
+        size: payload.len() as u64,
+    };
+
+    // 1. Capacity refusal on chunk memory reservation happens BEFORE hard_link:
+    //    zero file is created at `dest`.
+    let tight_mem_budget = Budget::new(limits()).unwrap();
+    let held_transfer = tight_mem_budget
+        .reserve(tight_mem_budget.limits.memory_bytes / 2)
+        .unwrap();
+    let err =
+        execution::copy_input_admitted(&owner, &source, &dest, &valid_declared, &tight_mem_budget)
+            .unwrap_err();
+    assert_eq!(err.code(), "capacity");
+    assert!(
+        !dest.exists(),
+        "capacity refusal must not leak an unverified hardlink at custody path"
+    );
+    drop(held_transfer);
+
+    // 2. Digest mismatch after hard_link succeeds must unlink `dest` via RAII guard.
+    let budget = Budget::new(limits()).unwrap();
+    let bad_digest = JobFileMember {
+        key: Some("k".into()),
+        sha256: "0".repeat(64),
+        size: payload.len() as u64,
+    };
+    let err =
+        execution::copy_input_admitted(&owner, &source, &dest, &bad_digest, &budget).unwrap_err();
+    assert_eq!(err.code(), "managed_job_identity");
+    assert!(
+        !dest.exists(),
+        "digest mismatch after hard_link must remove unverified custody link"
+    );
+
+    // 3. Scratch-budget refusal at charge_retained_bytes after hashing must unlink `dest`.
+    let tight_scratch_budget = budget
+        .with_retained_disk(budget.limits.scratch_bytes)
+        .unwrap();
+    let err = execution::copy_input_admitted(
+        &owner,
+        &source,
+        &dest,
+        &valid_declared,
+        &tight_scratch_budget,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "disk_capacity");
+    assert!(
+        !dest.exists(),
+        "charge_retained_bytes failure must remove uncharged custody link"
+    );
+
+    // 4. Subsequent clean retry is unwedged and creates the hardlink cleanly.
+    let admitted =
+        execution::copy_input_admitted(&owner, &source, &dest, &valid_declared, &budget).unwrap();
+    assert_eq!(admitted.bytes, payload.len() as u64);
+    assert_eq!(
+        (
+            std::fs::metadata(&dest).unwrap().dev(),
+            std::fs::metadata(&dest).unwrap().ino()
+        ),
+        (
+            std::fs::metadata(&source).unwrap().dev(),
+            std::fs::metadata(&source).unwrap().ino()
+        )
+    );
+
+    let _ = std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644));
+}

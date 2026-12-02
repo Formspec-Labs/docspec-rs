@@ -1338,7 +1338,20 @@ async fn copy_input(
         .await
 }
 
-fn copy_input_admitted(
+struct HardlinkCleanupGuard<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl Drop for HardlinkCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
+pub(super) fn copy_input_admitted(
     owner: &Id,
     original: &Path,
     path: &Path,
@@ -1349,6 +1362,10 @@ fn copy_input_admitted(
     if present && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(mismatch());
     }
+    // Reserve streaming read memory before creating any hardlink or temp file so
+    // a capacity refusal can never leave an unverified link at the custody path.
+    let chunk = budget.limits.max_batch_bytes.min(64 << 10);
+    let _memory = budget.reserve(chunk)?;
     // Immutable read-only same-FS inputs can be retained by hard link without
     // byte-copying multi-GB payloads; writable caller files still copy so
     // caller in-place overwrites cannot mutate retained custody. Cross-device
@@ -1364,6 +1381,10 @@ fn copy_input_admitted(
     } else {
         false
     };
+    let mut hardlink_guard = HardlinkCleanupGuard {
+        path,
+        armed: hardlinked,
+    };
     let read_target = if present || hardlinked {
         path
     } else {
@@ -1373,9 +1394,6 @@ fn copy_input_admitted(
     // A sealed member resolves above without reopening either source or target.
     let mut input = File::open(read_target)?;
     if !input.metadata()?.is_file() || input.metadata()?.len() != declared.size {
-        if hardlinked {
-            let _ = std::fs::remove_file(path);
-        }
         return Err(mismatch());
     }
     let temporary = if present || hardlinked {
@@ -1395,46 +1413,32 @@ fn copy_input_admitted(
     let mut sha = Sha256::new();
     let mut digest = blake3::Hasher::new();
     let mut size = 0u64;
-    let chunk = budget.limits.max_batch_bytes.min(64 << 10);
-    let _memory = budget.reserve(chunk)?;
     let mut bytes = vec![0u8; chunk];
-    let verified = (|| -> Result<()> {
-        loop {
-            let count = input.read(&mut bytes)?;
-            if count == 0 {
-                break;
-            }
-            size = size
-                .checked_add(count as u64)
-                .filter(|size| *size <= declared.size)
-                .ok_or_else(mismatch)?;
-            if let Some(output) = &mut output {
-                output.write_all(&bytes[..count])?;
-            }
-            sha.update(&bytes[..count]);
-            digest.update(&bytes[..count]);
+    loop {
+        let count = input.read(&mut bytes)?;
+        if count == 0 {
+            break;
         }
-        if size != declared.size
-            || input.metadata()?.len() != declared.size
-            || format!("{:x}", sha.finalize()) != declared.sha256
-        {
-            return Err(mismatch());
+        size = size
+            .checked_add(count as u64)
+            .filter(|size| *size <= declared.size)
+            .ok_or_else(mismatch)?;
+        if let Some(output) = &mut output {
+            output.write_all(&bytes[..count])?;
         }
-        Ok(())
-    })();
-    if let Err(error) = verified {
-        drop(output);
-        if hardlinked {
-            let _ = std::fs::remove_file(path);
-        }
-        return Err(error);
+        sha.update(&bytes[..count]);
+        digest.update(&bytes[..count]);
+    }
+    if size != declared.size
+        || input.metadata()?.len() != declared.size
+        || format!("{:x}", sha.finalize()) != declared.sha256
+    {
+        return Err(mismatch());
     }
     drop(output);
     if hardlinked {
-        if let Err(error) = budget.charge_retained_bytes(size) {
-            let _ = std::fs::remove_file(path);
-            return Err(error);
-        }
+        budget.charge_retained_bytes(size)?;
+        hardlink_guard.armed = false;
     } else if let Some(temporary) = temporary {
         let scratch = Budget::scratch_path(temporary.as_ref())?;
         File::open(scratch)?.sync_all()?;

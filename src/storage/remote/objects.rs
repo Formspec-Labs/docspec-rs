@@ -1169,7 +1169,7 @@ impl RemoteObjects {
                         let _ = writer.abort().await;
                         return Err(error);
                     }
-                    let meta = writer.close().await.map_err(write_error)?;
+                    let meta = close_multipart_writer(writer).await?;
                     let expected_etag = format!("{:x}-{part_count}", composite_md5.finalize());
                     verify_multipart_etag(meta.etag(), &expected_etag)?;
                     Ok(expected)
@@ -1238,7 +1238,7 @@ impl RemoteObjects {
             }
             offset = end;
         }
-        let meta = writer.close().await.map_err(write_error)?;
+        let meta = close_multipart_writer(writer).await?;
         let expected_etag = format!("{:x}-{part_count}", composite_md5.finalize());
         verify_multipart_etag(meta.etag(), &expected_etag)?;
         Ok(expected.clone())
@@ -2053,8 +2053,12 @@ fn plan_multipart_upload(
         let bounded = concurrency
             .min(usize::try_from(parts).unwrap_or(concurrency))
             .max(1);
+        // Reserve active read buffer + WriteGenerator buffer + MultipartWriter cache +
+        // `bounded` in-flight ConcurrentTasks parts when concurrent (>= 2); serial
+        // uploads hold at most 3 parts (matching UPLOAD_ADMISSION).
+        let extra_buffers = if bounded >= 2 { 3 } else { 2 };
         let admission = bounded
-            .saturating_add(2)
+            .saturating_add(extra_buffers)
             .saturating_mul(part_bytes)
             .saturating_add(UPLOAD_OVERHEAD_BYTES);
         budget
@@ -2152,6 +2156,24 @@ fn mismatch() -> Error {
 fn read_error() -> Error {
     Error::refusal("remote_read", "independent remote object read failed")
 }
+async fn close_multipart_writer(mut writer: opendal::Writer) -> Result<opendal::Metadata> {
+    match writer.close().await {
+        Ok(meta) => Ok(meta),
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                opendal::ErrorKind::ConditionNotMatch | opendal::ErrorKind::AlreadyExists
+            ) {
+                // Explicit precondition refusal proves CompleteMultipartUpload did not
+                // publish our upload; abort the orphaned multipart parts cleanly. Never
+                // abort on unconfirmed/timeout outcomes because completion may have committed.
+                let _ = writer.abort().await;
+            }
+            Err(write_error(error))
+        }
+    }
+}
+
 fn write_error(error: opendal::Error) -> Error {
     match error.kind() {
         opendal::ErrorKind::AlreadyExists | opendal::ErrorKind::ConditionNotMatch => {
