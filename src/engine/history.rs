@@ -296,11 +296,8 @@ impl Engine {
         );
         let mut records = vec![record("authority", authority)?];
         records.extend(completion_records(
-            &release.dataset.dataset,
-            view,
             &format!("result/{}", release.id),
             &release.value,
-            release.protections.as_ref(),
         )?);
         // Ordering and observed lag retain inline evidence, not another promise
         // to keep every endpoint's payload. Actual results carry that protection.

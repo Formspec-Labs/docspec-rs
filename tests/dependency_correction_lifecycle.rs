@@ -237,34 +237,11 @@ async fn qualified_inherited_group_restores_original_evidence_after_recovery_ret
         }
     }
     let records = engine.inspect(&request.dataset).await.unwrap();
-    let keys = records
-        .keys()
-        .filter(|key| {
-            [
-                "phase/backfill/",
-                "backfill-prepared/",
-                "backfill-validation/",
-                "dependency-qualification/",
-            ]
-            .iter()
-            .any(|prefix| key.starts_with(prefix))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
     assert!(
-        keys.iter()
+        records
+            .keys()
             .any(|key| key.starts_with("dependency-qualification/"))
     );
-    let retirement = engine
-        .plan_phase_retirement(
-            &request.dataset,
-            &id("retire-recovery"),
-            &keys,
-            "qualified selected result retains original execution evidence",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&retirement).await.unwrap();
     let candidates = evidence.values().cloned().collect::<Vec<_>>();
     let inspection = engine.inspect_retention(&candidates).await.unwrap();
     assert!(

@@ -139,7 +139,6 @@ impl Engine {
         request: &OperationRequest,
         operation: &Operation,
         dataset: &mut DatasetPin,
-        protections: &mut Option<ReferenceProtections>,
         checks: &mut verification::Checks,
     ) -> Result<()> {
         if dataset.computed.is_empty() {
@@ -164,10 +163,6 @@ impl Engine {
                         "qualification completion has conflicting content",
                     ));
                 }
-                ReferenceProtections::inherit(
-                    protections,
-                    self.retained_protections(&view, &key).await?.as_ref(),
-                )?;
                 binding.qualification = Some(Box::new(proof));
                 continue;
             }
@@ -195,18 +190,8 @@ impl Engine {
                         "qualification completion has conflicting content",
                     ));
                 }
-                ReferenceProtections::inherit(
-                    protections,
-                    self.retained_protections(&fresh, &key).await?.as_ref(),
-                )?;
             } else {
-                let records = completion_records(
-                    &dataset.dataset,
-                    &fresh,
-                    &key,
-                    &proof,
-                    protections.as_ref(),
-                )?;
+                let records = completion_records(&key, &proof)?;
                 lifecycle.commit(&fresh, records).await?;
             }
         }

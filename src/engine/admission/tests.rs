@@ -81,11 +81,7 @@ fn consumer(source: &ObjectRef, dataset: &str) -> RunSpec {
     }
 }
 
-async fn capture(
-    engine: &Engine,
-    dataset: &Id,
-    operation: &Id,
-) -> (i64, AdmissionDependencies, Vec<Value>) {
+async fn capture(engine: &Engine, dataset: &Id, operation: &Id) -> (i64, AdmissionDependencies) {
     let lifecycle = &engine.inner.lifecycle;
     let view = lifecycle.open(dataset).await.unwrap();
     let rows = lifecycle.rows(&view).await.unwrap();
@@ -98,32 +94,14 @@ async fn capture(
         .get_record::<AdmissionDependencies>(&keys[2])
         .unwrap()
         .unwrap();
-    let mut protections = None;
     for key in &keys {
         assert_eq!(
             rows.revision(key),
             Some(revision),
             "request and dependencies must become durable together"
         );
-        let (_, binding_revision, json) = rows
-            .prefix("reference-binding/")
-            .find(|(_, _, json)| {
-                serde_json::from_str::<Value>(json).unwrap()["key"].as_str() == Some(key.as_str())
-            })
-            .unwrap();
-        let binding: Value = serde_json::from_str(json).unwrap();
-        assert_eq!(binding_revision, revision);
-        assert_eq!(binding["revision"], revision);
-        assert_eq!(binding["consumer"], dataset.as_str());
-        let references = binding["protections"].as_array().unwrap().clone();
-        if let Some(previous) = &protections {
-            assert_eq!(previous, &references);
-        } else {
-            protections = Some(references);
-        }
-        engine.check_reference_binding(&view, key).await.unwrap();
     }
-    (revision, dependencies, protections.unwrap())
+    (revision, dependencies)
 }
 
 #[tokio::test]
@@ -171,8 +149,6 @@ async fn managed_input_admission_reuses_its_recorded_owner_without_copying_or_ha
     );
     assert!(first.1.base.is_none());
     assert!(first.1.coverage.is_none());
-    assert_eq!(first.2.len(), 1);
-    assert_eq!(first.2[0]["owner"], source.owner.as_str());
     let records = engine.inspect(&request.dataset).await.unwrap();
     let admission: PhaseResult = records
         .iter()
@@ -188,7 +164,7 @@ async fn managed_input_admission_reuses_its_recorded_owner_without_copying_or_ha
             .await
             .unwrap()
             .revision,
-        owner_revision + 1
+        owner_revision
     );
     assert_eq!(
         engine
@@ -227,7 +203,7 @@ async fn managed_input_admission_reuses_its_recorded_owner_without_copying_or_ha
             .await
             .unwrap()
             .revision,
-        owner_revision + 1
+        owner_revision
     );
     let release = engine.run(&request).await.unwrap();
     assert_eq!(release.dataset.inputs["input"], source);
@@ -351,8 +327,7 @@ async fn refresh_request_captures_and_protects_unused_members_of_its_producer_se
             .code(),
         "injected_failure"
     );
-    let (_, dependencies, references) =
-        capture(&engine, &request.dataset, &request.operation).await;
+    let (_, dependencies) = capture(&engine, &request.dataset, &request.operation).await;
     let coverage = dependencies.coverage.unwrap();
     assert_eq!(
         coverage.inputs.keys().cloned().collect::<BTreeSet<_>>(),
@@ -364,34 +339,10 @@ async fn refresh_request_captures_and_protects_unused_members_of_its_producer_se
         seal.members.keys().cloned().collect::<BTreeSet<_>>()
     );
     assert!(dependencies.inputs.is_empty());
-    assert_eq!(
-        references
-            .iter()
-            .map(|reference| reference["owner"].as_str().unwrap().to_owned())
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "comments".to_owned(),
-            "dockets".to_owned(),
-            "unused-sibling".to_owned()
-        ])
-    );
-    for reference in references {
-        let owner = id(reference["owner"].as_str().unwrap());
-        let view = engine.inner.lifecycle.open(&owner).await.unwrap();
-        let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
-        let (revision, _, grant) = rows
-            .get_record::<Value>(reference["token"].as_str().unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(reference["revision"], revision);
-        assert_eq!(grant["consumer"], request.dataset.as_str());
-        assert!(
-            grant["objects"]
-                .as_array()
-                .unwrap()
-                .contains(&serde_json::to_value(&releases[&owner].manifest).unwrap())
-        );
-    }
+    let manifests: Vec<_> = releases.values().map(|r| r.manifest.clone()).collect();
+    let inspected = engine.inspect_retention(&manifests).await.unwrap();
+    assert_eq!(inspected.unmatched_bytes, 0);
+    assert!(inspected.objects.iter().all(|o| o.blocker.is_some()));
 }
 
 #[tokio::test]
@@ -433,14 +384,9 @@ async fn missing_external_locator_reuses_material_work_and_captures_selected_his
         release.dataset.parent_manifest,
         Some(original.manifest.clone())
     );
-    let (_, dependencies, references) =
-        capture(&engine, &request.dataset, &request.operation).await;
+    let (_, dependencies) = capture(&engine, &request.dataset, &request.operation).await;
     assert_eq!(dependencies.base, Some(original.version_ref()));
     assert!(dependencies.inputs.is_empty());
-    assert!(
-        references.is_empty(),
-        "own history needs no foreign owner grant"
-    );
 }
 
 #[tokio::test]
@@ -449,12 +395,6 @@ async fn lost_initial_request_reply_retains_exact_dependencies_without_reacquiri
     let producer = engine.run(&request(root.path(), "producer")).await.unwrap();
     let source = payload(&producer);
     let request = consumer(&source, "consumer");
-    drop(
-        engine
-            .protect_objects(&request.dataset, std::slice::from_ref(&source))
-            .await
-            .unwrap(),
-    );
     let owner_revision = engine
         .inner
         .lifecycle
@@ -553,8 +493,6 @@ async fn backfill_admission_binds_its_capture_and_foreign_base_in_one_native_com
     );
     let retained = capture(&engine, &backfill.dataset, &backfill.operation).await;
     assert_eq!(retained.1.base, Some(base.version_ref()));
-    assert_eq!(retained.2.len(), 1);
-    assert_eq!(retained.2[0]["owner"], source.owner.as_str());
     let view = engine
         .inner
         .lifecycle
@@ -569,18 +507,6 @@ async fn backfill_admission_binds_its_capture_and_foreign_base_in_one_native_com
         captured["base_manifest"],
         serde_json::to_value(&base.manifest).unwrap()
     );
-    let (_, binding_revision, json) = rows
-        .prefix("reference-binding/")
-        .find(|(_, _, json)| serde_json::from_str::<Value>(json).unwrap()["key"] == key)
-        .unwrap();
-    let binding: Value = serde_json::from_str(json).unwrap();
-    assert_eq!(binding_revision, retained.0);
-    assert_eq!(binding["revision"], retained.0);
-    assert_eq!(
-        binding["protections"],
-        serde_json::to_value(&retained.2).unwrap()
-    );
-    engine.check_reference_binding(&view, &key).await.unwrap();
     assert_eq!(
         engine
             .inner
@@ -609,13 +535,6 @@ async fn backfill_admission_binds_its_capture_and_foreign_base_in_one_native_com
         capture(&engine, &backfill.dataset, &backfill.operation).await,
         retained
     );
-    let view = engine
-        .inner
-        .lifecycle
-        .open(&backfill.dataset)
-        .await
-        .unwrap();
-    engine.check_reference_binding(&view, &key).await.unwrap();
     assert_eq!(
         engine
             .inner
@@ -675,38 +594,13 @@ async fn based_managed_rebuild_keeps_distinct_scopes_from_the_same_owner() {
     let retained = capture(&engine, &rebuild.dataset, &rebuild.operation).await;
     assert_eq!(retained.1.base, Some(base.version_ref()));
     assert_eq!(retained.1.inputs["input"], second_input);
-    assert_eq!(retained.2.len(), 2);
-    assert!(
-        retained
-            .2
-            .iter()
-            .all(|reference| reference["owner"] == first_input.owner.as_str())
-    );
-    assert_ne!(retained.2[0]["token"], retained.2[1]["token"]);
-    let owner_view = engine
+    let owner_revision = engine
         .inner
         .lifecycle
         .open(&first_input.owner)
         .await
-        .unwrap();
-    let owner_revision = owner_view.revision;
-    let owner_rows = engine.inner.lifecycle.rows(&owner_view).await.unwrap();
-    let mut tokens = BTreeMap::new();
-    for reference in &retained.2 {
-        let token = reference["token"].as_str().unwrap();
-        let (_, _, grant) = owner_rows.get_record::<Value>(token).unwrap().unwrap();
-        for object in [&first_input, &second_input] {
-            if grant["objects"]
-                .as_array()
-                .unwrap()
-                .contains(&serde_json::to_value(object).unwrap())
-            {
-                tokens.insert(object.path.clone(), token.to_owned());
-            }
-        }
-    }
-    assert_ne!(tokens[&first_input.path], tokens[&second_input.path]);
-    drop(owner_rows);
+        .unwrap()
+        .revision;
     drop(engine);
 
     let engine = Engine::open(root.path().join("workspace"), limits())
@@ -745,176 +639,4 @@ async fn based_managed_rebuild_keeps_distinct_scopes_from_the_same_owner() {
             .iter()
             .all(|object| object.blocker.is_some())
     );
-    // Each corrupted claim still retains another valid token from the same
-    // owner. Owner presence alone cannot substitute for the missing exact scope.
-    for (claim, missing) in [
-        (format!("operation/{}", rebuild.operation), &first_input),
-        (dependencies_key(&rebuild.operation), &second_input),
-    ] {
-        let view = engine.inner.lifecycle.open(&rebuild.dataset).await.unwrap();
-        let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
-        let (_, _, value) = rows.get_record::<Value>(&claim).unwrap().unwrap();
-        let (binding_key, _, json) = rows
-            .prefix("reference-binding/")
-            .find(|(_, _, json)| serde_json::from_str::<Value>(json).unwrap()["key"] == claim)
-            .unwrap();
-        let binding_key = binding_key.to_owned();
-        let mut binding: Value = serde_json::from_str(json).unwrap();
-        binding["revision"] = serde_json::json!(view.revision + 1);
-        binding["protections"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|reference| {
-                reference["token"].as_str() != Some(tokens[&missing.path].as_str())
-            });
-        assert_eq!(binding["protections"].as_array().unwrap().len(), 1);
-        let corrupted = engine
-            .inner
-            .lifecycle
-            .commit(
-                &view,
-                vec![
-                    record(&claim, value).unwrap(),
-                    record(binding_key, binding).unwrap(),
-                ],
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            engine
-                .check_reference_binding(&corrupted, &claim)
-                .await
-                .unwrap_err()
-                .code(),
-            "invalid_owner_protection"
-        );
-    }
-}
-
-#[tokio::test]
-async fn captured_based_build_checks_recreated_schema_less_generation_before_reuse() {
-    for incompatible in [false, true] {
-        let (root, engine) = fixture().await;
-        let initial = request(root.path(), "comments");
-        let original = engine.run(&initial).await.unwrap();
-        let based = RunSpec {
-            operation: id("based"),
-            base: Some(original.id.clone()),
-            ..initial.clone()
-        };
-        assert_eq!(
-            engine
-                .run_until(&based, "admission")
-                .await
-                .unwrap_err()
-                .code(),
-            "injected_failure"
-        );
-        let lifecycle = &engine.inner.lifecycle;
-        let view = lifecycle.open(&based.dataset).await.unwrap();
-        let operation: Operation = lifecycle
-            .get(&view, "operation/based")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(operation.schema_key.is_none());
-        let request = OperationRequest::Build(based.clone());
-        let key = phase_key(
-            &request,
-            &operation.request_digest,
-            operation.eligibility,
-            "processing",
-            None,
-            None,
-        )
-        .unwrap();
-        let old: PhaseResult = lifecycle.get(&view, &key).await.unwrap().unwrap();
-        let retirement = engine
-            .plan_phase_retirement(
-                &based.dataset,
-                &id("old-processing"),
-                std::slice::from_ref(&key),
-                "allow a late writer to replace this generation",
-            )
-            .await
-            .unwrap();
-        engine.retire_phases(&retirement).await.unwrap();
-
-        // Model the native completion boundary of an already admitted schema-less
-        // writer. Only immutable native output and the retired slot change; the
-        // based operation's captured result and active selection stay unchanged.
-        let schema = iceberg::spec::Schema::builder()
-            .with_fields(vec![Arc::new(iceberg::spec::NestedField::required(
-                if incompatible { 42 } else { 1 },
-                "id",
-                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
-            ))])
-            .build()
-            .unwrap();
-        let directory = engine
-            .reserve_attempt(&request, &operation, "processing")
-            .await
-            .unwrap();
-        let native = engine
-            .create_output(&based.dataset, &directory, schema)
-            .await
-            .unwrap();
-        let batch = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-            vec![Arc::new(Int64Array::from(vec![1, 1, 2]))],
-        )
-        .unwrap();
-        let files = storage::write_batches(
-            &native,
-            futures::stream::iter([Ok(batch)]),
-            &lifecycle.budget,
-        )
-        .await
-        .unwrap();
-        let native = storage::append(&native, lifecycle.catalog.as_ref(), files)
-            .await
-            .unwrap();
-        let table = engine
-            .pin_output(&based.dataset, &native, 3, &[])
-            .await
-            .unwrap();
-        assert_ne!(table.metadata, original.dataset.groups["source"].metadata);
-        let replacement = PhaseResult {
-            operation: based.operation.clone(),
-            request_digest: operation.request_digest.clone(),
-            outputs: table.objects.clone(),
-            table: Some(table.clone()),
-            ..old
-        };
-        engine
-            .complete(&request, &operation, replacement, None)
-            .await
-            .unwrap();
-        std::fs::remove_file(&based.input).unwrap();
-        let before = engine.inspect(&based.dataset).await.unwrap();
-        if incompatible {
-            assert_eq!(
-                engine.plan(&based).await.unwrap_err().code(),
-                "phase_generation_conflict"
-            );
-            assert_eq!(
-                engine.run(&based).await.unwrap_err().code(),
-                "phase_generation_conflict"
-            );
-        } else {
-            let plan = engine.plan(&based).await.unwrap();
-            assert_eq!(plan.reusable_phase_origins["processing"].key, key);
-            assert!(
-                plan.reusable_phase_origins["processing"].revision > retirement.records[0].revision
-            );
-            let reused = engine
-                .phase(&request, &operation, "processing")
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(reused.table.as_ref(), Some(&table));
-        }
-        assert_eq!(engine.inspect(&based.dataset).await.unwrap(), before);
-        assert_eq!(engine.latest(&based.dataset).await.unwrap(), original);
-    }
 }

@@ -7,10 +7,6 @@ use super::support;
 #[path = "updates/legacy_changes.rs"]
 mod legacy_changes;
 
-#[cfg(all(feature = "test-util", unix))]
-#[path = "updates/optional_history.rs"]
-mod optional_history;
-
 use arrow::{
     array::{Int64Array, StringArray},
     datatypes::{DataType, Field, Schema},

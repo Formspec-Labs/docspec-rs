@@ -175,47 +175,6 @@ async fn reversions_duplicates_nulls_and_compacted_updates_match_exact_full_endp
         None,
     )
     .await;
-
-    // Optional history uses retained local result identity even after its own
-    // complete-result availability ends.
-    let availability = engine
-        .plan_availability_retirement(
-            &before.dataset.dataset,
-            &scalar::id("retire-middle-availability"),
-            &changed.id,
-            "end independent middle-result lookup",
-        )
-        .await
-        .unwrap();
-    engine.retire_availability(&availability).await.unwrap();
-    check(
-        &engine,
-        &before,
-        &after,
-        &expected,
-        ComparisonPath::ForwardChanges,
-        None,
-    )
-    .await;
-    let history = engine
-        .plan_change_retirement(
-            &before.dataset.dataset,
-            &scalar::id("retire-middle-history"),
-            std::slice::from_ref(&changed.id),
-            "end optional middle-hop acceleration",
-        )
-        .await
-        .unwrap();
-    engine.retire_changes(&history).await.unwrap();
-    check(
-        &engine,
-        &before,
-        &after,
-        &expected,
-        ComparisonPath::Full,
-        Some(ComparisonFallback::HistoryNotQualified),
-    )
-    .await;
 }
 
 #[tokio::test]

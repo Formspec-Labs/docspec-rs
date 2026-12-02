@@ -358,7 +358,6 @@ mod correction_tests {
             "correction-requirements/scope",
         ] {
             assert!(!super::super::retirement::completion_key(key));
-            assert!(!super::super::retirement::retained_key(key));
         }
     }
 }

@@ -74,45 +74,9 @@ struct SpecArg {
 }
 
 #[derive(Debug, Args)]
-struct PlanArg {
-    #[arg(long)]
-    plan: PathBuf,
-}
-
-#[derive(Debug, Args)]
 struct DatasetArg {
     #[arg(long)]
     dataset: String,
-}
-
-#[derive(Debug, Args)]
-struct DatasetRemovalArgs {
-    #[arg(long)]
-    dataset: String,
-    #[arg(long)]
-    removal: String,
-}
-
-#[derive(Debug, Args)]
-struct OperationRetirementArgs {
-    #[arg(long)]
-    dataset: String,
-    #[arg(long)]
-    retirement: String,
-    #[arg(long)]
-    operation: String,
-    #[arg(long)]
-    reason: String,
-}
-
-impl OperationRetirementArgs {
-    fn ids(&self) -> docspec::Result<(Id, Id, Id)> {
-        Ok((
-            Id::new(&self.dataset)?,
-            Id::new(&self.retirement)?,
-            Id::new(&self.operation)?,
-        ))
-    }
 }
 
 #[derive(Debug, Args)]
@@ -210,134 +174,6 @@ enum Command {
         #[arg(long)]
         reason: String,
     },
-    /// Preview one completed remote export's exact original host stage.
-    PlanExportStageRemoval {
-        #[arg(long)]
-        dataset: String,
-        #[arg(long)]
-        removal: String,
-        #[arg(long)]
-        operation: String,
-        #[arg(long)]
-        reason: String,
-    },
-    /// Preview a named created host file after export recovery retirement.
-    PlanExportFileRemoval {
-        #[arg(long)]
-        dataset: String,
-        #[arg(long)]
-        removal: String,
-        #[arg(long)]
-        operation: String,
-        #[arg(long)]
-        file: String,
-        #[arg(long)]
-        reason: String,
-    },
-    /// Preview exact terminal export recovery retirement.
-    PlanExportRetirement(OperationRetirementArgs),
-    /// End the exact export recovery in a saved plan, preserving immutable pins.
-    RetireExport(PlanArg),
-    /// Execute only freshly eligible targets from a saved removal plan.
-    RemoveObjects(PlanArg),
-    /// Reserve remote keys and detach their native heads without object deletion.
-    #[cfg(feature = "remote")]
-    PrepareRemoteRemoval(PlanArg),
-    /// Resume saved exact remote deletion with named temporary credential bindings.
-    #[cfg(feature = "remote")]
-    ResumeRemoteRemoval {
-        #[arg(long)]
-        dataset: String,
-        #[arg(long)]
-        removal: String,
-        #[arg(long)]
-        authority: PathBuf,
-    },
-    /// Inspect an exact saved removal and its effect acknowledgments.
-    InspectRemoval(DatasetRemovalArgs),
-    /// Resume the exact pending effects of a saved removal.
-    ResumeRemoval(DatasetRemovalArgs),
-    /// Capture exact phase generations for logical retirement; change no recovery promise.
-    PlanPhaseRetirement {
-        #[arg(long)]
-        dataset: String,
-        #[arg(long)]
-        retirement: String,
-        #[arg(long)]
-        keys: PathBuf,
-        #[arg(long)]
-        reason: String,
-    },
-    /// Retire the phase generations in a saved plan; preserve files and releases.
-    RetirePhases(PlanArg),
-    /// Capture optional change evidence for independent logical retirement.
-    PlanChangeRetirement {
-        #[arg(long)]
-        dataset: String,
-        #[arg(long)]
-        retirement: String,
-        #[arg(long)]
-        versions: PathBuf,
-        #[arg(long)]
-        reason: String,
-    },
-    /// Retire optional change evidence from a saved plan; preserve complete results.
-    RetireChanges(PlanArg),
-    /// Capture exact restore points whose recovery promises should end.
-    PlanRestorePointRetirement {
-        #[arg(long)]
-        dataset: String,
-        #[arg(long)]
-        retirement: String,
-        #[arg(long)]
-        points: PathBuf,
-        #[arg(long)]
-        reason: String,
-    },
-    /// Retire saved restore points; preserve their files until separate removal.
-    RetireRestorePoints(PlanArg),
-    /// Capture one producer seal for standalone availability retirement.
-    PlanGenerationRetirement {
-        #[arg(long)]
-        family: String,
-        #[arg(long)]
-        retirement: String,
-        #[arg(long)]
-        generation: String,
-        #[arg(long)]
-        reason: String,
-    },
-    /// Retire a seal's standalone promise; preserve admitted consumer evidence.
-    RetireGeneration(PlanArg),
-    /// Capture exact owner grants that no live consumer binding needs.
-    PlanGrantRetirement {
-        #[arg(long)]
-        owner: String,
-        #[arg(long)]
-        retirement: String,
-        #[arg(long)]
-        keys: PathBuf,
-        #[arg(long)]
-        reason: String,
-    },
-    /// Retire unused owner grants from a saved plan; preserve physical files.
-    RetireGrants(PlanArg),
-    /// Capture a non-current result and all saved readbacks for logical retirement.
-    PlanAvailabilityRetirement(OperationRetirementArgs),
-    /// End standalone availability from a saved plan; preserve dependent data and files.
-    RetireAvailability(PlanArg),
-    /// Capture one exact publication payload generation for logical retirement.
-    PlanPublicationIntentRetirement(OperationRetirementArgs),
-    /// End the payload's protection and preserve its original publication audit.
-    RetirePublicationIntent(PlanArg),
-    /// Capture a terminal operation's recovery records for logical retirement.
-    PlanOperationRetirement(OperationRetirementArgs),
-    /// End terminal operation recovery; preserve completed phases and available results.
-    RetireOperation(PlanArg),
-    /// Capture a compaction's recovery records, including interrupted work.
-    PlanCompactionRetirement(OperationRetirementArgs),
-    /// End compaction recovery; preserve selected representations and physical files.
-    RetireCompaction(PlanArg),
     /// Stop an unfinished operation; preserve its completed phases and retained files.
     Abandon {
         #[arg(long)]
@@ -566,21 +402,6 @@ enum Command {
         #[arg(long)]
         permit_root: Vec<PathBuf>,
     },
-    /// Execute a disjoint overlay query across local active and remote observed shards.
-    OverlayQuery {
-        #[arg(long)]
-        local: PathBuf,
-        #[arg(long = "remote-shard", alias = "remote-observed")]
-        remote_shards: Vec<String>,
-        #[arg(long, default_value = "id")]
-        key: String,
-        #[arg(long)]
-        tombstone: Option<String>,
-        #[arg(long)]
-        alias: Vec<String>,
-        #[arg(long)]
-        sql: String,
-    },
 }
 
 #[cfg(feature = "test-util")]
@@ -593,7 +414,6 @@ enum PausedOperation {
     ContinuousBackfill,
     Refresh,
     Schema,
-    Removal,
     Export,
     Compaction,
 }
@@ -881,117 +701,6 @@ async fn async_main() -> anyhow::Result<()> {
             .await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
-        Command::OverlayQuery {
-            local,
-            remote_shards,
-            key,
-            tombstone,
-            alias,
-            sql,
-        } => {
-            let mut column_aliases = std::collections::BTreeMap::new();
-            for a in alias {
-                if let Some((target, remote_c)) = a.split_once('=') {
-                    column_aliases.insert(target.to_string(), remote_c.to_string());
-                }
-            }
-            struct AutoCleanDir(std::path::PathBuf);
-            impl Drop for AutoCleanDir {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_dir_all(&self.0);
-                }
-            }
-            let temp_path =
-                std::env::temp_dir().join(format!("docspec-overlay-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&temp_path)?;
-            let temp_dir = AutoCleanDir(temp_path);
-            let mut staged_remote_specs = Vec::new();
-
-            for (idx, p) in remote_shards.into_iter().enumerate() {
-                let local_path = if p.starts_with("http://") || p.starts_with("https://") {
-                    let bytes =
-                        docspec::storage::external_overlay::fetch_remote_parquet_bytes(&p, None)
-                            .await?;
-                    let staged_path = temp_dir.0.join(format!("staged_remote_{idx}.parquet"));
-                    std::fs::write(&staged_path, &bytes)?;
-                    staged_path.to_string_lossy().to_string()
-                } else {
-                    p
-                };
-                let mut partition_bounds = std::collections::BTreeMap::new();
-                if let Ok(insp) =
-                    docspec::storage::external_overlay::inspect_external(&local_path, None, &[])
-                        .await
-                {
-                    partition_bounds = insp.partition_bounds;
-                }
-                staged_remote_specs.push(docspec::storage::external_overlay::RemoteShardSpec {
-                    path: local_path,
-                    role: "external-observed".to_string(),
-                    footer_sha256: None,
-                    etag: None,
-                    stat_sig: None,
-                    partition_bounds,
-                });
-            }
-
-            let provider = docspec::storage::external_overlay::OverlayDisjointUnionProvider::new(
-                local.clone(),
-                key,
-                tombstone,
-                staged_remote_specs,
-                column_aliases,
-            );
-
-            let (disjoint, overlap) = provider.classify_shards()?;
-
-            let ctx = datafusion::prelude::SessionContext::new();
-            ctx.register_parquet(
-                "local_active",
-                local.to_str().ok_or_else(|| {
-                    docspec::Error::refusal("invalid_path", "local path is not valid utf-8")
-                })?,
-                datafusion::prelude::ParquetReadOptions::default(),
-            )
-            .await?;
-
-            for (i, shard) in disjoint.iter().enumerate() {
-                ctx.register_parquet(
-                    &format!("remote_disjoint_{i}"),
-                    &shard.path,
-                    datafusion::prelude::ParquetReadOptions::default(),
-                )
-                .await?;
-            }
-
-            for (i, shard) in overlap.iter().enumerate() {
-                ctx.register_parquet(
-                    &format!("remote_overlap_{i}"),
-                    &shard.path,
-                    datafusion::prelude::ParquetReadOptions::default(),
-                )
-                .await?;
-            }
-
-            let local_table = ctx.table("local_active").await?;
-            let schema = local_table.schema();
-            let col_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-
-            let overlay_sql = provider.build_disjoint_overlay_sql("overlay", &col_names)?;
-            let overlay_df = ctx.sql(&overlay_sql).await?;
-            ctx.register_table("overlay", overlay_df.into_view())?;
-
-            let df = ctx.sql(&sql).await?;
-            let batches = df.collect().await?;
-            let stdout = std::io::stdout();
-            let mut handle = stdout.lock();
-            let mut writer = arrow::json::ArrayWriter::new(&mut handle);
-            for batch in &batches {
-                writer.write(batch)?;
-            }
-            writer.finish()?;
-            println!();
-        }
         command => {
             let engine = if let Some(path) = &cli.snapshot_source {
                 open_snapshot_source_engine(&cli.workspace, path, limits).await?
@@ -1040,10 +749,6 @@ async fn execute_engine_command(
                     .map(|_| ()),
                 PausedOperation::Refresh => engine
                     .refresh_until(&read_json(spec)?, &phase)
-                    .await
-                    .map(|_| ()),
-                PausedOperation::Removal => engine
-                    .removal_until(&read_json(spec)?, &phase)
                     .await
                     .map(|_| ()),
                 PausedOperation::Export => engine
@@ -1248,222 +953,6 @@ async fn execute_engine_command(
                 )
                 .await?;
             print_json(&plan)?;
-        }
-        Command::PlanExportStageRemoval {
-            dataset,
-            removal,
-            operation,
-            reason,
-        } => {
-            let plan = engine
-                .plan_export_stage_removal(
-                    &Id::new(dataset)?,
-                    &Id::new(removal)?,
-                    &Id::new(operation)?,
-                    &reason,
-                )
-                .await?;
-            print_json(&plan)?;
-        }
-        Command::PlanExportFileRemoval {
-            dataset,
-            removal,
-            operation,
-            file,
-            reason,
-        } => {
-            let plan = engine
-                .plan_export_file_removal(
-                    &Id::new(dataset)?,
-                    &Id::new(removal)?,
-                    &Id::new(operation)?,
-                    &Id::new(file)?,
-                    &reason,
-                )
-                .await?;
-            print_json(&plan)?;
-        }
-        Command::PlanExportRetirement(args) => {
-            let (ds, ret, op) = args.ids()?;
-            print_json(
-                &engine
-                    .plan_export_retirement(&ds, &ret, &op, &args.reason)
-                    .await?,
-            )?;
-        }
-        Command::RetireExport(PlanArg { plan }) => {
-            print_json(&engine.retire_export(&read_json(plan)?).await?)?
-        }
-        Command::RemoveObjects(PlanArg { plan }) => {
-            print_json(&engine.remove_objects(&read_json(plan)?).await?)?
-        }
-        #[cfg(feature = "remote")]
-        Command::PrepareRemoteRemoval(PlanArg { plan }) => {
-            print_json(&engine.prepare_remote_removal(&read_json(plan)?).await?)?
-        }
-        #[cfg(feature = "remote")]
-        Command::ResumeRemoteRemoval {
-            dataset,
-            removal,
-            authority,
-        } => {
-            let cfg =
-                read_json::<docspec::storage::remote::objects::RemoteRemovalConfig>(authority)?
-                    .resolve()?;
-            print_json(
-                &engine
-                    .resume_removal_remote(&Id::new(dataset)?, &Id::new(removal)?, cfg)
-                    .await?,
-            )?;
-        }
-        Command::InspectRemoval(DatasetRemovalArgs { dataset, removal }) => print_json(
-            &engine
-                .inspect_removal(&Id::new(dataset)?, &Id::new(removal)?)
-                .await?,
-        )?,
-        Command::ResumeRemoval(DatasetRemovalArgs { dataset, removal }) => print_json(
-            &engine
-                .resume_removal(&Id::new(dataset)?, &Id::new(removal)?)
-                .await?,
-        )?,
-        Command::PlanPhaseRetirement {
-            dataset,
-            retirement,
-            keys,
-            reason,
-        } => {
-            let plan = engine
-                .plan_phase_retirement(
-                    &Id::new(dataset)?,
-                    &Id::new(retirement)?,
-                    &read_json::<Vec<String>>(keys)?,
-                    &reason,
-                )
-                .await?;
-            print_json(&plan)?;
-        }
-        Command::RetirePhases(PlanArg { plan }) => {
-            print_json(&engine.retire_phases(&read_json(plan)?).await?)?
-        }
-        Command::PlanChangeRetirement {
-            dataset,
-            retirement,
-            versions,
-            reason,
-        } => {
-            let plan = engine
-                .plan_change_retirement(
-                    &Id::new(dataset)?,
-                    &Id::new(retirement)?,
-                    &read_json::<Vec<Id>>(versions)?,
-                    &reason,
-                )
-                .await?;
-            print_json(&plan)?;
-        }
-        Command::RetireChanges(PlanArg { plan }) => {
-            print_json(&engine.retire_changes(&read_json(plan)?).await?)?
-        }
-        Command::PlanRestorePointRetirement {
-            dataset,
-            retirement,
-            points,
-            reason,
-        } => {
-            let plan = engine
-                .plan_restore_point_retirement(
-                    &Id::new(dataset)?,
-                    &Id::new(retirement)?,
-                    &read_json::<Vec<Id>>(points)?,
-                    &reason,
-                )
-                .await?;
-            print_json(&plan)?;
-        }
-        Command::RetireRestorePoints(PlanArg { plan }) => {
-            print_json(&engine.retire_restore_points(&read_json(plan)?).await?)?
-        }
-        Command::PlanGenerationRetirement {
-            family,
-            retirement,
-            generation,
-            reason,
-        } => {
-            let plan = engine
-                .plan_generation_retirement(
-                    &Id::new(family)?,
-                    &Id::new(retirement)?,
-                    &Id::new(generation)?,
-                    &reason,
-                )
-                .await?;
-            print_json(&plan)?;
-        }
-        Command::RetireGeneration(PlanArg { plan }) => {
-            print_json(&engine.retire_generation(&read_json(plan)?).await?)?
-        }
-        Command::PlanGrantRetirement {
-            owner,
-            retirement,
-            keys,
-            reason,
-        } => {
-            let plan = engine
-                .plan_grant_retirement(
-                    &Id::new(owner)?,
-                    &Id::new(retirement)?,
-                    &read_json::<Vec<String>>(keys)?,
-                    &reason,
-                )
-                .await?;
-            print_json(&plan)?;
-        }
-        Command::RetireGrants(PlanArg { plan }) => {
-            print_json(&engine.retire_grants(&read_json(plan)?).await?)?
-        }
-        Command::PlanAvailabilityRetirement(args) => {
-            let (ds, ret, op) = args.ids()?;
-            print_json(
-                &engine
-                    .plan_availability_retirement(&ds, &ret, &op, &args.reason)
-                    .await?,
-            )?;
-        }
-        Command::RetireAvailability(PlanArg { plan }) => {
-            print_json(&engine.retire_availability(&read_json(plan)?).await?)?
-        }
-        Command::PlanPublicationIntentRetirement(args) => {
-            let (ds, ret, op) = args.ids()?;
-            print_json(
-                &engine
-                    .plan_publication_intent_retirement(&ds, &ret, &op, &args.reason)
-                    .await?,
-            )?;
-        }
-        Command::RetirePublicationIntent(PlanArg { plan }) => {
-            print_json(&engine.retire_publication_intent(&read_json(plan)?).await?)?
-        }
-        Command::PlanOperationRetirement(args) => {
-            let (ds, ret, op) = args.ids()?;
-            print_json(
-                &engine
-                    .plan_operation_retirement(&ds, &ret, &op, &args.reason)
-                    .await?,
-            )?;
-        }
-        Command::RetireOperation(PlanArg { plan }) => {
-            print_json(&engine.retire_operation(&read_json(plan)?).await?)?
-        }
-        Command::PlanCompactionRetirement(args) => {
-            let (ds, ret, op) = args.ids()?;
-            print_json(
-                &engine
-                    .plan_compaction_retirement(&ds, &ret, &op, &args.reason)
-                    .await?,
-            )?;
-        }
-        Command::RetireCompaction(PlanArg { plan }) => {
-            print_json(&engine.retire_compaction(&read_json(plan)?).await?)?
         }
         Command::FenceOperations {
             dataset,
@@ -1805,12 +1294,9 @@ fn check_startup(cli: &Cli) -> docspec::Result<()> {
                 | Command::ReadEvidence(_)
                 | Command::ReadReceipts(_)
                 | Command::JobPublicationIntent(_)
-                | Command::PlanPublicationIntentRetirement(_)
-                | Command::RetirePublicationIntent(_)
                 | Command::ExportNquads { .. }
                 | Command::OwnerWorker
                 | Command::InspectExternal { .. }
-                | Command::OverlayQuery { .. }
         ) || matches!(
             &cli.command,
             Command::Read { group, .. }

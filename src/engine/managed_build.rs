@@ -6,8 +6,7 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{Read, Write},
+    io::Write,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -231,6 +230,81 @@ pub struct ManagedBuildReceipt {
     candidate: Option<VersionRef>,
     accepted_qualification: Option<String>,
     selection: &'static str,
+}
+
+impl ManagedBuildReceipt {
+    /// Returns the owning dataset identifier.
+    pub fn dataset(&self) -> &Id {
+        &self.dataset
+    }
+
+    /// Returns the operation identifier.
+    pub fn operation(&self) -> &Id {
+        &self.operation
+    }
+
+    /// Returns the active qualification policy identifier.
+    pub fn policy_id(&self) -> &Id {
+        &self.policy.id
+    }
+
+    /// Returns the SHA-256 digest of the qualification rules.
+    pub fn rules_sha256(&self) -> &str {
+        &self.policy.rules_sha256
+    }
+
+    /// Returns the prepared candidate release reference, if present.
+    pub fn candidate(&self) -> Option<&VersionRef> {
+        self.candidate.as_ref()
+    }
+
+    /// Returns the current selection status.
+    pub fn selection(&self) -> &str {
+        self.selection
+    }
+
+    /// Projects this receipt into a unified single-SHA-256 [`ManagedManifest`].
+    ///
+    /// # Errors
+    /// Returns an error if the candidate manifest cannot be read or digest fields are invalid.
+    pub fn to_sha256_manifest(&self) -> Result<super::managed_manifest::ManagedManifest> {
+        super::managed_manifest::ManagedManifest::from_managed_build(self)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_for_manifest_test(
+        dataset: Id,
+        operation: Id,
+        policy_id: Id,
+        rules_sha256: String,
+        candidate: Option<VersionRef>,
+    ) -> Self {
+        Self {
+            dataset,
+            operation,
+            request_digest: "a".repeat(64),
+            computation_identity: "b".repeat(64),
+            policy: QualificationPolicy {
+                id: policy_id,
+                rules_sha256,
+                evaluator: Evaluator {
+                    id: "eval".into(),
+                    version: "1".into(),
+                    distribution_sha256: "c".repeat(64),
+                },
+                semantics: Semantics {
+                    id: "sem".into(),
+                    revision: "1".into(),
+                },
+                required_checks: Vec::new(),
+                expected_epoch: 0,
+                expected_selection: None,
+            },
+            candidate,
+            accepted_qualification: None,
+            selection: "pending",
+        }
+    }
 }
 
 /// Exact native source version to stream through the local workspace owner.
@@ -457,10 +531,7 @@ fn unknown_operation() -> Error {
 }
 
 fn valid_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crate::evidence::valid_sha256_hex(digest)
 }
 
 fn source_only(release: &ReleasePin) -> Result<&TablePin> {
@@ -1040,9 +1111,6 @@ impl Engine {
                     .quality_candidate(&view, operation)
                     .await?
                     .ok_or_else(quality_pending)?,
-                protections: self
-                    .retained_protections(&view, &format!("readback/{operation}"))
-                    .await?,
             };
             (spec, admission, release)
         };
@@ -1348,26 +1416,23 @@ fn read_artifact(
     artifact: &Artifact,
     budget: &Budget,
 ) -> Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)> {
-    let file = File::open(&artifact.path)?;
-    let size = file.metadata()?.len();
-    let invalid = || {
+    // JSON tree, typed receipt and encoded bytes coexist during validation.
+    const DECODE_ALLOWANCE: usize = 16;
+    fn invalid() -> Error {
         Error::refusal(
             "qualification_artifact",
             "quality artifact exceeds limits or its SHA-256 differs",
         )
-    };
-    if size > budget.limits.max_metadata_bytes as u64 {
-        return Err(invalid());
     }
-    // JSON tree, typed receipt and encoded bytes coexist during validation.
-    const DECODE_ALLOWANCE: usize = 16;
-    let memory = budget.reserve((size as usize).saturating_mul(DECODE_ALLOWANCE))?;
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.take(size.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != size || format!("{:x}", Sha256::digest(&bytes)) != artifact.sha256 {
-        return Err(invalid());
-    }
-    Ok((bytes, memory))
+    super::managed_manifest::read_sha256_artifact(
+        &artifact.path,
+        &artifact.sha256,
+        None,
+        DECODE_ALLOWANCE,
+        budget,
+        invalid,
+        invalid,
+    )
 }
 
 struct IpcDigest<W> {

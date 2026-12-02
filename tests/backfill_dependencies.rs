@@ -12,7 +12,7 @@ use docspec::{
     model::{NativeSnapshotRef, ObjectRef, TablePin},
     storage,
 };
-use scalar::{fixture, id, limits, spec};
+use scalar::{fixture, limits, spec};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -75,20 +75,6 @@ async fn recover(empty: bool, phase: &str, legacy: bool) {
         assert_eq!(output, prepared.metadata);
         assert_dependencies(value, &base.dataset.groups["source"], &prepared);
         assert_eq!(value["origins"], prepared_value["origins"]);
-    }
-    if legacy {
-        // Retire the modern generations before replacing their record shapes;
-        // their existing protection bindings must not qualify the legacy values.
-        let plan = engine
-            .plan_phase_retirement(
-                &request.dataset,
-                &id("legacy-shapes"),
-                &retained.keys().cloned().collect::<Vec<_>>(),
-                "replace fixture completions with unknown legacy generations",
-            )
-            .await
-            .unwrap();
-        engine.retire_phases(&plan).await.unwrap();
     }
     drop(engine);
 
@@ -214,16 +200,6 @@ async fn legacy_file_reuse_keeps_original_execution_unknown() {
         .filter(|(key, _)| key.starts_with("phase/backfill/"))
         .collect();
     assert!(!retained.is_empty());
-    let plan = engine
-        .plan_phase_retirement(
-            &request.dataset,
-            &id("legacy-file-shapes"),
-            &retained.keys().cloned().collect::<Vec<_>>(),
-            "replace fixture file completions with unknown legacy executions",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&plan).await.unwrap();
     drop(engine);
     let lifecycle = Lifecycle::new(
         storage::local_catalog(&root.path().join("workspace"))

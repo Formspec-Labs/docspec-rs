@@ -1441,3 +1441,178 @@ async fn remote_cas_publish_restore_and_readback_avoid_parquet_gets_and_honor_de
     .unwrap_err();
     assert_eq!(corrupt_err.code(), "object_changed");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_cas_sha256_only_manifest_publishes_and_verifies_without_blake3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let harness = S3FaultHarness::start().await;
+    let engine = Engine::open(tmp.path().join("workspace"), limits())
+        .await
+        .unwrap();
+
+    let job = run_selected_multi_table_job(&engine, tmp.path(), "sha-pub", "op-sha", 90).await;
+    let inspected_job = engine
+        .managed_job(docspec::engine::ManagedJobCommand::Inspect {
+            dataset: Id::new(&job.dataset).unwrap(),
+            operation: Id::new(&job.operation).unwrap(),
+        })
+        .await
+        .unwrap();
+    let unified = inspected_job.to_sha256_manifest().unwrap();
+    unified.verify().unwrap();
+    assert_eq!(unified.kind, "managed_job");
+    assert_eq!(
+        unified.entries.len(),
+        1 + inspected_job.completed_outputs.len() + inspected_job.completed_reports.len()
+    );
+    assert!(!serde_json::to_string(&unified).unwrap().contains("blake3"));
+
+    let dest = harness.destination("sha-bucket", true);
+    let release_prefix = dest["release_prefix"].as_str().unwrap();
+    let release_id = sha256_hex(b"sha256-only-release-v1");
+
+    let outputs = job.selected["completed_outputs"].as_array().unwrap();
+    let mut member_by_name = BTreeMap::new();
+    for out in outputs {
+        member_by_name.insert(out["name"].as_str().unwrap().to_owned(), out.clone());
+    }
+    let to_member = |output_name: &str, partition_values: Value, remote_rel: &str| {
+        let out = &member_by_name[output_name];
+        json!({
+            "output_name": output_name,
+            "partition_values": partition_values,
+            "object": out["completion"],
+            "remote_key": format!("{release_prefix}/{release_id}/{remote_rel}"),
+            "sha256": out["sha256"],
+            "md5": out["md5"],
+            "rows": out["rows"],
+            "size": out["size"],
+            "content_type": "application/vnd.apache.parquet",
+        })
+    };
+    let logical_tables = vec![
+        json!({
+            "table_name": "documents",
+            "partition_keys": ["year"],
+            "members": [
+                to_member("docs_2025", json!({"year": "2025"}), "tables/documents/year=2025/part.parquet"),
+                to_member("docs_2026", json!({"year": "2026"}), "tables/documents/year=2026/part.parquet"),
+            ],
+        }),
+        json!({
+            "table_name": "members",
+            "partition_keys": [],
+            "members": [
+                to_member("members", json!({}), "tables/members/part.parquet"),
+            ],
+        }),
+    ];
+
+    let manifest_doc = json!({
+        "format": docspec::engine::MANAGED_MANIFEST_FORMAT,
+        "release_id": release_id,
+        "catalog_artifacts": [],
+        "logical_tables": logical_tables.iter().map(|t| json!({
+            "table_name": t["table_name"],
+            "partition_keys": t["partition_keys"],
+            "members": t["members"].as_array().unwrap().iter().map(|m| json!({
+                "output_name": m["output_name"],
+                "partition_values": m["partition_values"],
+                "remote_key": m["remote_key"],
+                "sha256": m["sha256"],
+                "md5": m["md5"],
+                "rows": m["rows"],
+                "size": m["size"],
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    });
+    let manifest_bytes = serde_json::to_vec(&manifest_doc).unwrap();
+    let manifest_sha256 = sha256_hex(&manifest_bytes);
+    let manifest_key = format!("{release_prefix}/{release_id}/manifest.json");
+    let manifest_path = tmp.path().join("manifest.json");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+
+    let pointer_json = json!({
+        "format": docspec::engine::MANAGED_MANIFEST_FORMAT,
+        "release_id": release_id,
+        "release_manifest": {
+            "remote_key": manifest_key,
+            "sha256": manifest_sha256,
+            "size": manifest_bytes.len(),
+        },
+    });
+    let pointer_bytes = serde_json::to_vec(&pointer_json).unwrap();
+
+    let publish_cmd = json!({
+        "action": "publish",
+        "dataset": job.dataset,
+        "operation": job.operation,
+        "candidate": job.selected["candidate"],
+        "job_request_digest": job.selected["request_digest"],
+        "policy_id": job.selected["policy_id"],
+        "accepted_qualification": job.selected["accepted_qualification"]["identity"],
+        "expected_epoch": job.epoch,
+        "expected_selection_revision": job.selection_revision,
+        "destination": dest,
+        "release_id": release_id,
+        "catalog_artifacts": [{
+            "name": "manifest.json",
+            "remote_key": manifest_key,
+            "content_type": "application/json",
+            "size": manifest_bytes.len(),
+            "sha256": manifest_sha256,
+            "path": manifest_path,
+        }],
+        "logical_tables": logical_tables,
+        "expected_pointer": {"kind": "absent"},
+        "pointer": {
+            "content_type": "application/json",
+            "cache_control": "no-store",
+            "bytes_base64": STANDARD.encode(&pointer_bytes),
+        },
+    });
+
+    let receipt = run_pub(&engine, &publish_cmd).await.unwrap();
+    assert_eq!(receipt["status"], "committed");
+    let etag = receipt["committed_etag"].as_str().unwrap().to_owned();
+
+    // Fast readback (HEAD) and deep_audit readback (streaming SHA-256, zero BLAKE3) both pass.
+    for deep_audit in [false, true] {
+        let verified = run_pub(
+            &engine,
+            &json!({
+                "action": "verify_readback",
+                "destination": dest,
+                "expected_etag": etag,
+                "expected_release_id": release_id,
+                "deep_audit": deep_audit,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified["status"], "verified");
+        // 1 manifest.json + 3 Parquet members = 4 verified objects (no 3-file DDK catalog set).
+        assert_eq!(verified["readback"]["verified_object_count"], 4);
+        let serialized = serde_json::to_string(&verified["readback"]).unwrap();
+        assert!(!serialized.contains("blake3"));
+    }
+
+    // Corrupting a Parquet member in place is caught by SHA-256 deep audit even without BLAKE3.
+    let member_full = format!(
+        "sha-bucket/owned/{release_prefix}/{release_id}/tables/documents/year=2025/part.parquet"
+    );
+    harness.corrupt_object_in_place(&member_full);
+    let err = run_pub(
+        &engine,
+        &json!({
+            "action": "verify_readback",
+            "destination": dest,
+            "expected_etag": etag,
+            "expected_release_id": release_id,
+            "deep_audit": true,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "object_changed");
+}

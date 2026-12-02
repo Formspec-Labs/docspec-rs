@@ -635,29 +635,17 @@ async fn policy_change_reuses_same_consumer_processing_but_rechecks_latest_input
             (phase.phase == "processing").then_some((key.clone(), phase))
         })
         .unwrap();
-    let protection_binding = format!(
-        "reference-binding/{}",
-        blake3::hash(processing_key.as_bytes()).to_hex(),
-    );
-    assert!(before.contains_key(&protection_binding));
     assert_eq!(processing.operation, captured.operation);
     assert_eq!(processing.coverage.as_ref().unwrap().inputs, frozen_inputs);
-    let generation = engine
-        .plan_phase_retirement(
-            &captured.dataset,
-            &id("observe-original-processing"),
-            std::slice::from_ref(&processing_key),
-            "observe the retained processing generation",
-        )
-        .await
-        .unwrap()
-        .records[0]
-        .clone();
     let mut latest = captured.clone();
     latest.operation = id("latest-policy");
     latest.policy = RefreshPolicy::Latest;
     let plan = engine.plan_refresh(&latest).await.unwrap();
-    assert_eq!(plan.reusable_phase_origins["processing"], generation);
+    assert_eq!(
+        plan.reusable_phase_origins["processing"].key,
+        processing_key
+    );
+    assert!(plan.reusable_phase_origins["processing"].revision > 0);
     assert_eq!(engine.inspect(&captured.dataset).await.unwrap(), before);
     drop(engine);
     // Same dataset/material slot: policy affects selection, not joined values.
@@ -670,20 +658,6 @@ async fn policy_change_reuses_same_consumer_processing_but_rechecks_latest_input
         .unwrap();
     let after = engine.inspect(&captured.dataset).await.unwrap();
     assert_eq!(after[&processing_key], before[&processing_key]);
-    assert_eq!(after[&protection_binding], before[&protection_binding]);
-    assert_eq!(
-        engine
-            .plan_phase_retirement(
-                &captured.dataset,
-                &id("observe-policy-processing"),
-                std::slice::from_ref(&processing_key),
-                "observe unchanged native generation",
-            )
-            .await
-            .unwrap()
-            .records[0],
-        generation
-    );
     for operation in [&captured.operation, &latest.operation] {
         assert_eq!(
             after[&format!("request-dependencies/{operation}")]["coverage"]["inputs"],
@@ -769,7 +743,6 @@ async fn policy_change_reuses_same_consumer_processing_but_rechecks_latest_input
     );
     assert_eq!(progress[&left.dataset.dataset].selections_behind, 1);
     assert_eq!(records[&processing_key], before[&processing_key]);
-    assert_eq!(records[&protection_binding], before[&protection_binding]);
 }
 
 #[cfg(feature = "test-util")]
@@ -1374,12 +1347,7 @@ async fn material_null_matching_change_reuses_admission_but_recomputes_values_an
         .await
         .unwrap();
     let after = engine.inspect(&original.dataset).await.unwrap();
-    let old_binding = format!(
-        "reference-binding/{}",
-        blake3::hash(old_key.as_bytes()).to_hex()
-    );
     assert_eq!(after[&old_key], before[&old_key]);
-    assert_eq!(after[&old_binding], before[&old_binding]);
     assert_eq!(
         engine
             .plan_refresh(&original)

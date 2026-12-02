@@ -254,41 +254,18 @@ impl AggregateTransform {
     }
 }
 
-/// Bipartite edge namespace and source column for connected-components clustering.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConnectedEdgeSpec {
-    pub namespace: String,
-    pub column: String,
-}
-
-/// Bipartite connected-components clustering and representative aggregation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConnectedComponentsTransform {
-    pub input: VersionRef,
-    pub row_key: String,
-    pub edges: Vec<ConnectedEdgeSpec>,
-    #[serde(default)]
-    pub order_by: Vec<SortColumn>,
-    pub document_id_column: String,
-    pub aggregates: Vec<AggregateField>,
-}
-
 /// Qualified related computations sharing the same refresh lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RefreshTransform {
     Join(JoinTransform),
     Aggregate(AggregateTransform),
-    ConnectedComponents(ConnectedComponentsTransform),
 }
 impl RefreshTransform {
     pub(crate) fn versions(&self) -> Vec<&VersionRef> {
         match self {
             Self::Join(join) => vec![&join.left, &join.right],
             Self::Aggregate(aggregate) => vec![&aggregate.input],
-            Self::ConnectedComponents(cc) => vec![&cc.input],
         }
     }
     pub(crate) fn same_roles(&self, other: &Self) -> bool {
@@ -309,13 +286,6 @@ impl RefreshTransform {
                     a.grouping == b.grouping
                         && a.filter == b.filter
                         && a.projections == b.projections
-                }
-                (Self::ConnectedComponents(a), Self::ConnectedComponents(b)) => {
-                    a.row_key == b.row_key
-                        && a.edges == b.edges
-                        && a.order_by == b.order_by
-                        && a.document_id_column == b.document_id_column
-                        && a.aggregates == b.aggregates
                 }
                 _ => false,
             }

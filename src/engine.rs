@@ -33,7 +33,6 @@ mod changes;
 pub use changes::verify_applied_changes;
 mod compaction;
 mod comparison;
-mod connected_components;
 mod corrections;
 mod evidence;
 #[doc(inline)]
@@ -50,9 +49,12 @@ mod key_pruning;
 pub(crate) mod locations;
 mod managed_build;
 mod managed_job;
+mod managed_manifest;
 pub use crate::model::{JobInputRecordRef, JobProducerAdoptionRef};
 #[doc(inline)]
-pub use managed_build::{ManagedBuildCommand, NativeReadReceipt, NativeVersionRead};
+pub use managed_build::{
+    ManagedBuildCommand, ManagedBuildReceipt, NativeReadReceipt, NativeVersionRead,
+};
 pub use managed_job::producer::{
     JobProducerAdoption, JobProducerRecord, JobProducerRecordLocation,
 };
@@ -62,6 +64,8 @@ pub use managed_job::{
     JobArtifactWitness, JobFileInput, JobFileMember, JobInputAdmissionDigest, JobInputCustodyRef,
     JobPrerequisite, JobSnapshotInput, ManagedJobCommand, ManagedJobPrepare, ManagedJobReceipt,
 };
+#[doc(inline)]
+pub use managed_manifest::{MANAGED_MANIFEST_FORMAT, ManagedManifest, ManagedManifestEntry};
 mod pipeline;
 mod planner;
 #[cfg(test)]
@@ -90,7 +94,6 @@ mod remote_query_tests;
 mod remote_startup_tests;
 mod restore;
 pub(crate) mod retention;
-use retention::owners::ReferenceProtections;
 mod schema;
 mod sql_validation;
 #[doc(inline)]
@@ -140,11 +143,8 @@ struct Inner {
     job_operations: Mutex<JobOperationLocks>,
 }
 
-// A retained value and its protection always come from the same native view.
-// None means unknown legacy protection, not a qualified empty dependency set.
 struct Retained<T> {
     value: T,
-    protections: Option<ReferenceProtections>,
 }
 
 struct PreparedSource {
@@ -163,19 +163,10 @@ impl<T> std::ops::Deref for Retained<T> {
 }
 
 fn completion_records<T: Serialize>(
-    consumer: &Id,
-    view: &View,
     key: &str,
     completion: &T,
-    protections: Option<&ReferenceProtections>,
 ) -> Result<Vec<(String, serde_json::Value)>> {
-    let claim = record(key, completion)?;
-    let binding = protections
-        .map(|scope| scope.binding(consumer, view, key, &claim.1))
-        .transpose()?;
-    let mut records = vec![claim];
-    records.extend(binding);
-    Ok(records)
+    Ok(vec![record(key, completion)?])
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

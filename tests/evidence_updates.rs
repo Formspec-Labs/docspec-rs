@@ -378,28 +378,6 @@ async fn first_value_update_preserves_receipts_for_unrelated_rows_in_the_same_fi
         .await
         .unwrap();
     assert!(!point.manifest.digest.is_empty());
-    let receipt_key = engine
-        .inspect(&id("comments"))
-        .await
-        .unwrap()
-        .into_iter()
-        .find_map(|(key, value)| {
-            serde_json::from_value::<PhaseResult>(value)
-                .ok()
-                .filter(|phase| phase.operation == update.operation && phase.phase == "receipts")
-                .map(|_| key)
-        })
-        .unwrap();
-    let retirement = engine
-        .plan_phase_retirement(
-            &id("comments"),
-            &id("receipt-recovery"),
-            &[receipt_key],
-            "completed selection retains the receipt result",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&retirement).await.unwrap();
     assert_eq!(engine.update(&update).await.unwrap(), changed);
     assert_eq!(receipts(&engine, &changed).await, expected);
 }

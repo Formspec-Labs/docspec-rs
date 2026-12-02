@@ -123,7 +123,7 @@ pub(in crate::engine) fn verify_related_with_inputs<'a>(
         checks.table(&related.evidence, budget).await?;
         let evidence = storage::open_pin(&related.evidence, budget).await?;
         let expected_evidence =
-            evidence_frame(&context, &related.request.transform, "actual", budget).await?;
+            evidence_frame(&context, &related.request.transform, "actual").await?;
         let evidence_schema =
             storage::arrow_schema_to_schema_auto_assign_ids(expected_evidence.schema().as_arrow())?;
         context.register_table("expected_evidence", expected_evidence.into_view())?;

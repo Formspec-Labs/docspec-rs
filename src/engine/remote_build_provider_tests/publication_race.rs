@@ -65,25 +65,6 @@ impl RaceCatalog {
     }
 }
 
-#[cfg(feature = "test-util")]
-pub(super) fn held_generation_catalog(
-    inner: Arc<dyn Catalog>,
-    lifecycle: TableIdent,
-    directory: &Path,
-) -> Arc<RaceCatalog> {
-    Arc::new(RaceCatalog {
-        inner,
-        lifecycle,
-        armed: AtomicBool::new(false),
-        loaded: StdMutex::new(None),
-        rendezvous: Arc::new(Rendezvous {
-            barrier: tokio::sync::Barrier::new(1),
-            metadata: StdMutex::new(Vec::new()),
-            files: Some((directory.to_owned(), "maintenance-old".into())),
-        }),
-    })
-}
-
 #[async_trait]
 impl Catalog for RaceCatalog {
     async fn load_table(&self, ident: &TableIdent) -> iceberg::Result<Table> {
@@ -145,13 +126,6 @@ impl Catalog for RaceCatalog {
             && let Ok(table) = &result
         {
             epoch_handoff::hold_selected(directory, table).await?;
-        }
-        #[cfg(feature = "test-util")]
-        if held
-            && let Some((directory, side)) = &self.rendezvous.files
-            && side == "maintenance-old"
-        {
-            super::maintenance::native_outcome(directory, &result)?;
         }
         result
     }

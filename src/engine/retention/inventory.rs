@@ -241,7 +241,6 @@ impl Engine {
     ) -> Result<Vec<RetentionBoundary>> {
         let lifecycle = &self.inner.lifecycle;
         let budget = &lifecycle.budget;
-        let limit = budget.limits.max_metadata_bytes;
         // Engine::open owns a flat embedded catalog. The maintained SQL adapter
         // scans all namespace rows per listing; recurse here and cost becomes
         // quadratic in dataset count. Injected/hierarchical catalogs need their
@@ -318,7 +317,6 @@ impl Engine {
                 // so retained payload identities never incur a second hash pass.
             }
             let rows = lifecycle.rows(&view).await?;
-            let removal_markers = self.validate_removal_records(&rows, &view)?;
             if restore_owner.is_some() {
                 for (_, _, json) in rows.prefix("removal-state/") {
                     let progress: RemovalProgress = decode(json)?;
@@ -335,10 +333,6 @@ impl Engine {
                     }
                 }
             }
-            let retired = super::retirement::retired_records(&rows, &view, self, |bytes| {
-                inventory.charge(bytes)
-            })?;
-            let retired_records = &retired.records;
             for (key, revision, json) in rows.prefix("") {
                 tokio::task::consume_budget().await;
                 if revision <= 0 || revision > view.revision {
@@ -370,59 +364,10 @@ impl Engine {
                     }
                     continue;
                 }
-                if key.starts_with("owner-protection/") {
-                    let grant: super::owners::OwnerProtection = decode(json)?;
-                    super::owners::validate_grant(&view, key, revision, &grant)?;
-                    if retired_records.contains(&RetainedGeneration {
-                        key: key.into(),
-                        revision,
-                    }) {
-                        continue;
-                    }
-                    for object in &grant.objects {
-                        super::owners::available(&rows, &view, object)?;
-                        inventory.object(object, &origin)?;
-                    }
-                    continue;
-                }
-                if key.starts_with("reference-binding/") {
-                    let binding: super::owners::ReferenceBinding = decode(json)?;
-                    if super::owners::earlier_binding(&rows, &view, key, revision, &binding)? {
-                        if !retired_records.contains(&RetainedGeneration {
-                            key: binding.key,
-                            revision,
-                        }) {
-                            return Err(invalid_inventory(
-                                "superseded binding has no exact retirement",
-                            ));
-                        }
-                        continue;
-                    }
-                    let required = super::owners::validate_binding(
-                        &rows, &view, key, revision, &binding, limit,
-                    )?;
-                    if !retired_records.contains(&RetainedGeneration {
-                        key: binding.key.clone(),
-                        revision,
-                    }) {
-                        inventory.binding(binding, required)?;
-                    }
-                    continue;
-                }
-                if key.starts_with("object-unavailable/") {
-                    let unavailable: super::owners::UnavailableObject = decode(json)?;
-                    if !removal_markers.contains(key)
-                        || key != super::owners::unavailable_key(&unavailable.object.path)
-                        || unavailable.revision != revision
-                        || &crate::catalog::lifecycle_ident(&unavailable.object.owner)
-                            != view.identifier()
-                    {
-                        return Err(invalid_inventory("object unavailability identity differs"));
-                    }
-                    validate_object(&unavailable.object)?;
-                    continue;
-                }
-                if key.starts_with("removal-intent/")
+                if key.starts_with("owner-protection/")
+                    || key.starts_with("reference-binding/")
+                    || key.starts_with("object-unavailable/")
+                    || key.starts_with("removal-intent/")
                     || key.starts_with("removal-state/")
                     || key.starts_with("retirement/")
                     || key.starts_with("availability-retired/")
@@ -430,12 +375,7 @@ impl Engine {
                 {
                     continue;
                 }
-                if super::retirement::retained_key(key)
-                    && retired_records.contains(&RetainedGeneration {
-                        key: key.into(),
-                        revision,
-                    })
-                {
+                if super::retirement::record_retired(&rows, &view, key, revision, budget)? {
                     continue;
                 }
                 inventory.record(key, json, &rows, &origin, Some(budget))?;
@@ -445,14 +385,6 @@ impl Engine {
             }
         }
         boundaries.sort_by(|left, right| left.table.cmp(&right.table));
-        let lifecycle_boundaries = boundaries
-            .iter()
-            .filter(|boundary| boundary.table.ends_with(".lifecycle"))
-            .cloned()
-            .collect::<Vec<_>>();
-        inventory
-            .check_bindings(lifecycle, &lifecycle_boundaries)
-            .await?;
         Ok(boundaries)
     }
 }
@@ -478,7 +410,7 @@ pub(super) fn validate_selection(
                 || release.id != release.dataset.version
                 || release.manifest.owner != release.dataset.dataset
                 || crate::catalog::lifecycle_ident(&release.dataset.dataset).to_string() != table
-                || rows.contains_key(&super::availability::pointer_key(&release.id))
+                || rows.contains_key(&super::retirement::availability_pointer_key(&release.id))
             {
                 return Err(invalid_inventory(
                     "selected authority identity or availability differs",
@@ -516,6 +448,7 @@ fn charge_namespaces(inventory: &mut Inventory, namespaces: &[NamespaceIdent]) -
 /// The caller admits decoding/returned storage. Paths without exact identities
 /// are intentionally excluded: request admission supplies qualified managed inputs
 /// in its separate typed dependency record. No external metadata is opened here.
+#[cfg(test)]
 pub(super) fn reference_roots(
     rows: &crate::catalog::SnapshotRows,
     key: &str,
@@ -566,16 +499,6 @@ pub(super) struct VisitedMetadata {
     pub(super) release_payloads: bool,
 }
 
-struct GrantClaim {
-    reference: super::owners::OwnerProtectionRef,
-    consumer: Id,
-    bindings: Vec<usize>,
-}
-
-struct BindingClaim {
-    required: BTreeMap<String, (ObjectRef, bool)>,
-}
-
 #[derive(Deserialize)]
 pub(super) struct ProgressResult {
     pub(super) id: Id,
@@ -609,9 +532,6 @@ pub(super) struct Inventory {
     pub(super) visited: BTreeMap<String, VisitedMetadata>,
     pub(super) pending: Vec<Pending>,
     pub(super) pending_native: Vec<Pending>,
-    claims: BTreeMap<Id, BTreeMap<String, GrantClaim>>,
-    bindings: Vec<BindingClaim>,
-    binding_scopes: BTreeMap<Id, BTreeMap<Vec<super::owners::OwnerProtectionRef>, usize>>,
     bytes: usize,
     pub(super) limit: usize,
     pub(super) metadata_bytes: usize,
@@ -628,9 +548,6 @@ impl Inventory {
             visited: BTreeMap::new(),
             pending: Vec::new(),
             pending_native: Vec::new(),
-            claims: BTreeMap::new(),
-            bindings: Vec::new(),
-            binding_scopes: BTreeMap::new(),
             bytes: 0,
             limit,
             metadata_bytes: 0,
@@ -662,130 +579,6 @@ impl Inventory {
         let mut result = Self::new(&[], limit)?;
         result.required_paths = Some(BTreeSet::new());
         Ok(result)
-    }
-
-    fn binding(
-        &mut self,
-        binding: super::owners::ReferenceBinding,
-        required: Vec<ObjectRef>,
-    ) -> Result<()> {
-        let existing = self
-            .binding_scopes
-            .get(&binding.consumer)
-            .and_then(|scopes| scopes.get(&binding.protections))
-            .copied();
-        let index = if let Some(index) = existing {
-            index
-        } else {
-            let bytes =
-                inputs::metadata_size(&(&binding.consumer, &binding.protections), self.limit)?;
-            self.charge(bytes.saturating_mul(4).saturating_add(512))?;
-            let index = self.bindings.len();
-            self.bindings.push(BindingClaim {
-                required: BTreeMap::new(),
-            });
-            self.binding_scopes
-                .entry(binding.consumer.clone())
-                .or_default()
-                .insert(binding.protections.clone(), index);
-            index
-        };
-        for object in required {
-            if let Some((previous, _)) = self.bindings[index].required.get(&object.path) {
-                if previous != &object {
-                    return Err(invalid_inventory("owner claim identity differs"));
-                }
-            } else {
-                self.charge(reference_bytes(&object).saturating_add(object.path.len()))?;
-                self.bindings[index]
-                    .required
-                    .insert(object.path.clone(), (object, false));
-            }
-        }
-        if existing.is_some() {
-            return Ok(());
-        }
-        for reference in binding.protections {
-            if self
-                .claims
-                .get(&reference.owner)
-                .is_none_or(|claims| !claims.contains_key(&reference.token))
-            {
-                let bytes = inputs::metadata_size(&(&reference, &binding.consumer), self.limit)?;
-                self.charge(bytes.saturating_mul(4).saturating_add(512))?;
-            }
-            self.charge(32)?;
-            let claim = self
-                .claims
-                .entry(reference.owner.clone())
-                .or_default()
-                .entry(reference.token.clone())
-                .or_insert_with(|| GrantClaim {
-                    reference: reference.clone(),
-                    consumer: binding.consumer.clone(),
-                    bindings: Vec::new(),
-                });
-            if claim.reference != reference || claim.consumer != binding.consumer {
-                return Err(invalid_inventory(
-                    "owner token has conflicting consumer bindings",
-                ));
-            }
-            claim.bindings.push(index);
-        }
-        Ok(())
-    }
-
-    async fn check_bindings(
-        &mut self,
-        lifecycle: &crate::catalog::Lifecycle,
-        boundaries: &[RetentionBoundary],
-    ) -> Result<()> {
-        for (owner, claims) in &self.claims {
-            let ident = crate::catalog::lifecycle_ident(owner);
-            let name = ident.to_string();
-            let index = boundaries
-                .binary_search_by(|boundary| boundary.table.cmp(&name))
-                .map_err(|_| invalid_inventory("consumer refers to an unknown owner"))?;
-            let table = lifecycle.catalog.load_table(&ident).await?;
-            if table.metadata_location_result()? != boundaries[index].metadata {
-                return Err(Error::refusal(
-                    "stale_authority",
-                    "owner changed during protection inspection; retry the inspection",
-                ));
-            }
-            let view = View {
-                revision: table.metadata().last_sequence_number(),
-                table,
-                logical_identifier: ident.clone(),
-            };
-            let rows = lifecycle.rows(&view).await?;
-            for (token, claim) in claims {
-                tokio::task::consume_budget().await;
-                let (revision, grant) = super::owners::read_retained::<
-                    super::owners::OwnerProtection,
-                >(&rows, token, self.limit)?
-                .ok_or_else(|| invalid_inventory("consumer refers to a missing owner token"))?;
-                super::owners::validate_grant(&view, token, revision, &grant)?;
-                super::owners::validate_reference(&claim.reference, &grant, &claim.consumer)?;
-                super::owners::check_grant_active(
-                    &rows,
-                    &view,
-                    token,
-                    revision,
-                    &lifecycle.budget,
-                )?;
-                for index in &claim.bindings {
-                    super::owners::cover_required(
-                        self.bindings[*index].required.values_mut(),
-                        &grant,
-                    )?;
-                }
-            }
-        }
-        for binding in &self.bindings {
-            super::owners::check_covered(binding.required.values())?;
-        }
-        Ok(())
     }
 
     fn into_references(self) -> Result<Vec<ObjectRef>> {

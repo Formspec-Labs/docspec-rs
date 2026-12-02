@@ -123,27 +123,16 @@ async fn authority_reuses_its_result_identity_without_lending_protection_to_unkn
     let lifecycle = &engine.inner.lifecycle;
     let dataset = id("consumer");
     let mut view = lifecycle.open(&dataset).await.unwrap();
-    for (version, known) in [("known", true), ("unknown", false)] {
+    for version in ["known", "unknown"] {
         let release = release(root.path(), dataset.as_str(), version);
         let key = format!("result/{version}");
         let authority = selected_authority(&release, view.revision + 1);
-        let scope =
-            known.then(|| ReferenceProtections::empty(&dataset, &lifecycle.budget).unwrap());
-        let mut records =
-            completion_records(&dataset, &view, &key, &release, scope.as_ref()).unwrap();
+        let mut records = completion_records(&key, &release).unwrap();
         records.push(record("authority", authority).unwrap());
         view = lifecycle.commit(&view, records).await.unwrap();
 
         let rows = lifecycle.rows(&view).await.unwrap();
         assert!(!rows.contains_key(&super::super::owners::binding_key("authority")));
-        assert_eq!(
-            engine
-                .retained_protections(&view, &key)
-                .await
-                .unwrap()
-                .is_some(),
-            known,
-        );
         let objects = direct_objects(&release);
         assert!(
             objects
@@ -529,62 +518,5 @@ async fn oversized_roots_refuse_before_following_missing_metadata() {
             .unwrap()
             .code(),
         "metadata_capacity"
-    );
-}
-
-#[tokio::test]
-async fn repeated_bindings_share_claim_memory_and_owner_changes_refuse_inspection() {
-    use super::super::owners::{OwnerProtectionRef, ReferenceBinding};
-    let root = tempfile::tempdir().unwrap();
-    let engine = Engine::open(root.path().join("workspace"), limits())
-        .await
-        .unwrap();
-    let lifecycle = &engine.inner.lifecycle;
-    let owner = id("owner");
-    let view = lifecycle.open(&owner).await.unwrap();
-    let boundary = RetentionBoundary {
-        table: view.identifier().to_string(),
-        metadata: view.table.metadata_location_result().unwrap().to_owned(),
-        revision: view.revision,
-    };
-    let binding = ReferenceBinding {
-        consumer: id("consumer"),
-        key: "generation/fixture".into(),
-        revision: 1,
-        digest: "0".repeat(64),
-        protections: vec![OwnerProtectionRef {
-            owner,
-            token: "owner-protection/fixture".into(),
-            table_uuid: view.table.metadata().uuid().to_string(),
-            revision: 1,
-        }],
-    };
-    let required = vec![object(root.path(), "owner", "manifest.json")];
-    let mut inventory = Inventory::new(&[], limits().max_metadata_bytes).unwrap();
-    inventory
-        .binding(binding.clone(), required.clone())
-        .unwrap();
-    let bytes = inventory.bytes;
-    // Many retained claims can share one immutable token. Their inspection must
-    // not retain repeated grant obligations or consume another owner allowance.
-    for _ in 0..100 {
-        inventory
-            .binding(binding.clone(), required.clone())
-            .unwrap();
-    }
-    assert_eq!(inventory.bytes, bytes);
-    assert_eq!(inventory.claims.len(), 1);
-    assert_eq!(inventory.claims.values().next().unwrap().len(), 1);
-    lifecycle
-        .commit(&view, vec![record("fixture-change", true).unwrap()])
-        .await
-        .unwrap();
-    assert_eq!(
-        inventory
-            .check_bindings(lifecycle, &[boundary])
-            .await
-            .unwrap_err()
-            .code(),
-        "stale_authority"
     );
 }

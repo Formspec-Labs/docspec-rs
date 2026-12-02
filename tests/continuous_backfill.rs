@@ -647,7 +647,7 @@ async fn parent_abandonment_survives_reopen_and_keeps_completed_files() {
 }
 
 #[tokio::test]
-async fn selected_parent_retries_exact_child_after_successor_and_honors_availability() {
+async fn selected_parent_retries_exact_child_after_successor() {
     let root = tempfile::tempdir().unwrap();
     let (engine, base, _) = fixture(root.path(), false).await;
     let request = continuous(&base);
@@ -661,19 +661,9 @@ async fn selected_parent_retries_exact_child_after_successor_and_honors_availabi
         ))
         .await
         .unwrap();
-    let retirement = engine
-        .plan_availability_retirement(
-            &base.dataset.dataset,
-            &id("retire-base"),
-            &base.id,
-            "end independent base availability",
-        )
-        .await
-        .unwrap();
-    engine.retire_availability(&retirement).await.unwrap();
     drop(engine);
     // Withhold original admission files in this isolated fixture. Retry must use
-    // the selected child's metadata without reopening the retired base payload.
+    // the selected child's metadata without reopening the base payload.
     let source = &base.dataset.groups["source"];
     let mut paths = vec![
         root.path().join("input.parquet"),
@@ -722,38 +712,6 @@ async fn selected_parent_retries_exact_child_after_successor_and_honors_availabi
     for (path, saved) in retained {
         std::fs::rename(saved, path).unwrap();
     }
-    let retirement = engine
-        .plan_availability_retirement(
-            &base.dataset.dataset,
-            &id("retire-child"),
-            &completed.id,
-            "end selected child availability",
-        )
-        .await
-        .unwrap();
-    engine.retire_availability(&retirement).await.unwrap();
-    let before = engine.inspect(&base.dataset.dataset).await.unwrap();
-    drop(engine);
-    let engine = Engine::open(root.path().join("workspace"), limits())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .continuous_backfill(&request)
-            .await
-            .unwrap_err()
-            .code(),
-        "availability_retired"
-    );
-    assert_eq!(
-        engine
-            .plan_continuous_backfill(&request)
-            .await
-            .unwrap_err()
-            .code(),
-        "availability_retired"
-    );
-    assert_eq!(engine.inspect(&base.dataset.dataset).await.unwrap(), before);
 }
 
 async fn lifecycle_revisions(root: &Path) -> BTreeMap<String, i64> {

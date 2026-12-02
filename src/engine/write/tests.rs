@@ -1023,7 +1023,12 @@ async fn identity_sql_intake_fast_path_bypasses_datafusion_on_initial_build() {
     writer.close().unwrap();
     let digest = storage::digest(&input_path).unwrap().0;
 
-    let engine = Engine::open(root.path().join("workspace"), Limits::default())
+    let limits = Limits {
+        // This three-row fixture needs no full default 32 GiB scratch reservation.
+        scratch_bytes: 64 << 20,
+        ..Limits::default()
+    };
+    let engine = Engine::open(root.path().join("workspace"), limits)
         .await
         .unwrap();
     let fast_spec = RunSpec {
@@ -1115,7 +1120,12 @@ async fn native_uint64_and_binary_support_across_build_update_query_read_keys_an
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    let engine = Engine::open(root.path().join("workspace"), Limits::default())
+    let limits = Limits {
+        // This three-row fixture needs no full default 32 GiB scratch reservation.
+        scratch_bytes: 64 << 20,
+        ..Limits::default()
+    };
+    let engine = Engine::open(root.path().join("workspace"), limits)
         .await
         .unwrap();
     let build_spec = RunSpec {

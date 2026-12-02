@@ -38,7 +38,7 @@ pub(crate) use pinned::{
 pub mod external_overlay;
 #[cfg(feature = "remote")]
 pub mod remote;
-pub(crate) mod removal;
+pub mod removal;
 mod scan_metrics;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(inline)]

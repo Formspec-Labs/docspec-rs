@@ -920,6 +920,3 @@ fn check_stage_order(attempt_key: &str, staged_key: &str, rows: &SnapshotRows) -
     }
     Ok(())
 }
-
-#[cfg(all(test, feature = "remote", feature = "test-util", unix))]
-mod stage_removal_tests;

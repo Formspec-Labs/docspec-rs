@@ -212,10 +212,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
         .await
         .unwrap()
         .unwrap();
-    let build_protections = engine
-        .retained_protections(&build_view, "readback/build-1")
-        .await
-        .unwrap();
     assert_eq!(
         engine
             .select_prepared_with_policy(
@@ -223,7 +219,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &build_op,
                 Retained {
                     value: build_rb.release.clone(),
-                    protections: build_protections,
                 },
                 None,
                 Some(&policy_id),
@@ -296,10 +291,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &refresh_op,
                 Retained {
                     value: refresh_rb.release.clone(),
-                    protections: engine
-                        .retained_protections(&view, "readback/refresh-1")
-                        .await
-                        .unwrap(),
                 },
                 None,
                 Some(&policy_id),
@@ -358,12 +349,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
         )
         .await
         .unwrap();
-    let view = engine
-        .inner
-        .lifecycle
-        .open(&refresh_spec.dataset)
-        .await
-        .unwrap();
     assert_eq!(
         engine
             .select_prepared(
@@ -371,10 +356,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &refresh_op,
                 Retained {
                     value: refresh_rb.release.clone(),
-                    protections: engine
-                        .retained_protections(&view, "readback/refresh-1")
-                        .await
-                        .unwrap(),
                 },
                 None,
             )
@@ -390,10 +371,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &refresh_op,
                 Retained {
                     value: refresh_rb.release.clone(),
-                    protections: engine
-                        .retained_protections(&view, "readback/refresh-1")
-                        .await
-                        .unwrap(),
                 },
                 None,
                 Some(&other_policy_id),
@@ -410,10 +387,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &refresh_op,
                 Retained {
                     value: refresh_rb.release.clone(),
-                    protections: engine
-                        .retained_protections(&view, "readback/refresh-1")
-                        .await
-                        .unwrap(),
                 },
                 None,
                 Some(&policy_id),
@@ -472,10 +445,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &done_op,
                 Retained {
                     value: completed.clone(),
-                    protections: engine
-                        .retained_protections(&done_view, "readback/refresh-done")
-                        .await
-                        .unwrap(),
                 },
                 None,
                 Some(&policy_id),
@@ -492,10 +461,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &done_op,
                 Retained {
                     value: completed.clone(),
-                    protections: engine
-                        .retained_protections(&done_view, "readback/refresh-done")
-                        .await
-                        .unwrap(),
                 },
                 None,
             )
@@ -520,12 +485,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
         )
         .await
         .unwrap();
-    let done_view = engine
-        .inner
-        .lifecycle
-        .open(&refresh_done_spec.dataset)
-        .await
-        .unwrap();
     assert_eq!(
         engine
             .select_prepared(
@@ -533,10 +492,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &done_op,
                 Retained {
                     value: completed.clone(),
-                    protections: engine
-                        .retained_protections(&done_view, "readback/refresh-done")
-                        .await
-                        .unwrap(),
                 },
                 None,
             )
@@ -552,10 +507,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &done_op,
                 Retained {
                     value: completed.clone(),
-                    protections: engine
-                        .retained_protections(&done_view, "readback/refresh-done")
-                        .await
-                        .unwrap(),
                 },
                 None,
                 Some(&other_policy_id),
@@ -572,10 +523,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &done_op,
                 Retained {
                     value: completed.clone(),
-                    protections: engine
-                        .retained_protections(&done_view, "readback/refresh-done")
-                        .await
-                        .unwrap(),
                 },
                 None,
                 Some(&policy_id),
@@ -607,7 +554,6 @@ async fn select_prepared_with_policy_enforces_requested_policy_across_refresh_an
                 &done_op,
                 Retained {
                     value: completed.clone(),
-                    protections: None,
                 },
                 None,
                 Some(&policy_id),

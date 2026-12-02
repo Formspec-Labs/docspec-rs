@@ -594,7 +594,6 @@ impl Engine {
                     logical_identifier: ident.clone(),
                 };
                 let rows = lifecycle.rows(&view).await?;
-                self.validate_removal_records(&rows, &view)?;
                 check_removals_finished(&rows, &lifecycle.budget)?;
                 source_authority(&rows)?;
                 for object in closure {

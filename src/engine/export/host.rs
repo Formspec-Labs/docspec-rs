@@ -161,6 +161,3 @@ pub(super) fn native_identity(file: &File) -> Result<(u64, u64)> {
         ))
     }
 }
-
-#[cfg(all(test, feature = "test-util", unix))]
-mod tests;

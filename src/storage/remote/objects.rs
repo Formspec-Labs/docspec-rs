@@ -442,7 +442,11 @@ impl RemoteRemoval {
         self
     }
 
-    pub(crate) fn check(&self, generation: uuid::Uuid, expected: &[ObjectRef]) -> Result<()> {
+    /// Checks that this temporary authority covers the exact generation and objects.
+    ///
+    /// # Errors
+    /// Refuses expired credentials, mismatched generations, or unexpected objects.
+    pub fn check(&self, generation: uuid::Uuid, expected: &[ObjectRef]) -> Result<()> {
         if generation != self.generation
             || removal_now()? >= self.expires
             || expected
@@ -454,14 +458,22 @@ impl RemoteRemoval {
         Ok(())
     }
 
-    pub(crate) fn check_plan(&self, generation: uuid::Uuid, expected: &[ObjectRef]) -> Result<()> {
+    /// Checks that this temporary authority matches the exact candidate set cardinality.
+    ///
+    /// # Errors
+    /// Refuses mismatched counts, generations, expired credentials, or unexpected objects.
+    pub fn check_plan(&self, generation: uuid::Uuid, expected: &[ObjectRef]) -> Result<()> {
         if expected.len() != self.exact.len() {
             return Err(removal_authority());
         }
         self.check(generation, expected)
     }
 
-    pub(crate) async fn remove(
+    /// Verifies and deletes one authorized object using the configured audit mode.
+    ///
+    /// # Errors
+    /// Refuses expired credentials, mismatched identity, or remote transport errors.
+    pub async fn remove(
         &self,
         reader: &RemoteObjects,
         expected: &ObjectRef,
@@ -471,7 +483,11 @@ impl RemoteRemoval {
             .await
     }
 
-    pub(crate) async fn remove_with_audit(
+    /// Verifies and deletes one authorized object with explicit `deep_audit` control.
+    ///
+    /// # Errors
+    /// Refuses expired credentials, mismatched identity, or remote transport errors.
+    pub async fn remove_with_audit(
         &self,
         reader: &RemoteObjects,
         expected: &ObjectRef,
@@ -527,7 +543,11 @@ impl RemoteRemoval {
             .await
     }
 
-    pub(crate) async fn absent(&self, expected: &ObjectRef, budget: &Budget) -> Result<bool> {
+    /// Returns `true` when the authorized object is confirmed absent via `HEAD`.
+    ///
+    /// # Errors
+    /// Refuses expired credentials, scope mismatches, or remote transport errors.
+    pub async fn absent(&self, expected: &ObjectRef, budget: &Budget) -> Result<bool> {
         self.check(self.generation, std::slice::from_ref(expected))?;
         let key = self.objects.scope.key(&expected.path)?;
         let actor = self.clone();
@@ -1045,15 +1065,36 @@ impl RemoteObjects {
         source: PathBuf,
         budget: &Budget,
     ) -> Result<ObjectRef> {
+        self.upload_file_checked(expected, None, source, budget)
+            .await
+    }
+
+    async fn upload_file_checked(
+        &self,
+        expected: &ObjectRef,
+        expected_sha256: Option<&str>,
+        source: PathBuf,
+        budget: &Budget,
+    ) -> Result<ObjectRef> {
         use md5::Digest as _;
+        use sha2::Sha256;
 
         let key = self.scope.key(&expected.path)?;
+        if expected.digest.is_empty() && expected_sha256.is_none() {
+            return Err(source_changed());
+        }
+        if let Some(sha) = expected_sha256
+            && !crate::evidence::valid_sha256_hex(sha)
+        {
+            return Err(source_changed());
+        }
         if expected.bytes > MAX_UPLOAD_BYTES {
             return Err(Error::refusal(
                 "capacity",
                 "remote transfer exceeds bounded part inventory",
             ));
         }
+        let expected_sha256 = expected_sha256.map(str::to_owned);
         if expected.bytes <= CHUNK as u64 {
             let size = usize::try_from(expected.bytes)
                 .map_err(|_| Error::refusal("capacity", "file transfer size is not addressable"))?;
@@ -1074,7 +1115,8 @@ impl RemoteObjects {
                     }
                     let mut bytes = vec![0; size];
                     let mut total = 0usize;
-                    let mut hasher = blake3::Hasher::new();
+                    let mut hasher = (!expected.digest.is_empty()).then(blake3::Hasher::new);
+                    let mut sha = expected_sha256.as_ref().map(|_| Sha256::new());
                     let mut md5_hasher = md5::Md5::new();
                     while total < size {
                         let end = total.saturating_add(65536).min(size);
@@ -1083,13 +1125,27 @@ impl RemoteObjects {
                             return Err(source_changed());
                         }
                         let slice = &bytes[total..total + read];
-                        hasher.update(slice);
+                        if let Some(blake) = hasher.as_mut() {
+                            blake.update(slice);
+                        }
+                        if let Some(sha_hasher) = sha.as_mut() {
+                            sha_hasher.update(slice);
+                        }
                         md5_hasher.update(slice);
                         total += read;
                     }
+                    let blake3_mismatch = hasher
+                        .is_some_and(|blake| blake.finalize().to_hex().as_str() != expected.digest);
+                    let sha256_mismatch = match (sha, expected_sha256.as_deref()) {
+                        (Some(sha_hasher), Some(exp)) => {
+                            format!("{:x}", sha_hasher.finalize()) != exp
+                        }
+                        _ => false,
+                    };
                     if source.read(&mut [0; 1])? != 0
                         || source.metadata()?.len() != expected.bytes
-                        || hasher.finalize().to_hex().as_str() != expected.digest
+                        || blake3_mismatch
+                        || sha256_mismatch
                     {
                         return Err(source_changed());
                     }
@@ -1126,7 +1182,8 @@ impl RemoteObjects {
                     let mut composite_md5 = md5::Md5::new();
                     let mut part_count = 0_u64;
                     let copied = async {
-                        let mut hasher = blake3::Hasher::new();
+                        let mut hasher = (!expected.digest.is_empty()).then(blake3::Hasher::new);
+                        let mut sha = expected_sha256.as_ref().map(|_| Sha256::new());
                         let mut total = 0_u64;
                         loop {
                             let mut bytes = vec![0; part_bytes];
@@ -1148,15 +1205,30 @@ impl RemoteObjects {
                                 return Err(source_changed());
                             }
                             bytes.truncate(filled);
-                            hasher.update(&bytes);
+                            if let Some(blake) = hasher.as_mut() {
+                                blake.update(&bytes);
+                            }
+                            if let Some(sha_hasher) = sha.as_mut() {
+                                sha_hasher.update(&bytes);
+                            }
                             composite_md5.update(md5::Md5::digest(&bytes));
                             part_count += 1;
                             writer.write(bytes).await.map_err(write_error)?;
                             tokio::task::yield_now().await;
                         }
+                        let blake3_mismatch = hasher.is_some_and(|blake| {
+                            blake.finalize().to_hex().as_str() != expected.digest
+                        });
+                        let sha256_mismatch = match (sha, expected_sha256.as_deref()) {
+                            (Some(sha_hasher), Some(exp)) => {
+                                format!("{:x}", sha_hasher.finalize()) != exp
+                            }
+                            _ => false,
+                        };
                         if total != expected.bytes
                             || source.metadata()?.len() != expected.bytes
-                            || hasher.finalize().to_hex().as_str() != expected.digest
+                            || blake3_mismatch
+                            || sha256_mismatch
                         {
                             return Err(source_changed());
                         }
@@ -1474,7 +1546,7 @@ impl RemoteObjects {
             return Err(mismatch());
         }
         let mut sha = Sha256::new();
-        let mut blake = blake3::Hasher::new();
+        let mut blake = (!expected.digest.is_empty()).then(blake3::Hasher::new);
         let mut total = 0_u64;
         if expected.bytes != 0 {
             let reader = self.operator.reader(&key).await.map_err(|_| read_error())?;
@@ -1491,13 +1563,17 @@ impl RemoteObjects {
                 }
                 for slice in buffer {
                     sha.update(&slice);
-                    blake.update(&slice);
+                    if let Some(hasher) = blake.as_mut() {
+                        hasher.update(&slice);
+                    }
                 }
             }
         }
+        let blake3_mismatch =
+            blake.is_some_and(|hasher| hasher.finalize().to_hex().as_str() != expected.digest);
         if total != expected.bytes
             || format!("{:x}", sha.finalize()) != expected_sha256
-            || blake.finalize().to_hex().as_str() != expected.digest
+            || blake3_mismatch
         {
             return Err(mismatch());
         }
@@ -1559,7 +1635,8 @@ impl RemoteObjects {
 
         if bytes.len() as u64 != expected.bytes
             || crate::evidence::sha256_hex(&bytes) != expected_sha256
-            || blake3::hash(&bytes).to_hex().as_str() != expected.digest
+            || (!expected.digest.is_empty()
+                && blake3::hash(&bytes).to_hex().as_str() != expected.digest)
         {
             return Err(source_changed());
         }
@@ -1676,7 +1753,10 @@ impl RemoteObjects {
         if already_present {
             return Ok(false);
         }
-        match self.upload_file(expected, source, budget).await {
+        match self
+            .upload_file_checked(expected, Some(expected_sha256), source, budget)
+            .await
+        {
             Ok(_) => {
                 let confirmed = if deep_audit {
                     self.verify_if_present_with_sha256(expected, expected_sha256, budget)

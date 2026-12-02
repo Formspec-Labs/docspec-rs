@@ -30,7 +30,6 @@ pub(super) fn captures_source(request: &OperationRequest) -> bool {
 pub(super) struct PreparedAdmission {
     boundary: String,
     pub dependencies: AdmissionDependencies,
-    pub protections: super::retention::owners::ReferenceProtections,
     _memory: OwnedSemaphorePermit,
 }
 
@@ -50,7 +49,7 @@ impl PreparedAdmission {
 
     pub(super) fn records(
         &self,
-        view: &View,
+        _view: &View,
         spec: &OperationRequest,
         records: &mut Vec<(String, serde_json::Value)>,
     ) -> Result<()> {
@@ -58,19 +57,6 @@ impl PreparedAdmission {
             dependencies_key(spec.operation()),
             &self.dependencies,
         )?);
-        // These are independently retained roots. Bind each in the same guarded
-        // commit, reusing the owner references acquired before consumer locking.
-        let bindings = records
-            .iter()
-            .filter(|(key, _)| {
-                key.starts_with("operation/")
-                    || key.starts_with("request/")
-                    || key.starts_with("request-dependencies/")
-                    || key.starts_with("backfill/")
-            })
-            .map(|(key, value)| self.protections.binding(spec.dataset(), view, key, value))
-            .collect::<Result<Vec<_>>>()?;
-        records.extend(bindings);
         Ok(())
     }
 }
@@ -151,11 +137,6 @@ impl Engine {
         }) {
             return Err(invalid());
         }
-        // This record kind was introduced with atomic protection bindings; its
-        // presence with no binding is corruption, not an older legacy format.
-        self.retained_protections(view, &key)
-            .await?
-            .ok_or_else(invalid)?;
         Ok(Some(dependencies))
     }
 
@@ -313,13 +294,6 @@ impl Engine {
                     "admitted input roots exceed metadata allowance",
                 ));
             }
-            // Decoding is finished. Do not keep a temporary decoding allowance while
-            // the shared collector admits its own temporary metadata work.
-            let pins_memory = memory
-                .split(release_bytes.saturating_mul(4))
-                .ok_or_else(|| {
-                    Error::refusal("metadata_capacity", "input pin allowance exhausted")
-                })?;
             let retained = memory
                 .split(
                     dependency_bytes
@@ -330,29 +304,10 @@ impl Engine {
                     Error::refusal("metadata_capacity", "input dependency allowance exhausted")
                 })?;
             drop(memory);
-            let mut protections = self.protect_releases(spec.dataset(), &releases).await?;
             drop(releases);
-            drop(pins_memory);
-            if !dependencies.inputs.is_empty() {
-                let objects = dependencies.inputs.values().cloned().collect::<Vec<_>>();
-                protections.merge(self.protect_objects(spec.dataset(), &objects).await?)?;
-            }
-            for source in dependencies.input_sources.values() {
-                protections.merge(
-                    self.protect_objects(spec.dataset(), &source.objects)
-                        .await?,
-                )?;
-            }
-            if let Some(source) = &dependencies.update_source {
-                protections.merge(
-                    self.protect_objects(spec.dataset(), &source.objects)
-                        .await?,
-                )?;
-            }
             Ok(PreparedAdmission {
                 boundary,
                 dependencies,
-                protections,
                 _memory: retained,
             })
         })

@@ -78,13 +78,6 @@ async fn material(engine: &Engine, dataset: &Id) -> BTreeMap<String, (i64, Value
             found.insert(key.into(), (revision, serde_json::from_str(json).unwrap()));
         }
     }
-    let keys = found.keys().cloned().collect::<BTreeSet<_>>();
-    for (key, revision, json) in rows.prefix("reference-binding/") {
-        let value: Value = serde_json::from_str(json).unwrap();
-        if value["key"].as_str().is_some_and(|key| keys.contains(key)) {
-            found.insert(key.into(), (revision, value));
-        }
-    }
     found
 }
 
@@ -147,27 +140,14 @@ async fn legacy_ack(
         output: prepared.table.metadata.clone(),
         dependencies: prepared.dependencies.clone(),
     };
-    let request = OperationRequest::Backfill(spec.clone());
-    let protections = engine
-        .request_protections(&view, &spec.operation)
-        .await
-        .unwrap();
-    let records = completion_records(
-        request.dataset(),
-        &view,
-        &key,
-        &completion,
-        protections.as_ref(),
-    )
-    .unwrap();
+    let records = completion_records(&key, &completion).unwrap();
     let view = engine.inner.lifecycle.commit(&view, records).await.unwrap();
     let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
     let (revision, _, value) = rows.get_record::<Value>(&key).unwrap().unwrap();
     (key, revision, value)
 }
 // Encode a real native target with the exact missing-version shape produced by
-// older engines. Only retained proof metadata changes in this compatibility
-// fixture; source, target, manifest, key and ownership bindings stay exact.
+// older engines.
 async fn legacy_readback(engine: &Engine, spec: &BackfillSpec) {
     let view = engine.inner.lifecycle.open(&spec.dataset).await.unwrap();
     let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
@@ -184,9 +164,7 @@ async fn legacy_readback(engine: &Engine, spec: &BackfillSpec) {
         .await
         .unwrap()
         .unwrap();
-    let protections = engine.retained_protections(&view, &key).await.unwrap();
-    let records =
-        completion_records(&spec.dataset, &view, &key, &release, protections.as_ref()).unwrap();
+    let records = completion_records(&key, &release).unwrap();
     engine.inner.lifecycle.commit(&view, records).await.unwrap();
     let records = engine.inspect(&spec.dataset).await.unwrap();
     assert!(records[&key].get("scalar_validator").is_none());
@@ -196,18 +174,6 @@ async fn prepared(engine: &Engine, spec: &BackfillSpec) -> PreparedCompletion {
     let view = engine.inner.lifecycle.open(&spec.dataset).await.unwrap();
     let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
     serde_json::from_str(rows.prefix("backfill-prepared/").next().unwrap().2).unwrap()
-}
-async fn retire(engine: &Engine, spec: &BackfillSpec, keys: &[String]) {
-    let plan = engine
-        .plan_phase_retirement(
-            &spec.dataset,
-            &id("prior-validator"),
-            keys,
-            "end prior validation phase promise",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&plan).await.unwrap();
 }
 async fn check_values(engine: &Engine, release: &ReleasePin) {
     let mut stream = engine.read_group(release, "next").await.unwrap();
@@ -314,17 +280,7 @@ async fn unselected_scalar_readback_requires_current_ack_but_completed_result_st
         .unwrap()
         .clone();
     let retained: ReleasePin = serde_json::from_value(before[&readback_key].clone()).unwrap();
-    let keys = before
-        .keys()
-        .filter(|key| {
-            key.starts_with("phase/backfill/")
-                || key.starts_with("backfill-prepared/")
-                || key.starts_with("backfill-validation/")
-        })
-        .cloned()
-        .collect::<Vec<_>>();
     let original = material(&engine, &spec.dataset).await;
-    retire(&engine, &spec, &keys).await;
     let legacy = legacy_ack(&engine, &base, &spec, &prepared, None).await;
     std::fs::remove_file(root.path().join("input.parquet")).unwrap();
     assert_eq!(
@@ -389,163 +345,4 @@ async fn prior_scalar_ack_cannot_hide_missing_current_check_inputs() {
     );
     assert_eq!(material(&engine, &spec.dataset).await, original);
     std::fs::write(path, bytes).unwrap();
-}
-
-#[tokio::test]
-async fn scalar_readback_validator_inspects_once_before_current_ack_reuse() {
-    let (_root, engine, base, spec) = fixture().await;
-    assert_eq!(
-        engine
-            .backfill_until(&spec, "readback")
-            .await
-            .unwrap_err()
-            .code(),
-        "injected_failure"
-    );
-    let before = engine.inspect(&spec.dataset).await.unwrap();
-    let key = before
-        .keys()
-        .find(|key| key.starts_with("backfill-validation/"))
-        .unwrap()
-        .clone();
-    retire(&engine, &spec, &[key]).await;
-    let readback_key = before
-        .keys()
-        .find(|key| key.starts_with("backfill-readback/"))
-        .unwrap();
-    let readback: ReleasePin = serde_json::from_value(before[readback_key].clone()).unwrap();
-    let source = &base.dataset.groups["source"];
-    let output = &readback.dataset.groups[spec.group.as_str()];
-    let binding = &readback.dataset.computed[spec.group.as_str()];
-    let request = OperationRequest::Backfill(spec.clone());
-    let view = engine.inner.lifecycle.open(&spec.dataset).await.unwrap();
-    let operation: Operation = engine
-        .inner
-        .lifecycle
-        .get(&view, &format!("operation/{}", spec.operation))
-        .await
-        .unwrap()
-        .unwrap();
-    let protections = engine
-        .request_protections(&view, &spec.operation)
-        .await
-        .unwrap();
-    let readback_protections = engine
-        .retained_protections(&view, readback_key)
-        .await
-        .unwrap();
-    let mut checks = super::super::verification::Checks::composition();
-    for expected in [1, 1] {
-        engine
-            .validate_scalar_group(
-                &request,
-                &operation,
-                origins::ScalarOriginBinding {
-                    source,
-                    group: output,
-                    definition: &binding.definition,
-                    input_fields: &binding.input_fields,
-                    native_field_ids: &binding.native_field_ids,
-                },
-                protections.as_ref(),
-                binding.origins.as_ref(),
-                readback_protections.as_ref(),
-                &mut checks,
-            )
-            .await
-            .unwrap();
-        assert_eq!(checks.report.tables_checked, expected);
-        assert_eq!(checks.report.data_files_checked, Some(expected));
-        assert_eq!(checks.report.sampled_files, expected);
-        checks.compose();
-    }
-}
-
-#[tokio::test]
-async fn current_scalar_readback_retains_validation_after_phase_retirement() {
-    let (root, engine, base, spec) = fixture().await;
-    assert_eq!(
-        engine
-            .backfill_until(&spec, "readback")
-            .await
-            .unwrap_err()
-            .code(),
-        "injected_failure"
-    );
-    let before = engine.inspect(&spec.dataset).await.unwrap();
-    let readback_key = before
-        .keys()
-        .find(|key| key.starts_with("backfill-readback/"))
-        .unwrap()
-        .clone();
-    assert_eq!(before[&readback_key]["scalar_validator"], VALIDATOR);
-    let retained: ReleasePin = serde_json::from_value(before[&readback_key].clone()).unwrap();
-    let keys = before
-        .keys()
-        .filter(|key| {
-            key.starts_with("phase/backfill/")
-                || key.starts_with("backfill-prepared/")
-                || key.starts_with("backfill-validation/")
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let view = engine.inner.lifecycle.open(&spec.dataset).await.unwrap();
-    let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
-    let generations = keys
-        .iter()
-        .map(|key| (key.clone(), rows.revision(key).unwrap()))
-        .collect::<BTreeMap<_, _>>();
-    drop(rows);
-    retire(&engine, &spec, &keys).await;
-    let mut sibling = spec.clone();
-    sibling.operation = id("sibling");
-    sibling.group = id("double");
-    sibling.group_definition = "double-v1".into();
-    sibling.fields = vec![ComputedField {
-        id: 11,
-        name: "double_id".into(),
-        expression: "id * 2".into(),
-    }];
-    let sibling_release = engine.backfill(&sibling).await.unwrap();
-    std::fs::remove_file(root.path().join("input.parquet")).unwrap();
-    drop(engine);
-    let engine = Engine::open(root.path().join("workspace"), limits())
-        .await
-        .unwrap();
-    let completed = engine.backfill(&spec).await.unwrap();
-    assert_eq!(
-        completed.dataset.groups[spec.group.as_str()],
-        retained.dataset.groups[spec.group.as_str()]
-    );
-    assert_eq!(
-        completed.dataset.groups[sibling.group.as_str()],
-        sibling_release.dataset.groups[sibling.group.as_str()]
-    );
-    check_values(&engine, &completed).await;
-    let view = engine.inner.lifecycle.open(&spec.dataset).await.unwrap();
-    let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
-    for (key, revision) in generations {
-        assert_eq!(
-            rows.revision(&key),
-            Some(revision),
-            "retired phase generation must not resurrect: {key}"
-        );
-    }
-    let after = engine.inspect(&spec.dataset).await.unwrap();
-    assert_eq!(after[&readback_key], before[&readback_key]);
-    assert!(
-        after
-            .iter()
-            .filter(|(key, _)| key.starts_with(&format!("backfill-readback/{}/", spec.operation)))
-            .all(|(_, value)| value["scalar_validator"] == VALIDATOR)
-    );
-    // A reassembled readback still carries the qualification independently.
-    assert_eq!(
-        completed.dataset.parent_manifest,
-        Some(sibling_release.manifest)
-    );
-    assert_eq!(
-        base.dataset.groups["source"],
-        completed.dataset.groups["source"]
-    );
 }

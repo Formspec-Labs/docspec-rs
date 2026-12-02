@@ -200,7 +200,7 @@ impl Objects {
                             file,
                             expected.bytes,
                             expected_sha256,
-                            &expected.digest,
+                            (!expected.digest.is_empty()).then_some(expected.digest.as_str()),
                         )?;
                         return Ok(());
                     }
@@ -228,7 +228,7 @@ impl Objects {
                             file,
                             expected.bytes,
                             expected_sha256,
-                            &expected.digest,
+                            (!expected.digest.is_empty()).then_some(expected.digest.as_str()),
                         )
                     }
                     Err(err) => Err(err.into()),
@@ -337,7 +337,8 @@ impl Objects {
                     Some(writer),
                     witness.reference.bytes,
                     &witness.sha256,
-                    &witness.reference.digest,
+                    (!witness.reference.digest.is_empty())
+                        .then_some(witness.reference.digest.as_str()),
                 )
             }
             #[cfg(feature = "remote")]

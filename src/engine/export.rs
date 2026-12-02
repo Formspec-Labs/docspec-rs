@@ -12,8 +12,6 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use arrow::datatypes::{DataType, Field, Schema};
 use validation::{
     authorized_schema, check_operation, count_primitive_leaves, describe_schema, invalid_export,
     sanitize_export_array, validate_output, validate_output_object, validate_request,
@@ -250,9 +248,6 @@ impl Engine {
         if source.version_ref() != spec.source {
             return Err(invalid_export());
         }
-        let protections = self
-            .protect_releases(&spec.dataset, std::slice::from_ref(&source))
-            .await?;
         let _guard = lock.lock().await;
         let view = self.inner.lifecycle.open(&spec.dataset).await?;
         if let Some(saved) = self
@@ -296,10 +291,7 @@ impl Engine {
         };
         self.inner
             .lifecycle
-            .commit(
-                &view,
-                completion_records(&spec.dataset, &view, &key, &operation, Some(&protections))?,
-            )
+            .commit(&view, completion_records(&key, &operation)?)
             .await?;
         Ok(operation)
     }

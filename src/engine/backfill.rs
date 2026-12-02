@@ -1,7 +1,6 @@
 //! Recoverable row-local field groups, selected against an exact source boundary.
 // Rust guideline compliant 2026-02-21
 
-use super::retention::owners::ReferenceProtections;
 use super::{expr::is_valid_identifier, write::identifier as quote, *};
 use iceberg::spec::{DataFile, FormatVersion, StructType};
 use std::collections::BTreeSet;
@@ -12,8 +11,6 @@ mod correction_tests;
 pub(in crate::engine) mod expressions;
 pub(in crate::engine) mod origins;
 mod preparation;
-#[cfg(all(test, feature = "test-util"))]
-mod protection_tests;
 #[cfg(all(test, feature = "test-util"))]
 mod validator_tests;
 pub(in crate::engine) mod verification;
@@ -36,7 +33,6 @@ pub(super) struct PreparedGroup {
     pub table: TablePin,
     pub native_field_ids: BTreeMap<i32, i32>,
     pub input_fields: BTreeMap<String, i32>,
-    pub protections: Option<ReferenceProtections>,
 }
 
 /// Alias retained for internal callers referencing `backfill::Capture`.
@@ -609,7 +605,7 @@ impl Engine {
             self.guard_corrections(&view, &readback.dataset, None)
                 .await?;
         }
-        let (prepared, binding, prepared_protections) = self
+        let (prepared, binding) = self
             .prepare_or_recover_backfill_group(
                 spec,
                 &request,
@@ -633,7 +629,6 @@ impl Engine {
             source,
             prepared,
             binding,
-            prepared_protections,
             retained_readback,
             stop,
             continuous,
@@ -803,119 +798,101 @@ impl Engine {
         retained_readback: Option<&Retained<ReleasePin>>,
         current_readback_validator: bool,
         checks: &mut super::verification::Checks,
-    ) -> Result<(TablePin, ComputedGroup, Option<ReferenceProtections>)> {
+    ) -> Result<(TablePin, ComputedGroup)> {
         let lifecycle = &self.inner.lifecycle;
-        let (prepared, binding, mut prepared_protections) =
-            if let Some(readback) = retained_readback {
-                (
-                    readback
-                        .dataset
-                        .groups
-                        .get(spec.group.as_str())
-                        .ok_or_else(|| {
-                            invalid_group("retained readback is missing target group table pin")
-                        })?
-                        .clone(),
-                    readback
-                        .dataset
-                        .computed
-                        .get(spec.group.as_str())
-                        .ok_or_else(|| {
-                            invalid_group("retained readback is missing target computed group")
-                        })?
-                        .clone(),
-                    readback
-                        .protections
-                        .as_ref()
-                        .map(ReferenceProtections::duplicate)
-                        .transpose()?,
-                )
-            } else {
-                if base.manifest.bytes > lifecycle.budget.limits.max_metadata_bytes as u64 {
-                    return Err(Error::refusal(
-                        "metadata_capacity",
-                        "source manifest exceeds metadata allowance",
-                    ));
-                }
-                let memory = Arc::new(
-                    lifecycle
-                        .budget
-                        .reserve(lifecycle.budget.limits.max_metadata_bytes)?,
-                );
-                let decoded: DatasetPin = inputs::read_manifest(
-                    &self.inner.objects,
-                    &base.manifest,
-                    &lifecycle.budget,
-                    &mut 0,
-                    &memory,
-                )
-                .await?;
-                if decoded != base.dataset {
-                    return Err(invalid_group(
-                        "decoded base manifest differs from retained base dataset pin",
-                    ));
-                }
-                let definition = spec.group_definition();
-                checks.trust(base, &lifecycle.budget).await?;
-                let view = lifecycle.open(&spec.dataset).await?;
-                let source_protections = self.request_protections(&view, &spec.operation).await?;
-                let prepared = Box::pin(self.prepare_group(
-                    request,
-                    operation,
-                    source,
-                    source_protections.as_ref(),
-                    &definition,
-                    continuous.map(|attempt| &attempt.intent.input_fields),
-                    stop,
-                    checks,
-                ))
-                .await?;
-                let binding = ComputedGroup {
-                    origins: prepared.origins,
-                    qualification: None,
-                    definition,
-                    input_fields: prepared.input_fields,
-                    request: request.clone(),
-                    native_field_ids: prepared.native_field_ids,
-                    source_metadata: source.metadata.clone(),
-                    base_manifest: capture.base_manifest.clone(),
-                };
-                (prepared.table, binding, prepared.protections)
+        let (prepared, binding) = if let Some(readback) = retained_readback {
+            (
+                readback
+                    .dataset
+                    .groups
+                    .get(spec.group.as_str())
+                    .ok_or_else(|| {
+                        invalid_group("retained readback is missing target group table pin")
+                    })?
+                    .clone(),
+                readback
+                    .dataset
+                    .computed
+                    .get(spec.group.as_str())
+                    .ok_or_else(|| {
+                        invalid_group("retained readback is missing target computed group")
+                    })?
+                    .clone(),
+            )
+        } else {
+            if base.manifest.bytes > lifecycle.budget.limits.max_metadata_bytes as u64 {
+                return Err(Error::refusal(
+                    "metadata_capacity",
+                    "source manifest exceeds metadata allowance",
+                ));
+            }
+            let memory = Arc::new(
+                lifecycle
+                    .budget
+                    .reserve(lifecycle.budget.limits.max_metadata_bytes)?,
+            );
+            let decoded: DatasetPin = inputs::read_manifest(
+                &self.inner.objects,
+                &base.manifest,
+                &lifecycle.budget,
+                &mut 0,
+                &memory,
+            )
+            .await?;
+            if decoded != base.dataset {
+                return Err(invalid_group(
+                    "decoded base manifest differs from retained base dataset pin",
+                ));
+            }
+            let definition = spec.group_definition();
+            checks.trust(base, &lifecycle.budget).await?;
+            let prepared = Box::pin(self.prepare_group(
+                request,
+                operation,
+                source,
+                &definition,
+                continuous.map(|attempt| &attempt.intent.input_fields),
+                stop,
+                checks,
+            ))
+            .await?;
+            let binding = ComputedGroup {
+                origins: prepared.origins,
+                qualification: None,
+                definition,
+                input_fields: prepared.input_fields,
+                request: request.clone(),
+                native_field_ids: prepared.native_field_ids,
+                source_metadata: source.metadata.clone(),
+                base_manifest: capture.base_manifest.clone(),
             };
+            (prepared.table, binding)
+        };
         if retained_readback.is_some() {
             if !current_readback_validator {
-                let view = lifecycle.open(&spec.dataset).await?;
-                let source_protections = self.request_protections(&view, &spec.operation).await?;
-                let validation_protections = self
-                    .validate_scalar_group(
-                        request,
-                        operation,
-                        ScalarOriginBinding {
-                            source,
-                            group: &prepared,
-                            definition: &binding.definition,
-                            input_fields: &binding.input_fields,
-                            native_field_ids: &binding.native_field_ids,
-                        },
-                        source_protections.as_ref(),
-                        binding.origins.as_ref(),
-                        prepared_protections.as_ref(),
-                        checks,
-                    )
-                    .await?;
-                ReferenceProtections::inherit(
-                    &mut prepared_protections,
-                    validation_protections.as_ref(),
-                )?;
+                self.validate_scalar_group(
+                    request,
+                    operation,
+                    ScalarOriginBinding {
+                        source,
+                        group: &prepared,
+                        definition: &binding.definition,
+                        input_fields: &binding.input_fields,
+                        native_field_ids: &binding.native_field_ids,
+                    },
+                    binding.origins.as_ref(),
+                    checks,
+                )
+                .await?;
             }
             stop_after(stop, "validation")?;
         }
-        Ok((prepared, binding, prepared_protections))
+        Ok((prepared, binding))
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Composition retry loop binds prepared group, binding, protections, readback, and continuous attempt"
+        reason = "Composition retry loop binds prepared group, binding, readback, and continuous attempt"
     )]
     async fn promote_backfill_composition(
         &self,
@@ -926,7 +903,6 @@ impl Engine {
         source: &TablePin,
         prepared: TablePin,
         binding: ComputedGroup,
-        prepared_protections: Option<ReferenceProtections>,
         mut retained_readback: Option<Retained<ReleasePin>>,
         stop: Option<&str>,
         continuous: Option<&continuous::Attempt>,
@@ -937,7 +913,7 @@ impl Engine {
         // Only composition is retried after a compatible sibling selection. Expensive
         // file work is retained; no stale whole-dataset manifest can win the retry.
         loop {
-            let (current, current_protections) = {
+            let current = {
                 let _guard = lock.lock().await;
                 let view = lifecycle.open(&spec.dataset).await?;
                 self.check_continuous_child(&view, spec, continuous).await?;
@@ -953,31 +929,10 @@ impl Engine {
                     lifecycle.get(&view, "authority").await?.unwrap_or_default();
                 self.check_not_abandoned(&view, &spec.operation).await?;
                 promotion(&authority, operation, capture, source, spec)?;
-                let current = authority
+                authority
                     .release
-                    .ok_or_else(|| invalid_group("authority is missing selected release"))?;
-                let key = format!("result/{}", current.id);
-                let protections = self.retained_protections(&view, &key).await?;
-                if protections.is_some() {
-                    let rows = lifecycle.rows(&view).await?;
-                    let _memory = rows.reserve_decoded(&lifecycle.budget, &[&key])?;
-                    let recorded: ReleasePin = lifecycle
-                        .get(&view, &key)
-                        .await?
-                        .ok_or_else(|| invalid_group("selected release record is missing"))?;
-                    if recorded != current {
-                        return Err(invalid_group(
-                            "recorded selected release differs from authority release",
-                        ));
-                    }
-                }
-                (current, protections)
+                    .ok_or_else(|| invalid_group("authority is missing selected release"))?
             };
-            let mut readback_protections = prepared_protections
-                .as_ref()
-                .map(ReferenceProtections::duplicate)
-                .transpose()?;
-            ReferenceProtections::inherit(&mut readback_protections, current_protections.as_ref())?;
             let mut dataset = current.dataset.clone();
             dataset.format = operation.result_format;
             dataset.parent_manifest = Some(current.manifest.clone());
@@ -991,14 +946,7 @@ impl Engine {
                 .computed
                 .insert(spec.group.to_string(), binding.clone());
             check_names(&dataset)?;
-            Box::pin(self.qualify_corrections(
-                request,
-                operation,
-                &mut dataset,
-                &mut readback_protections,
-                checks,
-            ))
-            .await?;
+            Box::pin(self.qualify_corrections(request, operation, &mut dataset, checks)).await?;
             if let Some(readback) = &retained_readback {
                 preparation::check_retained_target(
                     &readback.dataset,
@@ -1027,14 +975,10 @@ impl Engine {
                 retained_readback.take()
             } else {
                 let view = lifecycle.open(&spec.dataset).await?;
-                if let Some(value) = lifecycle.get(&view, &readback_key).await? {
-                    Some(Retained {
-                        value,
-                        protections: self.retained_protections(&view, &readback_key).await?,
-                    })
-                } else {
-                    None
-                }
+                lifecycle
+                    .get(&view, &readback_key)
+                    .await?
+                    .map(|value| Retained { value })
             };
             let release = if let Some(recorded) = recorded {
                 if recorded.dataset != dataset {
@@ -1109,26 +1053,17 @@ impl Engine {
                 self.check_backfill_target(&view, spec, &release.dataset)
                     .await?;
                 if let Some(value) = lifecycle.get::<ReleasePin>(&view, &readback_key).await? {
-                    Retained {
-                        value,
-                        protections: self.retained_protections(&view, &readback_key).await?,
-                    }
+                    Retained { value }
                 } else {
                     let records = completion_records(
-                        &spec.dataset,
-                        &view,
                         &readback_key,
                         &ReadbackCompletion {
                             release: release.clone(),
                             scalar_validator: Some(VALIDATOR.into()),
                         },
-                        readback_protections.as_ref(),
                     )?;
                     lifecycle.commit(&view, records).await?;
-                    Retained {
-                        value: release,
-                        protections: readback_protections,
-                    }
+                    Retained { value: release }
                 }
             };
             stop_after(stop, "readback")?;

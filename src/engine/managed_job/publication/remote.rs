@@ -134,7 +134,8 @@ pub struct RemoteCatalogArtifact {
     pub content_type: String,
     pub size: u64,
     pub sha256: String,
-    pub blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,7 +150,8 @@ pub struct PinnedRemoteCatalogArtifact {
     pub content_type: String,
     pub size: u64,
     pub sha256: String,
-    pub blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,7 +163,8 @@ pub struct RemoteTableMember {
     pub object: ObjectRef,
     pub remote_key: String,
     pub sha256: String,
-    pub blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
     pub md5: String,
     pub rows: u64,
     pub size: u64,
@@ -300,7 +303,8 @@ pub struct ReadbackCatalogArtifact {
     pub name: String,
     pub remote_key: String,
     pub sha256: String,
-    pub blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
     pub size: u64,
 }
 
@@ -319,7 +323,8 @@ pub struct ReadbackTableMember {
     pub partition_values: BTreeMap<String, String>,
     pub remote_key: String,
     pub sha256: String,
-    pub blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
     pub md5: String,
     pub rows: u64,
     pub size: u64,
@@ -453,6 +458,14 @@ fn live_matches_target(
     bytes.len() as u64 == target_size && sha256(bytes) == target_sha256
 }
 
+fn optional_blake3_matches(entry: &serde_json::Value, expected: Option<&str>) -> bool {
+    match (entry.get("blake3"), expected) {
+        (None, None) | (Some(serde_json::Value::Null), None) => true,
+        (Some(value), Some(exp)) => value.as_str() == Some(exp),
+        _ => false,
+    }
+}
+
 fn verify_pointer_binds_release(
     pointer_bytes: &[u8],
     release_id: &str,
@@ -476,7 +489,7 @@ fn verify_pointer_binds_release(
                 .find(|c| c.remote_key == key)
                 .ok_or_else(invalid)?;
             if rm.get("sha256").and_then(|v| v.as_str()) != Some(pin.sha256.as_str())
-                || rm.get("blake3").and_then(|v| v.as_str()) != Some(pin.blake3.as_str())
+                || !optional_blake3_matches(rm, pin.blake3.as_deref())
                 || rm.get("size").and_then(|v| v.as_u64()) != Some(pin.size)
             {
                 return Err(invalid());
@@ -499,13 +512,13 @@ fn verify_pointer_binds_release(
         .get("catalog_artifacts")
         .and_then(|v| v.as_array())
         .ok_or_else(invalid)?;
-    let expected_catalog: BTreeMap<&str, (&str, &str, u64)> = catalog_pins
+    let expected_catalog: BTreeMap<&str, (&str, Option<&str>, u64)> = catalog_pins
         .iter()
         .filter(|c| manifest_key != Some(c.remote_key.as_str()))
         .map(|c| {
             (
                 c.remote_key.as_str(),
-                (c.sha256.as_str(), c.blake3.as_str(), c.size),
+                (c.sha256.as_str(), c.blake3.as_deref(), c.size),
             )
         })
         .collect();
@@ -519,7 +532,7 @@ fn verify_pointer_binds_release(
             .ok_or_else(invalid)?;
         let &(exp_sha, exp_b3, exp_size) = expected_catalog.get(key).ok_or_else(invalid)?;
         if entry.get("sha256").and_then(|v| v.as_str()) != Some(exp_sha)
-            || entry.get("blake3").and_then(|v| v.as_str()) != Some(exp_b3)
+            || !optional_blake3_matches(entry, exp_b3)
             || entry.get("size").and_then(|v| v.as_u64()) != Some(exp_size)
         {
             return Err(invalid());
@@ -546,7 +559,7 @@ fn verify_pointer_binds_release(
         for (p_m, m) in pm.iter().zip(lt.members.iter()) {
             if p_m.get("remote_key").and_then(|v| v.as_str()) != Some(m.remote_key.as_str())
                 || p_m.get("sha256").and_then(|v| v.as_str()) != Some(m.sha256.as_str())
-                || p_m.get("blake3").and_then(|v| v.as_str()) != Some(m.blake3.as_str())
+                || !optional_blake3_matches(p_m, m.blake3.as_deref())
                 || p_m.get("size").and_then(|v| v.as_u64()) != Some(m.size)
                 || p_m.get("rows").and_then(|v| v.as_u64()) != Some(m.rows)
             {
@@ -563,7 +576,7 @@ fn load_catalog_artifact_bytes(
 ) -> Result<Vec<u8>> {
     if !header(&artifact.content_type)
         || !valid_sha256(&artifact.sha256)
-        || !valid_sha256(&artifact.blake3)
+        || !artifact.blake3.as_deref().is_none_or(valid_sha256)
     {
         return Err(invalid());
     }
@@ -586,7 +599,10 @@ fn load_catalog_artifact_bytes(
     };
     if bytes.len() as u64 != artifact.size
         || sha256(&bytes) != artifact.sha256
-        || blake3::hash(&bytes).to_hex().as_str() != artifact.blake3
+        || artifact
+            .blake3
+            .as_deref()
+            .is_some_and(|b3| blake3::hash(&bytes).to_hex().as_str() != b3)
     {
         return Err(invalid());
     }
@@ -594,6 +610,26 @@ fn load_catalog_artifact_bytes(
 }
 
 type PreparedCatalogArtifacts = (Vec<PinnedRemoteCatalogArtifact>, BTreeMap<String, Vec<u8>>);
+
+fn is_unified_sha256_manifest_bytes(raw: &[u8], release_id: &str) -> bool {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let Some(format) = doc.get("format").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    if format != crate::engine::MANAGED_MANIFEST_FORMAT {
+        return false;
+    }
+    if let Ok(manifest) = serde_json::from_value::<crate::engine::ManagedManifest>(doc.clone()) {
+        return manifest.verify().is_ok();
+    }
+    doc.get("release_id").and_then(serde_json::Value::as_str) == Some(release_id)
+        && doc
+            .get("logical_tables")
+            .and_then(serde_json::Value::as_array)
+            .is_some()
+}
 
 fn validate_catalog_artifacts(
     artifacts: &[RemoteCatalogArtifact],
@@ -629,15 +665,29 @@ fn validate_catalog_artifacts(
             blake3: art.blake3.clone(),
         });
     }
-    for required in REQUIRED_CATALOG_ARTIFACTS {
-        let present = artifacts
+    let has_legacy_ddk = artifacts.iter().any(|art| {
+        REQUIRED_CATALOG_ARTIFACTS
             .iter()
-            .any(|art| art.name == required || art.name.ends_with(&format!("/{required}")));
-        if !present {
-            return Err(Error::refusal(
-                "publication_intent_mismatch",
-                format!("remote publication requires frozen catalog artifact {required}"),
-            ));
+            .any(|req| art.name == *req || art.name.ends_with(&format!("/{req}")))
+    });
+    let has_unified_manifest = !has_legacy_ddk
+        && artifacts.iter().any(|art| {
+            (art.name == "manifest.json" || art.name.ends_with("/manifest.json"))
+                && contents
+                    .get(&art.remote_key)
+                    .is_some_and(|raw| is_unified_sha256_manifest_bytes(raw, release_id))
+        });
+    if !has_unified_manifest {
+        for required in REQUIRED_CATALOG_ARTIFACTS {
+            let present = artifacts
+                .iter()
+                .any(|art| art.name == required || art.name.ends_with(&format!("/{required}")));
+            if !present {
+                return Err(Error::refusal(
+                    "publication_intent_mismatch",
+                    format!("remote publication requires frozen catalog artifact {required}"),
+                ));
+            }
         }
     }
     Ok((pins, contents))
@@ -684,7 +734,7 @@ fn validate_logical_tables(
                 || !used_remote_keys.insert(member.remote_key.clone())
                 || !header(&member.content_type)
                 || !valid_sha256(&member.sha256)
-                || !valid_sha256(&member.blake3)
+                || !member.blake3.as_deref().is_none_or(valid_sha256)
             {
                 return Err(invalid());
             }
@@ -707,7 +757,10 @@ fn validate_logical_tables(
                 .ok_or_else(invalid)?;
             if completed.completion != member.object
                 || completed.completion.owner != *dataset
-                || completed.completion.digest != member.blake3
+                || member
+                    .blake3
+                    .as_deref()
+                    .is_some_and(|b3| completed.completion.digest != b3)
                 || completed.sha256 != member.sha256
                 || completed.md5 != member.md5
                 || completed.rows != member.rows
@@ -734,7 +787,32 @@ fn validate_logical_tables(
     Ok(())
 }
 
-fn check_catalog_list_has_required(artifacts: &[ReadbackCatalogArtifact]) -> Result<()> {
+fn parse_optional_blake3(entry: &serde_json::Value) -> Result<Option<String>> {
+    match entry.get("blake3") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .filter(|digest| valid_sha256(digest))
+            .map(|digest| Some(digest.to_owned()))
+            .ok_or_else(invalid),
+    }
+}
+
+fn check_catalog_list_has_required(
+    doc: &serde_json::Value,
+    artifacts: &[ReadbackCatalogArtifact],
+) -> Result<()> {
+    let has_legacy_ddk = artifacts.iter().any(|art| {
+        REQUIRED_CATALOG_ARTIFACTS
+            .iter()
+            .any(|req| art.name == *req || art.name.ends_with(&format!("/{req}")))
+    });
+    if !has_legacy_ddk
+        && doc.get("format").and_then(serde_json::Value::as_str)
+            == Some(crate::engine::MANAGED_MANIFEST_FORMAT)
+    {
+        return Ok(());
+    }
     for required in REQUIRED_CATALOG_ARTIFACTS {
         let found = artifacts
             .iter()
@@ -794,11 +872,7 @@ fn parse_readback_manifest(
             .and_then(|v| v.as_str())
             .ok_or_else(invalid)?
             .to_owned();
-        let blake3_s = entry
-            .get("blake3")
-            .and_then(|v| v.as_str())
-            .ok_or_else(invalid)?
-            .to_owned();
+        let blake3_s = parse_optional_blake3(entry)?;
         let size = entry
             .get("size")
             .and_then(|v| v.as_u64())
@@ -812,7 +886,7 @@ fn parse_readback_manifest(
             size,
         });
     }
-    check_catalog_list_has_required(&cats)?;
+    check_catalog_list_has_required(doc, &cats)?;
     let tables_val = doc
         .get("logical_tables")
         .and_then(|v| v.as_array())
@@ -863,11 +937,7 @@ fn parse_readback_manifest(
                 .and_then(|v| v.as_str())
                 .ok_or_else(invalid)?
                 .to_owned();
-            let blake3_s = m
-                .get("blake3")
-                .and_then(|v| v.as_str())
-                .ok_or_else(invalid)?
-                .to_owned();
+            let blake3_s = parse_optional_blake3(m)?;
             let md5 = m
                 .get("md5")
                 .and_then(|v| v.as_str())
@@ -1442,7 +1512,7 @@ impl Engine {
             let expected = ObjectRef {
                 owner: intent.dataset.clone(),
                 path: uri,
-                digest: pin.blake3.clone(),
+                digest: pin.blake3.clone().unwrap_or_default(),
                 bytes: pin.size,
             };
             let fresh = remote
@@ -1468,7 +1538,7 @@ impl Engine {
                 let expected = ObjectRef {
                     owner: intent.dataset.clone(),
                     path: uri,
-                    digest: member.blake3.clone(),
+                    digest: member.blake3.clone().unwrap_or_default(),
                     bytes: member.size,
                 };
                 let source = PathBuf::from(&member.object.path);
@@ -1603,11 +1673,11 @@ impl Engine {
             let expected = ObjectRef {
                 owner: src_intent.dataset.clone(),
                 path: uri.clone(),
-                digest: pin.blake3.clone(),
+                digest: pin.blake3.clone().unwrap_or_default(),
                 bytes: pin.size,
             };
             if pointer_manifest_key.as_deref() == Some(pin.remote_key.as_str()) {
-                // Download the referenced release manifest once and verify both digests in memory.
+                // Download the referenced release manifest once and verify size and digests in memory.
                 let Some((bytes, _)) = remote.read_bytes_with_etag(&uri, budget).await? else {
                     return Err(Error::refusal(
                         "remote_read",
@@ -1619,7 +1689,10 @@ impl Engine {
                 };
                 if bytes.len() as u64 != pin.size
                     || sha256(&bytes) != pin.sha256
-                    || blake3::hash(&bytes).to_hex().as_str() != pin.blake3
+                    || pin
+                        .blake3
+                        .as_deref()
+                        .is_some_and(|b3| blake3::hash(&bytes).to_hex().as_str() != b3)
                 {
                     return Err(Error::refusal(
                         "object_changed",
@@ -1657,7 +1730,7 @@ impl Engine {
                 let expected = ObjectRef {
                     owner: src_intent.dataset.clone(),
                     path: uri,
-                    digest: member.blake3.clone(),
+                    digest: member.blake3.clone().unwrap_or_default(),
                     bytes: member.size,
                 };
                 let present = if request.deep_audit {
@@ -1930,10 +2003,7 @@ impl Engine {
                 .and_then(|v| v.as_str())
                 .ok_or_else(invalid)?;
             let uri = destination.remote_uri(key)?;
-            let exp_blake3 = rm
-                .get("blake3")
-                .and_then(|v| v.as_str())
-                .ok_or_else(invalid)?;
+            let exp_blake3 = parse_optional_blake3(rm)?;
             let exp_bytes = rm
                 .get("size")
                 .and_then(|v| v.as_u64())
@@ -1942,7 +2012,7 @@ impl Engine {
                 .get("sha256")
                 .and_then(|v| v.as_str())
                 .ok_or_else(invalid)?;
-            // Fetch the referenced release manifest once and verify size and both digests in memory.
+            // Fetch the referenced release manifest once and verify size and digests in memory.
             let (raw, _) = remote
                 .read_bytes_with_etag(&uri, budget)
                 .await?
@@ -1951,7 +2021,9 @@ impl Engine {
                 })?;
             if raw.len() as u64 != exp_bytes
                 || sha256(&raw) != exp_sha
-                || blake3::hash(&raw).to_hex().as_str() != exp_blake3
+                || exp_blake3
+                    .as_deref()
+                    .is_some_and(|b3| blake3::hash(&raw).to_hex().as_str() != b3)
             {
                 return Err(Error::refusal(
                     "object_changed",
@@ -1977,7 +2049,7 @@ impl Engine {
             let expected = ObjectRef {
                 owner: readback_owner.clone(),
                 path: uri,
-                digest: cat.blake3.clone(),
+                digest: cat.blake3.clone().unwrap_or_default(),
                 bytes: cat.size,
             };
             let present = if deep_audit {
@@ -2005,7 +2077,7 @@ impl Engine {
                 let expected = ObjectRef {
                     owner: readback_owner.clone(),
                     path: uri,
-                    digest: member.blake3.clone(),
+                    digest: member.blake3.clone().unwrap_or_default(),
                     bytes: member.size,
                 };
                 let md5_opt = (!member.md5.is_empty()).then_some(member.md5.as_str());

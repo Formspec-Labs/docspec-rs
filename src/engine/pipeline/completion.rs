@@ -9,7 +9,6 @@ impl Engine {
         spec: &OperationRequest,
         operation: &Operation,
         dataset: DatasetPin,
-        readback_protections: Option<ReferenceProtections>,
         checks: &mut verification::Checks,
         stop: Option<&str>,
     ) -> Result<Retained<ReleasePin>> {
@@ -37,12 +36,7 @@ impl Engine {
                 checks,
             )
             .await?;
-            return Ok(Retained {
-                value: release,
-                protections: self
-                    .retained_protections(&readback_view, &readback_key)
-                    .await?,
-            });
+            return Ok(Retained { value: release });
         }
         let lock = self.lock(spec.dataset()).await;
         crate::progress::phase(spec.dataset(), spec.operation(), "readback", async {
@@ -54,20 +48,6 @@ impl Engine {
                 dataset,
                 manifest,
                 verified: true,
-            };
-            // Full refresh result availability owns its exact dependencies,
-            // separately from execution's retained captured-base grants.
-            // Acquire owner grants before taking the consumer commit lock.
-            let readback_protections = if matches!(spec, OperationRequest::Refresh(refresh)
-                if refresh.mode == RefreshMode::Full)
-                && release.dataset.evidence.is_none()
-            {
-                Some(
-                    self.protect_releases(spec.dataset(), std::slice::from_ref(&release))
-                        .await?,
-                )
-            } else {
-                readback_protections
             };
             // Prepared tables were validated at their durable phase boundaries.
             // Equality above verifies serialization without scanning them again.
@@ -83,21 +63,12 @@ impl Engine {
                     completed.require_current()?;
                     Retained {
                         value: completed.release,
-                        protections: self.retained_protections(&view, &readback_key).await?,
                     }
                 } else {
-                    let records = completion_records(
-                        spec.dataset(),
-                        &view,
-                        &readback_key,
-                        &ValidatedReadback::stamp(&release),
-                        readback_protections.as_ref(),
-                    )?;
+                    let records =
+                        completion_records(&readback_key, &ValidatedReadback::stamp(&release))?;
                     lifecycle.commit(&view, records).await?;
-                    Retained {
-                        value: release,
-                        protections: readback_protections,
-                    }
+                    Retained { value: release }
                 },
             )
         })
@@ -284,10 +255,7 @@ impl Engine {
                     .await?
             };
             tracing::info!(phase, operation = %spec.operation(), "reusing qualified phase");
-            return Ok(Some(Retained {
-                value: found,
-                protections: self.retained_protections(&view, &key).await?,
-            }));
+            return Ok(Some(Retained { value: found }));
         }
         Ok(None)
     }
@@ -319,7 +287,6 @@ impl Engine {
         spec: &OperationRequest,
         operation: &Operation,
         phase: PhaseResult,
-        protections: Option<ReferenceProtections>,
     ) -> Result<Retained<PhaseResult>> {
         let lock = self.lock(spec.dataset()).await;
         let _guard = lock.lock().await;
@@ -343,18 +310,11 @@ impl Engine {
             {
                 return Err(self.phase_generation_conflict(spec, operation, &phase.phase)?);
             }
-            return Ok(Retained {
-                value: completed,
-                protections: self.retained_protections(&view, &key).await?,
-            });
+            return Ok(Retained { value: completed });
         }
-        let records =
-            completion_records(spec.dataset(), &view, &key, &phase, protections.as_ref())?;
+        let records = completion_records(&key, &phase)?;
         self.inner.lifecycle.commit(&view, records).await?;
         tracing::info!(phase = phase.phase, rows = phase.rows, operation = %spec.operation(), "phase durably complete");
-        Ok(Retained {
-            value: phase,
-            protections,
-        })
+        Ok(Retained { value: phase })
     }
 }

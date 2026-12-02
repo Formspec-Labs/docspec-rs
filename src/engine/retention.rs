@@ -9,18 +9,11 @@ use super::*;
 use crate::catalog::View;
 use std::collections::BTreeSet;
 
-mod availability;
 mod compaction;
-pub(super) mod compaction_recovery;
-mod export_recovery;
-mod grants;
 pub(in crate::engine) mod inventory;
 pub(super) mod owners;
-pub(crate) mod publication;
-mod recovery;
 pub(crate) mod removal;
 pub(in crate::engine) mod retirement;
-mod seals;
 #[cfg(test)]
 mod tests;
 
