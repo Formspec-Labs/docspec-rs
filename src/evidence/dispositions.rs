@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -263,14 +264,53 @@ pub fn valid_artifact_sha256(value: &str) -> bool {
     valid_sha256_hex(value)
 }
 
-/// Validates a cited HTTP(S) URL, refusing unpinned GitHub code links.
+fn valid_source_pin(value: &str) -> bool {
+    valid_commit_sha40(value) || valid_artifact_sha256(value)
+}
+
+fn decode_github_segment(raw_url: &str, raw_segment: &str) -> Result<String> {
+    let decoded = percent_decode_str(raw_segment)
+        .decode_utf8()
+        .map_err(|_| {
+            Error::refusal(
+                "invalid_disposition",
+                format!("GitHub citation URL `{raw_url}` contains non-UTF-8 percent-encoding"),
+            )
+        })?
+        .into_owned();
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.chars().any(char::is_control)
+    {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!(
+                "GitHub citation URL `{raw_url}` contains noncanonical path segment `{raw_segment}`"
+            ),
+        ));
+    }
+    Ok(decoded)
+}
+
+/// Validates a cited HTTP(S) URL, refusing unpinned or noncanonical GitHub code links.
 ///
 /// GitHub `/blob/`, `/tree/`, `/raw/`, `/blame/`, `/commit/`, `/commits/` paths and
-/// `raw.githubusercontent.com` paths must pin a full 40-character lowercase hex commit SHA.
+/// `raw.githubusercontent.com` paths must use canonical lowercase route names without
+/// percent-encoded obfuscation and must pin a full 40-character lowercase hex commit SHA.
 ///
 /// # Errors
-/// Refuses malformed URLs, non-HTTP(S) schemes, or GitHub code links pinned to branches or tags.
+/// Refuses malformed URLs, non-HTTP(S) schemes, percent-encoded GitHub route obfuscation,
+/// or GitHub code links pinned to branches or tags.
 pub fn validate_cited_url(raw: &str) -> Result<()> {
+    let _ = validate_cited_url_is_pinned_code(raw)?;
+    Ok(())
+}
+
+/// Validates `raw` and returns `true` if it is a 40-hex commit-pinned GitHub code URL.
+fn validate_cited_url_is_pinned_code(raw: &str) -> Result<bool> {
     let parsed = Url::parse(raw).map_err(|err| {
         Error::refusal(
             "invalid_disposition",
@@ -289,43 +329,66 @@ pub fn validate_cited_url(raw: &str) -> Result<()> {
             format!("citation URL `{raw}` must include a host"),
         ));
     };
-    let host_lower = host.to_ascii_lowercase();
-    let segments: Vec<&str> = parsed
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let raw_segments: Vec<&str> = parsed
         .path_segments()
         .map(|iter| iter.filter(|seg| !seg.is_empty()).collect())
         .unwrap_or_default();
 
     if host_lower == "raw.githubusercontent.com" {
-        // Expected: /<owner>/<repo>/<40-hex-commit>/<path...>
-        let rev = segments.get(2).copied().unwrap_or("");
-        if segments.len() < 4 || !valid_commit_sha40(rev) {
+        let mut decoded = Vec::with_capacity(raw_segments.len());
+        for seg in &raw_segments {
+            decoded.push(decode_github_segment(raw, seg)?);
+        }
+        let raw_rev = raw_segments.get(2).copied().unwrap_or("");
+        let decoded_rev = decoded.get(2).map(String::as_str).unwrap_or("");
+        if decoded.len() < 4 || raw_rev != decoded_rev || !valid_commit_sha40(decoded_rev) {
             return Err(Error::refusal(
                 "invalid_disposition",
                 format!(
-                    "raw.githubusercontent.com URL `{raw}` must pin a 40-hex commit SHA, not `{rev}`"
+                    "raw.githubusercontent.com URL `{raw}` must pin a canonical 40-hex commit SHA, not `{raw_rev}`"
                 ),
             ));
         }
-    } else if host_lower == "github.com" || host_lower == "www.github.com" {
-        // Code-bearing paths: /<owner>/<repo>/(blob|tree|raw|blame|commit|commits)/<rev>/...
-        if segments.len() >= 3
-            && matches!(
-                segments[2],
+        return Ok(true);
+    }
+
+    if host_lower == "github.com" || host_lower == "www.github.com" {
+        let mut decoded = Vec::with_capacity(raw_segments.len());
+        for seg in &raw_segments {
+            decoded.push(decode_github_segment(raw, seg)?);
+        }
+        if decoded.len() >= 3 {
+            let route_raw = raw_segments[2];
+            let route_decoded = decoded[2].as_str();
+            let route_lower = route_decoded.to_ascii_lowercase();
+            if matches!(
+                route_lower.as_str(),
                 "blob" | "tree" | "raw" | "blame" | "commit" | "commits"
-            )
-        {
-            let rev = segments.get(3).copied().unwrap_or("");
-            if !valid_commit_sha40(rev) {
-                return Err(Error::refusal(
-                    "invalid_disposition",
-                    format!(
-                        "GitHub code URL `{raw}` must pin a 40-hex commit SHA instead of `{rev}`"
-                    ),
-                ));
+            ) {
+                if route_raw != route_lower {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        format!(
+                            "GitHub code URL `{raw}` must use canonical lowercase route `{route_lower}` without percent-encoding"
+                        ),
+                    ));
+                }
+                let raw_rev = raw_segments.get(3).copied().unwrap_or("");
+                let decoded_rev = decoded.get(3).map(String::as_str).unwrap_or("");
+                if raw_rev != decoded_rev || !valid_commit_sha40(decoded_rev) {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        format!(
+                            "GitHub code URL `{raw}` must pin a canonical 40-hex commit SHA instead of `{raw_rev}`"
+                        ),
+                    ));
+                }
+                return Ok(true);
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Validates a safe relative path for a pinned evidence artifact.
@@ -518,11 +581,17 @@ fn validate_row_variable_name(name: &str) -> Result<()> {
     ))
 }
 
+#[derive(Clone, Copy)]
+enum ArithMode<'a> {
+    EvaluateConstant,
+    EvaluateRow(&'a BTreeMap<String, f64>),
+    SyntaxAndVariables,
+}
+
 struct ArithParser<'a> {
     tokens: &'a [ArithToken],
     pos: usize,
-    allow_variables: bool,
-    vars: Option<&'a BTreeMap<String, f64>>,
+    mode: ArithMode<'a>,
     referenced: BTreeSet<String>,
 }
 
@@ -540,14 +609,18 @@ impl<'a> ArithParser<'a> {
                 ArithToken::Plus => {
                     self.pos += 1;
                     let rhs = self.parse_mul_div(depth)?;
-                    acc += rhs;
-                    ensure_finite_step(acc, "+")?;
+                    if !matches!(self.mode, ArithMode::SyntaxAndVariables) {
+                        acc += rhs;
+                        ensure_finite_step(acc, "+")?;
+                    }
                 }
                 ArithToken::Minus => {
                     self.pos += 1;
                     let rhs = self.parse_mul_div(depth)?;
-                    acc -= rhs;
-                    ensure_finite_step(acc, "-")?;
+                    if !matches!(self.mode, ArithMode::SyntaxAndVariables) {
+                        acc -= rhs;
+                        ensure_finite_step(acc, "-")?;
+                    }
                 }
                 _ => break,
             }
@@ -562,13 +635,15 @@ impl<'a> ArithParser<'a> {
                 ArithToken::Star => {
                     self.pos += 1;
                     let rhs = self.parse_unary(depth)?;
-                    acc *= rhs;
-                    ensure_finite_step(acc, "*")?;
+                    if !matches!(self.mode, ArithMode::SyntaxAndVariables) {
+                        acc *= rhs;
+                        ensure_finite_step(acc, "*")?;
+                    }
                 }
                 ArithToken::Slash => {
                     self.pos += 1;
                     let rhs = self.parse_unary(depth)?;
-                    if self.vars.is_some() || !self.allow_variables {
+                    if !matches!(self.mode, ArithMode::SyntaxAndVariables) {
                         if rhs == 0.0 {
                             return Err(Error::refusal(
                                 "invalid_disposition",
@@ -577,11 +652,6 @@ impl<'a> ArithParser<'a> {
                         }
                         acc /= rhs;
                         ensure_finite_step(acc, "/")?;
-                    } else if rhs != 0.0 {
-                        acc /= rhs;
-                        if !acc.is_finite() {
-                            acc = 0.0;
-                        }
                     }
                 }
                 _ => break,
@@ -601,13 +671,17 @@ impl<'a> ArithParser<'a> {
             Some(ArithToken::Plus) => {
                 self.pos += 1;
                 let value = self.parse_unary(depth + 1)?;
-                ensure_finite_step(value, "unary +")?;
+                if !matches!(self.mode, ArithMode::SyntaxAndVariables) {
+                    ensure_finite_step(value, "unary +")?;
+                }
                 Ok(value)
             }
             Some(ArithToken::Minus) => {
                 self.pos += 1;
                 let value = -self.parse_unary(depth + 1)?;
-                ensure_finite_step(value, "unary -")?;
+                if !matches!(self.mode, ArithMode::SyntaxAndVariables) {
+                    ensure_finite_step(value, "unary -")?;
+                }
                 Ok(value)
             }
             _ => self.parse_primary(depth),
@@ -623,26 +697,28 @@ impl<'a> ArithParser<'a> {
             }
             Some(ArithToken::Ident(name)) => {
                 self.pos += 1;
-                if !self.allow_variables {
-                    return Err(Error::refusal(
+                match self.mode {
+                    ArithMode::EvaluateConstant => Err(Error::refusal(
                         "invalid_disposition",
                         format!("identifier `{name}` is forbidden in constant arithmetic"),
-                    ));
-                }
-                validate_row_variable_name(name)?;
-                self.referenced.insert(name.clone());
-                if let Some(vars) = self.vars {
-                    let value = vars.get(name).copied().ok_or_else(|| {
-                        Error::refusal(
-                            "invalid_disposition",
-                            format!("missing row variable `{name}` for row_arithmetic"),
-                        )
-                    })?;
-                    ensure_finite_step(value, name)?;
-                    Ok(value)
-                } else {
-                    // Variable-extraction mode: substitute a non-zero finite probe.
-                    Ok(1.0)
+                    )),
+                    ArithMode::SyntaxAndVariables => {
+                        validate_row_variable_name(name)?;
+                        self.referenced.insert(name.clone());
+                        Ok(0.0)
+                    }
+                    ArithMode::EvaluateRow(vars) => {
+                        validate_row_variable_name(name)?;
+                        self.referenced.insert(name.clone());
+                        let value = vars.get(name).copied().ok_or_else(|| {
+                            Error::refusal(
+                                "invalid_disposition",
+                                format!("missing row variable `{name}` for row_arithmetic"),
+                            )
+                        })?;
+                        ensure_finite_step(value, name)?;
+                        Ok(value)
+                    }
                 }
             }
             Some(ArithToken::LParen) => {
@@ -688,8 +764,7 @@ pub fn evaluate_arithmetic(expr: &str) -> Result<f64> {
     let mut parser = ArithParser {
         tokens: &tokens,
         pos: 0,
-        allow_variables: false,
-        vars: None,
+        mode: ArithMode::EvaluateConstant,
         referenced: BTreeSet::new(),
     };
     let value = parser.parse_add_sub(0)?;
@@ -712,8 +787,7 @@ pub fn evaluate_row_arithmetic(expr: &str, vars: &BTreeMap<String, f64>) -> Resu
     let mut parser = ArithParser {
         tokens: &tokens,
         pos: 0,
-        allow_variables: true,
-        vars: Some(vars),
+        mode: ArithMode::EvaluateRow(vars),
         referenced: BTreeSet::new(),
     };
     let value = parser.parse_add_sub(0)?;
@@ -727,7 +801,10 @@ pub fn evaluate_row_arithmetic(expr: &str, vars: &BTreeMap<String, f64>) -> Resu
     Ok(value)
 }
 
-/// Parses a row-scoped arithmetic expression and returns every referenced row variable.
+/// Parses a row-scoped arithmetic expression syntactically and returns every referenced variable.
+///
+/// Does not evaluate arithmetic operators against synthetic placeholders, so expressions such as
+/// `1e308 + 1e308 * left` pass syntax validation and apply overflow checks only on live row values.
 ///
 /// # Errors
 /// Refuses invalid syntax, disallowed variable names, non-finite literals, or deep nesting.
@@ -736,8 +813,7 @@ pub fn expression_variables(expr: &str) -> Result<BTreeSet<String>> {
     let mut parser = ArithParser {
         tokens: &tokens,
         pos: 0,
-        allow_variables: true,
-        vars: None,
+        mode: ArithMode::SyntaxAndVariables,
         referenced: BTreeSet::new(),
     };
     let _ = parser.parse_add_sub(0)?;
@@ -849,7 +925,7 @@ impl RowArithmeticClaim {
     /// Evaluates this claim against one live discrepancy row.
     ///
     /// # Errors
-    /// Returns an error if evaluation fails or the result misses every expected value.
+    /// Returns an error if evaluation fails or row variables are missing/non-finite.
     pub fn matches_row(&self, row: &DiscrepancyRow) -> Result<bool> {
         let tolerance = validate_finite_tolerance(self.tolerance)?;
         let vars = row.arithmetic_vars()?;
@@ -962,7 +1038,11 @@ pub struct DispositionEvidence {
 }
 
 impl DispositionEvidence {
-    /// Validates mechanism text, evidence anchors, URL commit pins, and arithmetic reconciliations.
+    /// Validates mechanism text, verifiable evidence anchors, URL pins, and arithmetic reconciliations.
+    ///
+    /// A bare non-pinned URL (such as a generic issue link) may accompany evidence but cannot
+    /// stand alone without arithmetic reconciliation, row arithmetic, a 40-hex commit pin,
+    /// a 64-hex artifact pin, or a 40-hex commit-pinned GitHub code URL.
     ///
     /// # Errors
     /// Refuses empty mechanisms, unbacked assertions, unpinned GitHub links, or failing arithmetic.
@@ -985,22 +1065,22 @@ impl DispositionEvidence {
         for pin in &self.artifact_pins {
             pin.validate()?;
         }
+        let mut pinned_code_url = false;
         if let Some(url) = &self.upstream_url {
-            validate_cited_url(url)?;
+            pinned_code_url |= validate_cited_url_is_pinned_code(url)?;
         }
         if let Some(url) = &self.linked_issue {
-            validate_cited_url(url)?;
+            pinned_code_url |= validate_cited_url_is_pinned_code(url)?;
         }
-        let has_anchor = !self.arithmetic.is_empty()
+        let has_verifiable_anchor = !self.arithmetic.is_empty()
             || !self.row_arithmetic.is_empty()
             || !self.commit_pins.is_empty()
             || !self.artifact_pins.is_empty()
-            || self.upstream_url.is_some()
-            || self.linked_issue.is_some();
-        if !has_anchor {
+            || pinned_code_url;
+        if !has_verifiable_anchor {
             return Err(Error::refusal(
                 "invalid_disposition",
-                "disposition evidence requires at least one verified anchor (arithmetic, row_arithmetic, commit_pins, artifact_pins, upstream_url, or linked_issue)",
+                "disposition evidence requires at least one verifiable anchor (arithmetic, row_arithmetic, 40-hex commit_pins, 64-hex artifact_pins, or a 40-hex pinned GitHub code URL)",
             ));
         }
         Ok(())
@@ -1068,7 +1148,7 @@ impl PinnedValues {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SelectorBinding {
-    /// Binds exact selected row identities, values, and count.
+    /// Binds exact selected row identities, scalar values, live facts, and count.
     RowsSha256 {
         /// Exact number of matched rows (must be at least 1).
         units: usize,
@@ -1079,7 +1159,7 @@ pub enum SelectorBinding {
     SignaturePopulationSha256 {
         /// Exact number of matched rows (must be at least 1).
         units: usize,
-        /// Canonical 64-hex SHA-256 digest from [`signature_population_sha256`].
+        /// Canonical 64-hex SHA-256 digest from [`signature_population_sha256_of`].
         signature_population_sha256: String,
     },
 }
@@ -1162,6 +1242,15 @@ pub struct DiscrepancySelector {
 }
 
 impl DiscrepancySelector {
+    /// Returns `true` when this selector targets exactly one explicit `row_id`.
+    pub fn is_single_row_id(&self) -> bool {
+        self.row_ids.len() == 1
+            && self.row_id_prefix.is_none()
+            && self.field.is_none()
+            && self.signatures.is_empty()
+            && self.facts_equals.is_empty()
+    }
+
     /// Validates that the selector narrows rows rather than matching universally.
     ///
     /// # Errors
@@ -1193,6 +1282,12 @@ impl DiscrepancySelector {
             return Err(Error::refusal(
                 "invalid_disposition",
                 "selector `signatures` must not contain blank entries",
+            ));
+        }
+        if self.facts_equals.keys().any(|key| key.trim().is_empty()) {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "selector `facts_equals` must not contain blank keys",
             ));
         }
         let has_constraint = !self.row_ids.is_empty()
@@ -1249,19 +1344,22 @@ pub struct DispositionEntry {
     pub evidence: DispositionEvidence,
     /// Mandatory explicit expiration policy when underlying sources change.
     pub expires_on_source_change: bool,
-    /// Optional pinned live values checked when `expires_on_source_change` is true.
+    /// Optional pinned live values (sufficient live binding only for single-row `row_ids` selectors).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<PinnedValues>,
-    /// Optional cryptographic selector population binding.
+    /// Cryptographic selector population binding (required on all multi-row / pattern selectors).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector_binding: Option<SelectorBinding>,
 }
 
 impl DispositionEntry {
-    /// Validates this entry against `taxonomy`.
+    /// Validates this entry against `taxonomy`, requiring verifiable evidence and a live binding.
+    ///
+    /// Multi-row or pattern selectors must carry a `selector_binding`; single-row `row_ids`
+    /// selectors must carry either `selector_binding` or `pinned` values.
     ///
     /// # Errors
-    /// Refuses blank IDs, unknown causes, universal selectors, unbacked evidence, or invalid bindings.
+    /// Refuses blank IDs, unknown causes, universal selectors, unbacked evidence, or unbound entries.
     pub fn validate(&self, taxonomy: &DisagreementTaxonomy) -> Result<()> {
         if self.id.trim().is_empty() {
             return Err(Error::refusal(
@@ -1278,6 +1376,17 @@ impl DispositionEntry {
         if let Some(binding) = &self.selector_binding {
             binding.validate()?;
         }
+        let has_live_binding = self.selector_binding.is_some()
+            || (self.pinned.is_some() && self.selector.is_single_row_id());
+        if !has_live_binding {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!(
+                    "disposition entry `{}` must carry `selector_binding` (or `pinned` on a single-row `row_ids` selector)",
+                    self.id
+                ),
+            ));
+        }
         Ok(())
     }
 }
@@ -1290,7 +1399,7 @@ pub struct DispositionLedger {
     pub schema_version: String,
     /// Dataset or comparison suite governed by this ledger.
     pub dataset: String,
-    /// Immutable source reference (40-hex commit or 64-hex SHA-256 digest).
+    /// Immutable source reference (40-hex commit or 64-hex SHA-256 digest) active when authored.
     pub source_ref: String,
     /// Ordered disposition entries with unique IDs.
     pub entries: Vec<DispositionEntry>,
@@ -1338,7 +1447,7 @@ impl DispositionLedger {
                 "disposition ledger `dataset` must not be empty",
             ));
         }
-        if !(valid_commit_sha40(&self.source_ref) || valid_artifact_sha256(&self.source_ref)) {
+        if !valid_source_pin(&self.source_ref) {
             return Err(Error::refusal(
                 "invalid_disposition",
                 "disposition ledger `source_ref` must be a 40-hex commit SHA or 64-hex SHA-256 digest",
@@ -1378,7 +1487,8 @@ pub struct DiscrepancyRow {
     /// Optional categorical facts matched by `DiscrepancySelector::facts_equals`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub string_facts: BTreeMap<String, String>,
-    /// Optional pre-stamped mismatch signature; computed canonically when omitted.
+    /// Optional external mismatch signature for signature-population matching only;
+    /// exact-row bindings always hash live facts directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }
@@ -1389,6 +1499,14 @@ impl DiscrepancyRow {
             return Err(Error::refusal(
                 "invalid_disposition",
                 "discrepancy row `row_id` and `field` must be non-empty",
+            ));
+        }
+        if let Some(sig) = &self.signature
+            && sig.trim().is_empty()
+        {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!("discrepancy row `{}` has blank `signature`", self.row_id),
             ));
         }
         if let Some(v) = self.left
@@ -1467,28 +1585,33 @@ fn canonical_float(value: Option<f64>) -> Result<serde_json::Value> {
     }
 }
 
-/// Computes the canonical 64-hex SHA-256 mismatch signature for one discrepancy row.
+fn canonical_numeric_facts(
+    facts: &BTreeMap<String, f64>,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut out = serde_json::Map::new();
+    for (k, v) in facts {
+        out.insert(k.clone(), canonical_float(Some(*v))?);
+    }
+    Ok(out)
+}
+
+/// Computes the canonical 64-hex SHA-256 signature strictly from live scalar fields and facts.
+///
+/// Never bypassed by a pre-stamped [`DiscrepancyRow::signature`].
 ///
 /// # Errors
-/// Refuses rows with non-finite numeric fields.
-pub fn mismatch_signature(row: &DiscrepancyRow) -> Result<String> {
+/// Refuses rows with invalid metadata or non-finite numeric fields.
+pub fn canonical_row_signature(row: &DiscrepancyRow) -> Result<String> {
     row.validate()?;
-    if let Some(stamped) = &row.signature {
-        return Ok(stamped.clone());
-    }
     let delta = match (row.left, row.right) {
         (Some(l), Some(r)) => Some(l - r),
         _ => None,
     };
-    let mut numeric_facts = serde_json::Map::new();
-    for (k, v) in &row.numeric_facts {
-        numeric_facts.insert(k.clone(), canonical_float(Some(*v))?);
-    }
     let payload = serde_json::json!({
         "delta": canonical_float(delta)?,
         "field": row.field,
         "left": canonical_float(row.left)?,
-        "numeric_facts": numeric_facts,
+        "numeric_facts": canonical_numeric_facts(&row.numeric_facts)?,
         "right": canonical_float(row.right)?,
         "string_facts": row.string_facts,
     });
@@ -1497,24 +1620,43 @@ pub fn mismatch_signature(row: &DiscrepancyRow) -> Result<String> {
     Ok(sha256_hex(&bytes))
 }
 
-/// Computes the canonical 64-hex SHA-256 digest over a selected set of rows (identity + values).
+/// Returns the row's mismatch signature for signature-selector matching (`stamped` if present,
+/// otherwise [`canonical_row_signature`]).
 ///
 /// # Errors
-/// Refuses rows with non-finite numeric fields.
+/// Refuses rows with invalid metadata or non-finite numeric fields.
+pub fn mismatch_signature(row: &DiscrepancyRow) -> Result<String> {
+    row.validate()?;
+    if let Some(stamped) = &row.signature {
+        return Ok(stamped.clone());
+    }
+    canonical_row_signature(row)
+}
+
+/// Computes the canonical 64-hex SHA-256 digest over a selected set of rows.
+///
+/// Always hashes live `numeric_facts`, `string_facts`, scalar values, and [`canonical_row_signature`]
+/// directly so a pre-stamped [`DiscrepancyRow::signature`] can never mask fact drift.
+///
+/// # Errors
+/// Refuses rows with non-finite numeric fields or invalid metadata.
 pub fn selected_rows_sha256(rows: &[&DiscrepancyRow]) -> Result<String> {
     let mut canonical_rows = Vec::with_capacity(rows.len());
     for row in rows {
         row.validate()?;
-        let sig = mismatch_signature(row)?;
+        let live_sig = canonical_row_signature(row)?;
         canonical_rows.push((
             row.row_id.as_str(),
             row.field.as_str(),
             serde_json::json!({
+                "canonical_signature": live_sig,
                 "field": row.field,
                 "left": canonical_float(row.left)?,
+                "numeric_facts": canonical_numeric_facts(&row.numeric_facts)?,
                 "right": canonical_float(row.right)?,
                 "row_id": row.row_id,
-                "signature": sig,
+                "stamped_signature": row.signature,
+                "string_facts": row.string_facts,
             }),
         ));
     }
@@ -1544,6 +1686,8 @@ pub fn signature_population_sha256_of(rows: &[&DiscrepancyRow]) -> Result<String
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpiryReason {
+    /// Trusted `current_source_ref` changed relative to `ledger.source_ref` while `expires_on_source_change` is true.
+    SourceRefChanged,
     /// Cryptographic `selector_binding` no longer matched the live row population.
     SelectorBindingViolated,
     /// At least one selected row failed a `row_arithmetic` claim.
@@ -1573,6 +1717,10 @@ pub struct RowClassification {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppliedDispositions {
+    /// Trusted current source reference evaluated during application.
+    pub current_source_ref: String,
+    /// Ledger source reference pinned when dispositions were authored.
+    pub ledger_source_ref: String,
     /// Total live discrepancy rows evaluated.
     pub total_rows: usize,
     /// Rows assigned to a live, non-expired disposition entry.
@@ -1587,24 +1735,45 @@ pub struct AppliedDispositions {
     pub expired_entries: BTreeMap<String, ExpiryReason>,
     /// Final per-row classifications ordered by `row_id`.
     pub assignments: Vec<RowClassification>,
-    /// Canonical 64-hex SHA-256 over the final row-to-entry-and-cause assignments.
+    /// Canonical 64-hex SHA-256 over the source pins, expired entries, and final row assignments.
     pub assignment_sha256: String,
 }
 
-/// Applies `ledger` to live `rows` under `taxonomy` with strict conservation and expiration checks.
+impl AppliedDispositions {
+    /// Returns the sorted set of blocking row IDs that prevent acceptance.
+    pub fn blocking_row_ids(&self) -> BTreeSet<String> {
+        self.assignments
+            .iter()
+            .filter(|row| row.blocks)
+            .map(|row| row.row_id.clone())
+            .collect()
+    }
+}
+
+/// Applies `ledger` to live `rows` under `taxonomy` against trusted `current_source_ref`.
 ///
 /// Conservation refuses any live discrepancy row matched by more than one disposition entry
-/// (`"disposition_conservation"`). Expired entries do not classify rows; their rows fall back to
-/// the blocking `unclassified` cause.
+/// (`"disposition_conservation"`). Any entry with `expires_on_source_change = true` immediately
+/// expires with [`ExpiryReason::SourceRefChanged`] whenever `current_source_ref != ledger.source_ref`,
+/// even when live rows are numerically identical. Expired entries do not classify rows; their rows
+/// fall back to the blocking `unclassified` cause.
 ///
 /// # Errors
-/// Refuses invalid ledgers, duplicate live `row_id`s, or multi-entry row overlap.
+/// Refuses invalid ledgers, malformed `current_source_ref`, duplicate live `row_id`s, or
+/// multi-entry row overlap.
 pub fn apply_dispositions(
     ledger: &DispositionLedger,
+    current_source_ref: &str,
     rows: &[DiscrepancyRow],
     taxonomy: &DisagreementTaxonomy,
 ) -> Result<AppliedDispositions> {
     ledger.validate(taxonomy)?;
+    if !valid_source_pin(current_source_ref) {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            "current_source_ref must be a 40-hex commit SHA or 64-hex SHA-256 digest",
+        ));
+    }
 
     let mut seen_row_ids = BTreeSet::new();
     let mut signatures = Vec::with_capacity(rows.len());
@@ -1646,10 +1815,15 @@ pub fn apply_dispositions(
         }
     }
 
+    let source_changed = ledger.source_ref != current_source_ref;
     let mut expired_entries = BTreeMap::new();
     let mut active_assignment: BTreeMap<usize, (&str, &str)> = BTreeMap::new();
 
     for (entry, matched_indices) in ledger.entries.iter().zip(entry_matches.iter()) {
+        if entry.expires_on_source_change && source_changed {
+            expired_entries.insert(entry.id.clone(), ExpiryReason::SourceRefChanged);
+            continue;
+        }
         if matched_indices.is_empty() {
             expired_entries.insert(entry.id.clone(), ExpiryReason::NoLiveRows);
             continue;
@@ -1741,11 +1915,19 @@ pub fn apply_dispositions(
     debug_assert_eq!(classified_rows + unclassified_rows, total_rows);
     debug_assert_eq!(blocking_rows + non_blocking_rows, total_rows);
 
-    let assignment_bytes = serde_json::to_vec(&assignments)
+    let digest_payload = serde_json::json!({
+        "assignments": &assignments,
+        "current_source_ref": current_source_ref,
+        "expired_entries": &expired_entries,
+        "ledger_source_ref": &ledger.source_ref,
+    });
+    let assignment_bytes = serde_json::to_vec(&digest_payload)
         .map_err(|err| Error::refusal("invalid_disposition", err.to_string()))?;
     let assignment_sha256 = sha256_hex(&assignment_bytes);
 
     Ok(AppliedDispositions {
+        current_source_ref: current_source_ref.to_string(),
+        ledger_source_ref: ledger.source_ref.clone(),
         total_rows,
         classified_rows,
         unclassified_rows,
@@ -1839,8 +2021,7 @@ impl UnresolvedRatchet {
                     "unresolved ratchet entry `id` and `reason` must not be empty",
                 ));
             }
-            if !(valid_commit_sha40(&entry.pinned_ref) || valid_artifact_sha256(&entry.pinned_ref))
-            {
+            if !valid_source_pin(&entry.pinned_ref) {
                 return Err(Error::refusal(
                     "invalid_disposition",
                     format!(
@@ -1936,6 +2117,57 @@ impl UnresolvedRatchet {
     }
 }
 
+/// Verifies a candidate ratchet transition against an independently selected `trusted_prior` baseline.
+///
+/// Enforces the CI shrink-only invariant end-to-end:
+/// 1. `candidate` must share `trusted_prior.scope` and cannot add any ID absent from `trusted_prior`
+///    (preventing a branch from expanding its own baseline to hide a regression).
+/// 2. `candidate` must cleanly match `observed_unresolved` with zero `new_misses` and zero
+///    `stale_resolved` entries.
+///
+/// # Errors
+/// Returns `"invalid_disposition"` on invalid ratchets or scope mismatch,
+/// `"unresolved_ratchet_regression"` on baseline expansion or new unresolved items, or
+/// `"unresolved_ratchet_stale"` when resolved items were not pruned from `candidate`.
+pub fn verify_ratchet_transition(
+    trusted_prior: &UnresolvedRatchet,
+    candidate: &UnresolvedRatchet,
+    observed_unresolved: &BTreeSet<String>,
+) -> Result<RatchetOutcome> {
+    trusted_prior.validate()?;
+    candidate.validate()?;
+    if trusted_prior.scope != candidate.scope {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!(
+                "candidate ratchet scope `{}` does not match trusted prior scope `{}`",
+                candidate.scope, trusted_prior.scope
+            ),
+        ));
+    }
+    let prior_ids: BTreeSet<&str> = trusted_prior
+        .entries
+        .iter()
+        .map(|e| e.id.as_str())
+        .collect();
+    let added: Vec<&str> = candidate
+        .entries
+        .iter()
+        .map(|e| e.id.as_str())
+        .filter(|id| !prior_ids.contains(id))
+        .collect();
+    if !added.is_empty() {
+        return Err(Error::refusal(
+            "unresolved_ratchet_regression",
+            format!(
+                "candidate ratchet expands beyond trusted prior baseline: {}",
+                added.join(", ")
+            ),
+        ));
+    }
+    candidate.enforce(observed_unresolved)
+}
+
 /// Epistemic provenance of one acceptance premise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2020,7 +2252,7 @@ impl AcceptancePremise {
                         ),
                     ));
                 }
-                if !(valid_commit_sha40(commit) || valid_artifact_sha256(commit)) {
+                if !valid_source_pin(commit) {
                     return Err(Error::refusal(
                         "invalid_acceptance_receipt",
                         format!(
@@ -2046,11 +2278,24 @@ impl AcceptancePremise {
     }
 }
 
+/// Trusted locally executed check backed by concrete artifact bytes hashed during evaluation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedComputedCheck {
+    /// Unique premise identifier.
+    pub id: String,
+    /// Concise summary of what was verified.
+    pub summary: String,
+    /// Exact artifact bytes hashed by [`AcceptanceReceipt::evaluate_trusted`].
+    pub artifact_bytes: Vec<u8>,
+    /// Outcome produced by the trusted local verifier.
+    pub passed: bool,
+}
+
 /// Certification state for an acceptance receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CertificationState {
-    /// Every premise was computed, passed, and zero open blockers remain.
+    /// Every premise was computed, verified against retained bytes, passed, and zero blockers remain.
     Certified,
     /// All premises were computed, but at least one premise failed or a blocker remains.
     Uncertified,
@@ -2066,8 +2311,97 @@ pub struct CertifiedVerdict {
     pub state: CertificationState,
     /// Boolean certification flag; strictly `true` only when `state == Certified`.
     pub value: bool,
-    /// Plain-language reason for the verdict.
+    /// Canonical plain-language reason derived deterministically from the evaluated state.
     pub reason: String,
+}
+
+fn collect_trusted_blockers(
+    dispositions: &AppliedDispositions,
+    ratchet: Option<&RatchetOutcome>,
+) -> BTreeSet<String> {
+    let mut blockers = dispositions.blocking_row_ids();
+    if let Some(outcome) = ratchet {
+        for id in &outcome.new_misses {
+            blockers.insert(format!("ratchet:new:{id}"));
+        }
+        for id in &outcome.stale_resolved {
+            blockers.insert(format!("ratchet:stale:{id}"));
+        }
+    }
+    blockers
+}
+
+fn derive_verdict(
+    premises: &[AcceptancePremise],
+    open_blockers: &BTreeSet<String>,
+) -> Result<(usize, usize, CertifiedVerdict)> {
+    let mut seen = BTreeSet::new();
+    let mut computed_count = 0usize;
+    let mut attested_count = 0usize;
+    let mut failed_ids = Vec::new();
+    let mut attested_ids = Vec::new();
+
+    for premise in premises {
+        if !seen.insert(premise.id.as_str()) {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                format!("duplicate acceptance premise id `{}`", premise.id),
+            ));
+        }
+        premise.validate()?;
+        match premise.evidence_mode {
+            EvidenceMode::Computed => computed_count += 1,
+            EvidenceMode::Attested => {
+                attested_count += 1;
+                attested_ids.push(premise.id.as_str());
+            }
+        }
+        if !premise.passed {
+            failed_ids.push(premise.id.as_str());
+        }
+    }
+
+    let verdict = if premises.is_empty() {
+        CertifiedVerdict {
+            state: CertificationState::Unavailable,
+            value: false,
+            reason: "certification unavailable without computed premises".to_string(),
+        }
+    } else if attested_count > 0 {
+        CertifiedVerdict {
+            state: CertificationState::Unavailable,
+            value: false,
+            reason: format!(
+                "certification unavailable because attested premises never certify: {}",
+                attested_ids.join(", ")
+            ),
+        }
+    } else if !failed_ids.is_empty() {
+        CertifiedVerdict {
+            state: CertificationState::Uncertified,
+            value: false,
+            reason: format!("computed premises failed: {}", failed_ids.join(", ")),
+        }
+    } else if !open_blockers.is_empty() {
+        let blockers: Vec<&str> = open_blockers.iter().map(String::as_str).collect();
+        CertifiedVerdict {
+            state: CertificationState::Uncertified,
+            value: false,
+            reason: format!(
+                "open blocking discrepancies remain: {}",
+                blockers.join(", ")
+            ),
+        }
+    } else {
+        CertifiedVerdict {
+            state: CertificationState::Certified,
+            value: true,
+            reason: format!(
+                "all {computed_count} computed premises passed with zero open blockers"
+            ),
+        }
+    };
+    Ok((computed_count, attested_count, verdict))
 }
 
 /// Acceptance receipt enforcing strict separation between `computed` and `attested` premises.
@@ -2078,9 +2412,11 @@ pub struct AcceptanceReceipt {
     pub schema_version: String,
     /// Release, dataset, or corpus target evaluated by this receipt.
     pub target: String,
+    /// Exact 64-hex SHA-256 digest binding this receipt to the evaluated target state.
+    pub target_digest: String,
     /// Ordered acceptance premises with unique IDs.
     pub premises: Vec<AcceptancePremise>,
-    /// Open blocking discrepancy or ratchet IDs preventing certification.
+    /// Open blocking discrepancy or ratchet IDs derived from trusted evaluation.
     #[serde(default)]
     pub open_blockers: BTreeSet<String>,
     /// Number of `Computed` premises.
@@ -2092,103 +2428,86 @@ pub struct AcceptanceReceipt {
 }
 
 impl AcceptanceReceipt {
-    /// Evaluates premises and open blockers into a verified acceptance receipt.
+    /// Evaluates trusted local checks, optional attested premises, and live disposition/ratchet
+    /// outcomes into a target-bound acceptance receipt.
     ///
-    /// Attested premises NEVER certify: if any premise carries [`EvidenceMode::Attested`]
-    /// (or if `premises` is empty), `certified` is [`CertificationState::Unavailable`] with
-    /// `value = false` even when every premise passes and `open_blockers` is empty.
+    /// Computes SHA-256 digests directly from each [`TrustedComputedCheck::artifact_bytes`] and
+    /// derives `open_blockers` directly from `dispositions` and `ratchet`, preventing callers from
+    /// self-reporting synthetic digests or clearing blockers.
+    ///
+    /// Attested premises NEVER certify: any attested premise (or zero premises) yields
+    /// [`CertificationState::Unavailable`] with `value = false`.
     ///
     /// # Errors
-    /// Refuses blank targets, duplicate premise IDs, blank blockers, or invalid premise pins.
-    pub fn evaluate(
+    /// Refuses blank targets, malformed `target_digest`, duplicate premise IDs, invalid attested
+    /// pins, or non-attested entries passed in `attested_premises`.
+    pub fn evaluate_trusted(
         target: impl Into<String>,
-        premises: Vec<AcceptancePremise>,
-        open_blockers: BTreeSet<String>,
+        target_digest: impl Into<String>,
+        computed_checks: &[TrustedComputedCheck],
+        attested_premises: Vec<AcceptancePremise>,
+        dispositions: &AppliedDispositions,
+        ratchet: Option<&RatchetOutcome>,
     ) -> Result<Self> {
         let target = target.into();
+        let target_digest = target_digest.into();
         if target.trim().is_empty() {
             return Err(Error::refusal(
                 "invalid_acceptance_receipt",
                 "acceptance receipt `target` must not be empty",
             ));
         }
-        if open_blockers.iter().any(|b| b.trim().is_empty()) {
+        if !valid_artifact_sha256(&target_digest) {
             return Err(Error::refusal(
                 "invalid_acceptance_receipt",
-                "acceptance receipt `open_blockers` must not contain blank entries",
+                "acceptance receipt `target_digest` must be a 64-char lowercase hex SHA-256",
             ));
         }
 
-        let mut seen = BTreeSet::new();
-        let mut computed_count = 0usize;
-        let mut attested_count = 0usize;
-        let mut failed_ids = Vec::new();
-        let mut attested_ids = Vec::new();
-
-        for premise in &premises {
-            if !seen.insert(premise.id.as_str()) {
+        let mut premises = Vec::with_capacity(computed_checks.len() + attested_premises.len());
+        for check in computed_checks {
+            if check.artifact_bytes.is_empty() {
                 return Err(Error::refusal(
                     "invalid_acceptance_receipt",
-                    format!("duplicate acceptance premise id `{}`", premise.id),
+                    format!(
+                        "computed check `{}` must supply non-empty retained artifact bytes",
+                        check.id
+                    ),
                 ));
             }
-            premise.validate()?;
-            match premise.evidence_mode {
-                EvidenceMode::Computed => computed_count += 1,
-                EvidenceMode::Attested => {
-                    attested_count += 1;
-                    attested_ids.push(premise.id.as_str());
-                }
+            premises.push(AcceptancePremise {
+                id: check.id.clone(),
+                evidence_mode: EvidenceMode::Computed,
+                passed: check.passed,
+                summary: check.summary.clone(),
+                pin: ReceiptEvidencePin {
+                    artifact_sha256: Some(sha256_hex(&check.artifact_bytes)),
+                    source: None,
+                    source_commit: None,
+                },
+            });
+        }
+        for attested in attested_premises {
+            if attested.evidence_mode != EvidenceMode::Attested {
+                return Err(Error::refusal(
+                    "invalid_acceptance_receipt",
+                    format!(
+                        "premise `{}` passed in `attested_premises` must have `evidence_mode = attested`",
+                        attested.id
+                    ),
+                ));
             }
-            if !premise.passed {
-                failed_ids.push(premise.id.as_str());
-            }
+            premises.push(attested);
         }
 
-        let certified = if premises.is_empty() {
-            CertifiedVerdict {
-                state: CertificationState::Unavailable,
-                value: false,
-                reason: "certification unavailable without computed premises".to_string(),
-            }
-        } else if attested_count > 0 {
-            CertifiedVerdict {
-                state: CertificationState::Unavailable,
-                value: false,
-                reason: format!(
-                    "certification unavailable because attested premises never certify: {}",
-                    attested_ids.join(", ")
-                ),
-            }
-        } else if !failed_ids.is_empty() {
-            CertifiedVerdict {
-                state: CertificationState::Uncertified,
-                value: false,
-                reason: format!("computed premises failed: {}", failed_ids.join(", ")),
-            }
-        } else if !open_blockers.is_empty() {
-            let blockers: Vec<&str> = open_blockers.iter().map(String::as_str).collect();
-            CertifiedVerdict {
-                state: CertificationState::Uncertified,
-                value: false,
-                reason: format!(
-                    "open blocking discrepancies remain: {}",
-                    blockers.join(", ")
-                ),
-            }
-        } else {
-            CertifiedVerdict {
-                state: CertificationState::Certified,
-                value: true,
-                reason: format!(
-                    "all {computed_count} computed premises passed with zero open blockers"
-                ),
-            }
-        };
+        let open_blockers = collect_trusted_blockers(dispositions, ratchet);
+        let (computed_count, attested_count, certified) =
+            derive_verdict(&premises, &open_blockers)?;
 
         Ok(Self {
             schema_version: ACCEPTANCE_RECEIPT_SCHEMA.to_string(),
             target,
+            target_digest,
             premises,
             open_blockers,
             computed_count,
@@ -2197,22 +2516,29 @@ impl AcceptanceReceipt {
         })
     }
 
-    /// Parses and verifies an acceptance receipt from strict JSON text.
+    /// Parses a serialized acceptance receipt and checks wire-level structural consistency.
+    ///
+    /// Wire-only parsing checks internal consistency only; it does NOT independently verify
+    /// that computed artifacts exist or that blockers match live comparison outputs. Call
+    /// [`AcceptanceReceipt::verify_against_trusted`] before trusting any certification claim.
     ///
     /// # Errors
-    /// Refuses duplicate keys, unknown fields, tampered counts, or invalid certification claims.
+    /// Refuses duplicate keys, unknown fields, tampered counts, or inconsistent certification verdicts.
     pub fn from_json_str(raw: &str) -> Result<Self> {
         let receipt: Self = parse_json_str(raw)?;
-        receipt.verify()?;
+        receipt.verify_structural_consistency()?;
         Ok(receipt)
     }
 
-    /// Verifies every premise and recomputes the certification verdict to detect tampering.
+    /// Checks wire-level internal consistency of counts, pins, state, boolean value, and verdict reason.
+    ///
+    /// This check alone cannot establish external truth of self-reported `Computed` premises;
+    /// callers accepting certification MUST call [`AcceptanceReceipt::verify_against_trusted`].
     ///
     /// # Errors
-    /// Refuses receipts claiming `certified.value == true` with attested premises, failed premises,
-    /// open blockers, mismatched counts, or schema drift.
-    pub fn verify(&self) -> Result<()> {
+    /// Refuses schema drift, invalid target/premise pins, mismatched counts, or any inconsistency
+    /// in `certified.state`, `certified.value`, or `certified.reason`.
+    pub fn verify_structural_consistency(&self) -> Result<()> {
         if self.schema_version != ACCEPTANCE_RECEIPT_SCHEMA {
             return Err(Error::refusal(
                 "invalid_acceptance_receipt",
@@ -2222,31 +2548,111 @@ impl AcceptanceReceipt {
                 ),
             ));
         }
-        let expected = Self::evaluate(
-            self.target.clone(),
-            self.premises.clone(),
-            self.open_blockers.clone(),
-        )?;
-        if self.computed_count != expected.computed_count
-            || self.attested_count != expected.attested_count
-        {
+        if self.target.trim().is_empty() {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                "acceptance receipt `target` must not be empty",
+            ));
+        }
+        if !valid_artifact_sha256(&self.target_digest) {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                "acceptance receipt `target_digest` must be a 64-char lowercase hex SHA-256",
+            ));
+        }
+        if self.open_blockers.iter().any(|b| b.trim().is_empty()) {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                "acceptance receipt `open_blockers` must not contain blank entries",
+            ));
+        }
+        let (expected_computed, expected_attested, expected_verdict) =
+            derive_verdict(&self.premises, &self.open_blockers)?;
+        if self.computed_count != expected_computed || self.attested_count != expected_attested {
             return Err(Error::refusal(
                 "invalid_acceptance_receipt",
                 "acceptance receipt computed/attested counts do not match premises",
             ));
         }
-        if self.certified.state != expected.certified.state
-            || self.certified.value != expected.certified.value
+        if self.certified != expected_verdict {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                format!(
+                    "acceptance receipt certification verdict {:?} violates computed/attested rules; expected {:?}",
+                    self.certified, expected_verdict
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Independently verifies this receipt against trusted target digest, retained computed artifact
+    /// bytes, and live disposition/ratchet outcomes.
+    ///
+    /// Refuses any coordinated wire tampering that fabricates `Computed` premises, substitutes
+    /// synthetic digests, alters `target_digest`, or omits open blockers.
+    ///
+    /// # Errors
+    /// Returns `"invalid_acceptance_receipt"` on any structural, target, artifact-digest, blocker,
+    /// or verdict mismatch.
+    pub fn verify_against_trusted(
+        &self,
+        expected_target_digest: &str,
+        expected_computed_artifacts: &BTreeMap<String, Vec<u8>>,
+        dispositions: &AppliedDispositions,
+        ratchet: Option<&RatchetOutcome>,
+    ) -> Result<()> {
+        self.verify_structural_consistency()?;
+        if !valid_artifact_sha256(expected_target_digest)
+            || self.target_digest != expected_target_digest
         {
             return Err(Error::refusal(
                 "invalid_acceptance_receipt",
                 format!(
-                    "acceptance receipt certification verdict {:?} (value={}) violates computed/attested rules; expected {:?} (value={})",
-                    self.certified.state,
-                    self.certified.value,
-                    expected.certified.state,
-                    expected.certified.value
+                    "acceptance receipt target_digest `{}` does not match expected target `{expected_target_digest}`",
+                    self.target_digest
                 ),
+            ));
+        }
+        for premise in &self.premises {
+            if premise.evidence_mode == EvidenceMode::Computed {
+                let bytes = expected_computed_artifacts
+                    .get(&premise.id)
+                    .ok_or_else(|| {
+                        Error::refusal(
+                            "invalid_acceptance_receipt",
+                            format!(
+                                "computed premise `{}` has no verified retained artifact bytes",
+                                premise.id
+                            ),
+                        )
+                    })?;
+                if bytes.is_empty() {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "computed premise `{}` artifact bytes must not be empty",
+                            premise.id
+                        ),
+                    ));
+                }
+                let actual_sha = sha256_hex(bytes);
+                if premise.pin.artifact_sha256.as_deref() != Some(actual_sha.as_str()) {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "computed premise `{}` artifact_sha256 mismatches independently hashed bytes",
+                            premise.id
+                        ),
+                    ));
+                }
+            }
+        }
+        let expected_blockers = collect_trusted_blockers(dispositions, ratchet);
+        if self.open_blockers != expected_blockers {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                "acceptance receipt `open_blockers` does not match independently computed disposition/ratchet blockers",
             ));
         }
         Ok(())
@@ -2318,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn restricted_arithmetic_evaluates_safely_and_refuses_overflow_div_zero_and_calls() {
+    fn restricted_arithmetic_evaluates_safely_and_syntactically_extracts_variables() {
         let value = evaluate_arithmetic("(3398.52 - 3386.87) * 2 / 2 + -0.0").unwrap();
         assert!((value - 11.65).abs() < 1e-9);
 
@@ -2340,6 +2746,24 @@ mod tests {
                 "left".to_string(),
                 "right".to_string()
             ])
+        );
+
+        // Syntactic variable discovery must NOT fail on placeholder overflow when live values are finite.
+        assert_eq!(
+            expression_variables("1e308 + 1e308 * left").unwrap(),
+            BTreeSet::from(["left".to_string()])
+        );
+        let safe_vars = BTreeMap::from([("left".to_string(), 0.0)]);
+        assert_eq!(
+            evaluate_row_arithmetic("1e308 + 1e308 * left", &safe_vars).unwrap(),
+            1e308
+        );
+        let overflow_vars = BTreeMap::from([("left".to_string(), 1.0)]);
+        assert_eq!(
+            evaluate_row_arithmetic("1e308 + 1e308 * left", &overflow_vars)
+                .unwrap_err()
+                .code(),
+            "invalid_disposition"
         );
 
         for bad in [
@@ -2372,7 +2796,7 @@ mod tests {
     }
 
     #[test]
-    fn github_code_urls_require_40_hex_commit_pins() {
+    fn github_code_urls_require_canonical_routes_and_40_hex_commit_pins() {
         let sha = commit40('a');
         validate_cited_url(&format!(
             "https://github.com/org/repo/blob/{sha}/src/lib.rs#L10"
@@ -2382,7 +2806,7 @@ mod tests {
             "https://raw.githubusercontent.com/org/repo/{sha}/data/table.json"
         ))
         .unwrap();
-        // Issue URLs (not code links) remain valid.
+        // Issue URLs (not code links) pass URL syntax validation.
         validate_cited_url("https://github.com/org/repo/issues/42").unwrap();
 
         for unpinned in [
@@ -2390,8 +2814,13 @@ mod tests {
             "https://github.com/org/repo/tree/v1.2.3/src",
             "https://github.com/org/repo/blob/abcdef1/src/lib.rs",
             "https://github.com/org/repo/commit/HEAD",
+            "https://github.com/org/repo/%62lob/main/src/lib.rs",
+            &format!("https://github.com/org/repo/%62lob/{sha}/src/lib.rs"),
+            "https://github.com/org/repo/BLOB/main/src/lib.rs",
+            "https://github.com/org/repo/blob/%6d%61%69%6e/src/lib.rs",
             "https://raw.githubusercontent.com/org/repo/main/data/table.json",
             "https://raw.githubusercontent.com/org/repo/refs/heads/main/data/table.json",
+            "https://raw.githubusercontent.com/org/repo/main%2fsub/data/table.json",
             "file:///etc/passwd",
         ] {
             assert_eq!(
@@ -2403,8 +2832,10 @@ mod tests {
     }
 
     #[test]
-    fn disposition_ledger_enforces_conservation_bindings_pins_and_expiry() {
+    fn disposition_ledger_expires_on_source_only_change_and_enforces_bindings_and_fact_drift() {
         let taxonomy = DisagreementTaxonomy::default_neutral();
+        let source_v1 = sha64('b');
+        let source_v2 = sha64('e');
         let row1 = sample_row("case-1", 3398.52, 3386.87);
         let row2 = sample_row("case-2", 500.0, 488.35);
         let rows = vec![row1.clone(), row2.clone()];
@@ -2413,7 +2844,7 @@ mod tests {
         let ledger = DispositionLedger {
             schema_version: DISPOSITION_LEDGER_SCHEMA.to_string(),
             dataset: "us-co-snap".to_string(),
-            source_ref: sha64('b'),
+            source_ref: source_v1.clone(),
             entries: vec![DispositionEntry {
                 id: "rounding-convention".to_string(),
                 cause: "convention".to_string(),
@@ -2455,7 +2886,7 @@ mod tests {
             }],
         };
 
-        let applied = apply_dispositions(&ledger, &rows, &taxonomy).unwrap();
+        let applied = apply_dispositions(&ledger, &source_v1, &rows, &taxonomy).unwrap();
         assert_eq!(applied.total_rows, 2);
         assert_eq!(applied.classified_rows, 2);
         assert_eq!(applied.unclassified_rows, 0);
@@ -2463,42 +2894,71 @@ mod tests {
         assert_eq!(applied.non_blocking_rows, 2);
         assert!(applied.expired_entries.is_empty());
 
-        // Source drift violates selector_binding -> expires entry and falls back to blocking unclassified!
-        let drifted_rows = vec![row1.clone(), sample_row("case-2", 500.0, 480.0)];
-        let drifted = apply_dispositions(&ledger, &drifted_rows, &taxonomy).unwrap();
+        // Source-only change with 100% identical rows MUST expire the disposition and re-block!
+        let source_drifted = apply_dispositions(&ledger, &source_v2, &rows, &taxonomy).unwrap();
         assert_eq!(
-            drifted.expired_entries.get("rounding-convention"),
-            Some(&ExpiryReason::SelectorBindingViolated)
+            source_drifted.expired_entries.get("rounding-convention"),
+            Some(&ExpiryReason::SourceRefChanged)
         );
-        assert_eq!(drifted.classified_rows, 0);
-        assert_eq!(drifted.unclassified_rows, 2);
-        assert_eq!(drifted.blocking_rows, 2);
-        assert_eq!(drifted.non_blocking_rows, 0);
+        assert_eq!(source_drifted.classified_rows, 0);
+        assert_eq!(source_drifted.unclassified_rows, 2);
+        assert_eq!(source_drifted.blocking_rows, 2);
+        assert_eq!(source_drifted.non_blocking_rows, 0);
 
-        // Without selector_binding, row_arithmetic failure expires the entry cleanly.
-        let mut no_binding = ledger.clone();
-        no_binding.entries[0].selector_binding = None;
-        let arith_expired = apply_dispositions(&no_binding, &drifted_rows, &taxonomy).unwrap();
+        // Fact drift under an identical pre-stamped signature MUST still change `selected_rows_sha256`!
+        let mut stamped_a = row1.clone();
+        stamped_a.signature = Some("fixed-stamp".to_string());
+        let mut stamped_b = stamped_a.clone();
+        stamped_b
+            .string_facts
+            .insert("state".to_string(), "NY".to_string());
+        let digest_a = selected_rows_sha256(&[&stamped_a]).unwrap();
+        let digest_b = selected_rows_sha256(&[&stamped_b]).unwrap();
+        assert_ne!(
+            digest_a, digest_b,
+            "RowsSha256 must hash live facts directly even when pre-stamped signature is unchanged"
+        );
+
+        // Multi-row selector without selector_binding is refused at validation time.
+        let mut unbound = ledger.clone();
+        unbound.entries[0].selector_binding = None;
         assert_eq!(
-            arith_expired.expired_entries.get("rounding-convention"),
-            Some(&ExpiryReason::RowArithmeticFailed)
+            unbound.validate(&taxonomy).unwrap_err().code(),
+            "invalid_disposition"
         );
-        assert_eq!(arith_expired.blocking_rows, 2);
 
-        // Pinned value drift with expires_on_source_change = true expires the entry.
-        let mut pinned_ledger = no_binding.clone();
-        pinned_ledger.entries[0].evidence.row_arithmetic.clear();
-        pinned_ledger.entries[0].pinned = Some(PinnedValues {
+        // Bare issue URL without any verifiable anchor (commit/artifact/arithmetic) is refused.
+        let mut bare_issue = ledger.clone();
+        bare_issue.entries[0].evidence = DispositionEvidence {
+            mechanism: "Filed issue without pin".to_string(),
+            arithmetic: Vec::new(),
+            row_arithmetic: Vec::new(),
+            commit_pins: Vec::new(),
+            artifact_pins: Vec::new(),
+            upstream_url: Some("https://github.com/org/repo/issues/99".to_string()),
+            linked_issue: None,
+        };
+        assert_eq!(
+            bare_issue.validate(&taxonomy).unwrap_err().code(),
+            "invalid_disposition"
+        );
+
+        // Single-row selector with pinned values expires when pinned values drift.
+        let mut single_pinned = ledger.clone();
+        single_pinned.entries[0].selector = DiscrepancySelector {
+            row_ids: BTreeSet::from(["case-1".to_string()]),
+            ..Default::default()
+        };
+        single_pinned.entries[0].selector_binding = None;
+        single_pinned.entries[0].evidence.row_arithmetic.clear();
+        single_pinned.entries[0].pinned = Some(PinnedValues {
             left: Some(3398.52),
             right: Some(3386.87),
             tolerance: Some(0.01),
         });
-        pinned_ledger.entries[0].selector = DiscrepancySelector {
-            row_ids: BTreeSet::from(["case-1".to_string()]),
-            ..Default::default()
-        };
         let pin_drifted = apply_dispositions(
-            &pinned_ledger,
+            &single_pinned,
+            &source_v1,
             &[sample_row("case-1", 3398.52, 3380.00)],
             &taxonomy,
         )
@@ -2511,15 +2971,10 @@ mod tests {
 
         // Conservation check refuses overlapping disposition entries on a single row.
         let mut overlapping = ledger.clone();
-        let mut second = overlapping.entries[0].clone();
+        let mut second = single_pinned.entries[0].clone();
         second.id = "second-owner".to_string();
-        second.selector = DiscrepancySelector {
-            row_ids: BTreeSet::from(["case-1".to_string()]),
-            ..Default::default()
-        };
-        second.selector_binding = None;
         overlapping.entries.push(second);
-        let err = apply_dispositions(&overlapping, &rows, &taxonomy).unwrap_err();
+        let err = apply_dispositions(&overlapping, &source_v1, &rows, &taxonomy).unwrap_err();
         assert_eq!(err.code(), "disposition_conservation");
     }
 
@@ -2528,18 +2983,20 @@ mod tests {
         let taxonomy = DisagreementTaxonomy::default_neutral();
         let row = sample_row("case-1", 100.0, 90.0);
         let sig_pop = signature_population_sha256_of(&[&row]).unwrap();
+        let src = commit40('a');
+        let pinned_code_url = format!("https://github.com/org/repo/blob/{src}/src/lib.rs#L12");
         let raw = format!(
             r#"{{
                 "schema_version": "{DISPOSITION_LEDGER_SCHEMA}",
                 "dataset": "snap",
-                "source_ref": "{}",
+                "source_ref": "{src}",
                 "entries": [{{
                     "id": "e1",
                     "cause": "source-departs-from-authority",
                     "selector": {{"row_ids": ["case-1"]}},
                     "evidence": {{
-                        "mechanism": "Documented upstream issue",
-                        "upstream_url": "https://github.com/org/repo/issues/1"
+                        "mechanism": "Documented upstream code discrepancy",
+                        "upstream_url": "{pinned_code_url}"
                     }},
                     "expires_on_source_change": true,
                     "selector_binding": {{
@@ -2548,11 +3005,10 @@ mod tests {
                         "signature_population_sha256": "{sig_pop}"
                     }}
                 }}]
-            }}"#,
-            commit40('a')
+            }}"#
         );
         let ledger = DispositionLedger::from_json_str(&raw, &taxonomy).unwrap();
-        let applied = apply_dispositions(&ledger, &[row], &taxonomy).unwrap();
+        let applied = apply_dispositions(&ledger, &src, &[row], &taxonomy).unwrap();
         assert_eq!(applied.classified_rows, 1);
         assert_eq!(applied.blocking_rows, 0);
 
@@ -2577,8 +3033,8 @@ mod tests {
     }
 
     #[test]
-    fn bidirectional_unresolved_ratchet_refuses_new_misses_and_stale_resolved_entries() {
-        let ratchet = UnresolvedRatchet {
+    fn bidirectional_unresolved_ratchet_enforces_transition_against_trusted_prior() {
+        let trusted_prior = UnresolvedRatchet {
             schema_version: UNRESOLVED_RATCHET_SCHEMA.to_string(),
             scope: "cfr-7-273".to_string(),
             entries: vec![
@@ -2595,48 +3051,81 @@ mod tests {
             ],
         };
 
-        // Exact match passes cleanly.
-        let exact = BTreeSet::from(["miss-a".to_string(), "miss-b".to_string()]);
-        let clean = ratchet.enforce(&exact).unwrap();
-        assert!(clean.is_clean());
-        assert_eq!(clean.remaining, exact);
-
-        // New miss fails with regression.
-        let regressed = BTreeSet::from([
+        // Expanding candidate baseline to match a newly introduced miss MUST fail against trusted prior!
+        let mut expanded = trusted_prior.clone();
+        expanded.entries.push(UnresolvedEntry {
+            id: "miss-c".to_string(),
+            reason: "Attempted baseline expansion".to_string(),
+            pinned_ref: commit40('c'),
+        });
+        let obs_expanded = BTreeSet::from([
             "miss-a".to_string(),
             "miss-b".to_string(),
             "miss-c".to_string(),
         ]);
-        let err = ratchet.enforce(&regressed).unwrap_err();
-        assert_eq!(err.code(), "unresolved_ratchet_regression");
-
-        // Resolved item still in ratchet fails with stale (bidirectional ratchet!).
-        let shrunk_obs = BTreeSet::from(["miss-a".to_string()]);
-        let err = ratchet.enforce(&shrunk_obs).unwrap_err();
-        assert_eq!(err.code(), "unresolved_ratchet_stale");
-
-        // Shrinking succeeds and refuses expansion.
-        let shrunk = ratchet.shrink_to(&shrunk_obs).unwrap();
-        assert_eq!(shrunk.entries.len(), 1);
-        assert!(shrunk.enforce(&shrunk_obs).unwrap().is_clean());
+        assert!(
+            expanded.check(&obs_expanded).unwrap().is_clean(),
+            "self-checked expanded ratchet looks clean without trusted prior"
+        );
         assert_eq!(
-            shrunk.shrink_to(&exact).unwrap_err().code(),
+            verify_ratchet_transition(&trusted_prior, &expanded, &obs_expanded)
+                .unwrap_err()
+                .code(),
+            "unresolved_ratchet_regression"
+        );
+
+        // Leaving resolved item `miss-b` in candidate fails with stale.
+        let shrunk_obs = BTreeSet::from(["miss-a".to_string()]);
+        assert_eq!(
+            verify_ratchet_transition(&trusted_prior, &trusted_prior, &shrunk_obs)
+                .unwrap_err()
+                .code(),
+            "unresolved_ratchet_stale"
+        );
+
+        // Shrinking candidate passes transition and refuses later re-expansion.
+        let shrunk = trusted_prior.shrink_to(&shrunk_obs).unwrap();
+        assert!(
+            verify_ratchet_transition(&trusted_prior, &shrunk, &shrunk_obs)
+                .unwrap()
+                .is_clean()
+        );
+        assert_eq!(
+            shrunk
+                .shrink_to(&BTreeSet::from([
+                    "miss-a".to_string(),
+                    "miss-b".to_string()
+                ]))
+                .unwrap_err()
+                .code(),
             "unresolved_ratchet_regression"
         );
     }
 
     #[test]
-    fn acceptance_receipts_never_certify_attested_premises_and_detect_tampering() {
-        let computed_ok = AcceptancePremise {
-            id: "schema-conformance".to_string(),
-            evidence_mode: EvidenceMode::Computed,
-            passed: true,
-            summary: "Recomputed Arrow schema and SHA-256 digest".to_string(),
-            pin: ReceiptEvidencePin {
-                artifact_sha256: Some(sha64('1')),
-                source: None,
-                source_commit: None,
+    fn acceptance_receipts_require_trusted_verification_and_block_coordinated_tampering() {
+        let taxonomy = DisagreementTaxonomy::default_neutral();
+        let src = sha64('a');
+        let target_digest = sha64('f');
+        let empty_applied = apply_dispositions(
+            &DispositionLedger {
+                schema_version: DISPOSITION_LEDGER_SCHEMA.to_string(),
+                dataset: "release".to_string(),
+                source_ref: src.clone(),
+                entries: Vec::new(),
             },
+            &src,
+            &[],
+            &taxonomy,
+        )
+        .unwrap();
+
+        let schema_bytes = b"verified-arrow-schema-bytes-v1".to_vec();
+        let computed_check = TrustedComputedCheck {
+            id: "schema-conformance".to_string(),
+            summary: "Recomputed Arrow schema and SHA-256 digest".to_string(),
+            artifact_bytes: schema_bytes.clone(),
+            passed: true,
         };
         let attested_ok = AcceptancePremise {
             id: "visual-review-note".to_string(),
@@ -2650,54 +3139,103 @@ mod tests {
             },
         };
 
-        // Computed-only passing premises certify cleanly.
-        let certified =
-            AcceptanceReceipt::evaluate("release/v1", vec![computed_ok.clone()], BTreeSet::new())
-                .unwrap();
-        assert_eq!(certified.certified.state, CertificationState::Certified);
-        assert!(certified.certified.value);
-        assert_eq!(certified.computed_count, 1);
-        assert_eq!(certified.attested_count, 0);
-        certified.verify().unwrap();
-
-        // Any attested premise forces Unavailable / false even when all pass and zero blockers exist!
-        let mixed = AcceptanceReceipt::evaluate(
+        // 1. Computed-only passing receipt backed by real hashed bytes certifies cleanly.
+        let certified = AcceptanceReceipt::evaluate_trusted(
             "release/v1",
-            vec![computed_ok.clone(), attested_ok.clone()],
-            BTreeSet::new(),
+            target_digest.clone(),
+            std::slice::from_ref(&computed_check),
+            Vec::new(),
+            &empty_applied,
+            None,
         )
         .unwrap();
-        assert_eq!(mixed.certified.state, CertificationState::Unavailable);
-        assert!(!mixed.certified.value);
-        assert_eq!(mixed.computed_count, 1);
-        assert_eq!(mixed.attested_count, 1);
-        mixed.verify().unwrap();
+        assert_eq!(certified.certified.state, CertificationState::Certified);
+        assert!(certified.certified.value);
+        let trusted_artifacts = BTreeMap::from([("schema-conformance".to_string(), schema_bytes)]);
+        certified
+            .verify_against_trusted(&target_digest, &trusted_artifacts, &empty_applied, None)
+            .unwrap();
 
-        // Tampering an attested receipt to claim `certified = true` is refused.
-        let mut tampered = mixed.clone();
-        tampered.certified.state = CertificationState::Certified;
-        tampered.certified.value = true;
-        let raw_tampered = serde_json::to_string(&tampered).unwrap();
+        // 2. Tampering the verdict reason alone fails structural consistency.
+        let mut bad_reason = certified.clone();
+        bad_reason.certified.reason = "manually forged reason".to_string();
         assert_eq!(
-            AcceptanceReceipt::from_json_str(&raw_tampered)
+            bad_reason
+                .verify_structural_consistency()
                 .unwrap_err()
                 .code(),
             "invalid_acceptance_receipt"
         );
 
-        // Open blockers prevent certification even with 100% passing computed premises.
-        let blocked = AcceptanceReceipt::evaluate(
+        // 3. Any attested premise forces Unavailable / false even when all pass and zero blockers exist.
+        let mixed = AcceptanceReceipt::evaluate_trusted(
             "release/v1",
-            vec![computed_ok.clone()],
-            BTreeSet::from(["row-99".to_string()]),
+            target_digest.clone(),
+            std::slice::from_ref(&computed_check),
+            vec![attested_ok],
+            &empty_applied,
+            None,
         )
         .unwrap();
-        assert_eq!(blocked.certified.state, CertificationState::Uncertified);
-        assert!(!blocked.certified.value);
+        assert_eq!(mixed.certified.state, CertificationState::Unavailable);
+        assert!(!mixed.certified.value);
+        mixed
+            .verify_against_trusted(&target_digest, &trusted_artifacts, &empty_applied, None)
+            .unwrap();
 
-        // Empty premises -> Unavailable / false.
-        let empty = AcceptanceReceipt::evaluate("release/v1", Vec::new(), BTreeSet::new()).unwrap();
-        assert_eq!(empty.certified.state, CertificationState::Unavailable);
-        assert!(!empty.certified.value);
+        // 4. Coordinated wire tampering: attacker flips attested -> computed, injects synthetic
+        //    64-hex digest, clears open blockers, and rewrites verdict + reason to be internally
+        //    consistent on the wire. `verify_structural_consistency` accepts the wire syntax,
+        //    while `verify_against_trusted` MUST refuse it!
+        let blocking_applied = apply_dispositions(
+            &DispositionLedger {
+                schema_version: DISPOSITION_LEDGER_SCHEMA.to_string(),
+                dataset: "release".to_string(),
+                source_ref: src.clone(),
+                entries: Vec::new(),
+            },
+            &src,
+            &[sample_row("blocker-99", 10.0, 20.0)],
+            &taxonomy,
+        )
+        .unwrap();
+        let forged_wire = serde_json::json!({
+            "schema_version": ACCEPTANCE_RECEIPT_SCHEMA,
+            "target": "release/v1",
+            "target_digest": target_digest,
+            "premises": [{
+                "id": "fabricated-check",
+                "evidence_mode": "computed",
+                "passed": true,
+                "summary": "Self-reported pass with synthetic digest",
+                "pin": {"artifact_sha256": sha64('1')}
+            }],
+            "open_blockers": [],
+            "computed_count": 1,
+            "attested_count": 0,
+            "certified": {
+                "state": "certified",
+                "value": true,
+                "reason": "all 1 computed premises passed with zero open blockers"
+            }
+        })
+        .to_string();
+        let parsed_forged = AcceptanceReceipt::from_json_str(&forged_wire).unwrap();
+        assert!(parsed_forged.certified.value);
+        assert_eq!(
+            parsed_forged
+                .verify_against_trusted(&target_digest, &trusted_artifacts, &blocking_applied, None)
+                .unwrap_err()
+                .code(),
+            "invalid_acceptance_receipt"
+        );
+        // Even with matching artifact map for schema-conformance, omitting blockers fails trusted check!
+        assert_eq!(
+            certified
+                .verify_against_trusted(&target_digest, &trusted_artifacts, &blocking_applied, None)
+                .unwrap_err()
+                .code(),
+            "invalid_acceptance_receipt"
+        );
     }
 }

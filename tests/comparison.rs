@@ -767,5 +767,212 @@ async fn returned_change_stream_holds_maintenance_admission_until_drop() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn comparison_suite_enforces_source_expiry_ratchet_transition_and_trusted_receipt() {
+    use docspec::evidence::dispositions::{
+        AcceptanceReceipt, ArithmeticClaim, CertificationState, CommitPin, DisagreementTaxonomy,
+        DiscrepancyRow, DiscrepancySelector, DispositionEntry, DispositionEvidence,
+        DispositionLedger, ExpiryReason, SelectorBinding, TrustedComputedCheck, UnresolvedEntry,
+        UnresolvedRatchet, apply_dispositions, selected_rows_sha256, verify_ratchet_transition,
+    };
+    use std::collections::BTreeSet;
+
+    let root = tempfile::tempdir().unwrap();
+    let (engine, before, _) = scalar::fixture(root.path(), true).await;
+
+    // Produce a second release with one replaced value so `engine.compare` detects real drift.
+    let updated_input = scalar::input(
+        &root.path().join("after.parquet"),
+        &[
+            (Some(1), Some("one-changed".into())),
+            (Some(2), Some("two".into())),
+        ],
+    );
+    let after = engine
+        .run(&RunSpec {
+            dataset: before.dataset.dataset.clone(),
+            operation: scalar::id("compare-after"),
+            base: Some(before.id.clone()),
+            relationship: Default::default(),
+            input: updated_input.path,
+            expected_digest: updated_input.digest,
+            sql: "SELECT id, text FROM input".into(),
+            definition: "v1".into(),
+            partition_by: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let comparison = engine.compare(&before, &after, "source").await.unwrap();
+    assert!(comparison.added_rows.unwrap() > 0 || comparison.removed_rows.unwrap() > 0);
+
+    // Derive discrepancy rows directly from the real comparison summary and manifest digests.
+    let comparison_bytes = serde_json::to_vec(&comparison).unwrap();
+    let source_ref_v1 = after.manifest.digest.clone();
+    let taxonomy = DisagreementTaxonomy::default_neutral();
+    let row = DiscrepancyRow {
+        row_id: "source:row-delta".to_string(),
+        field: "added_rows".to_string(),
+        left: Some(comparison.removed_rows.unwrap_or(0) as f64),
+        right: Some(comparison.added_rows.unwrap_or(0) as f64),
+        numeric_facts: BTreeMap::from([(
+            "added".to_string(),
+            comparison.added_rows.unwrap_or(0) as f64,
+        )]),
+        string_facts: BTreeMap::from([("group".to_string(), "source".to_string())]),
+        signature: None,
+    };
+    let rows_digest = selected_rows_sha256(&[&row]).unwrap();
+    let ledger = DispositionLedger {
+        schema_version: docspec::evidence::dispositions::DISPOSITION_LEDGER_SCHEMA.to_string(),
+        dataset: before.dataset.dataset.as_str().to_string(),
+        source_ref: source_ref_v1.clone(),
+        entries: vec![DispositionEntry {
+            id: "known-delta".to_string(),
+            cause: "convention".to_string(),
+            selector: DiscrepancySelector {
+                row_ids: BTreeSet::from([row.row_id.clone()]),
+                ..Default::default()
+            },
+            evidence: DispositionEvidence {
+                mechanism: "Expected one-row replacement between releases.".to_string(),
+                arithmetic: vec![ArithmeticClaim {
+                    expression: "1 - 1".to_string(),
+                    equals: 0.0,
+                    tolerance: Some(0.0),
+                }],
+                row_arithmetic: Vec::new(),
+                commit_pins: vec![CommitPin {
+                    repository: "spicy-stack/docspec-rs".to_string(),
+                    commit_sha: "a".repeat(40),
+                    path: Some("tests/comparison.rs".to_string()),
+                }],
+                artifact_pins: Vec::new(),
+                upstream_url: None,
+                linked_issue: None,
+            },
+            expires_on_source_change: true,
+            pinned: None,
+            selector_binding: Some(SelectorBinding::RowsSha256 {
+                units: 1,
+                rows_sha256: rows_digest,
+            }),
+        }],
+    };
+
+    // Independently selected prior ratchet holds one previously known unresolved ID.
+    let prior_ratchet = UnresolvedRatchet {
+        schema_version: docspec::evidence::dispositions::UNRESOLVED_RATCHET_SCHEMA.to_string(),
+        scope: "comparison/source".to_string(),
+        entries: vec![UnresolvedEntry {
+            id: "legacy-unresolved-1".to_string(),
+            reason: "Previously open comparison discrepancy".to_string(),
+            pinned_ref: before.manifest.digest.clone(),
+        }],
+    };
+
+    let applied = apply_dispositions(
+        &ledger,
+        &source_ref_v1,
+        std::slice::from_ref(&row),
+        &taxonomy,
+    )
+    .unwrap();
+    assert_eq!(applied.blocking_rows, 0);
+
+    // 1. Leaving the resolved legacy entry in the ratchet fails with stale.
+    let observed_open = applied.blocking_row_ids();
+    assert_eq!(
+        verify_ratchet_transition(&prior_ratchet, &prior_ratchet, &observed_open)
+            .unwrap_err()
+            .code(),
+        "unresolved_ratchet_stale"
+    );
+
+    // 2. Expanding a candidate ratchet with a brand-new ID fails against the trusted prior baseline.
+    let mut expanded_candidate = prior_ratchet.clone();
+    expanded_candidate.entries.push(UnresolvedEntry {
+        id: "sneaky-new-miss".to_string(),
+        reason: "Attempt to widen baseline".to_string(),
+        pinned_ref: source_ref_v1.clone(),
+    });
+    assert_eq!(
+        verify_ratchet_transition(
+            &prior_ratchet,
+            &expanded_candidate,
+            &BTreeSet::from([
+                "legacy-unresolved-1".to_string(),
+                "sneaky-new-miss".to_string()
+            ])
+        )
+        .unwrap_err()
+        .code(),
+        "unresolved_ratchet_regression"
+    );
+
+    // 3. Shrinking the candidate ratchet to the empty observed set passes transition and certifies!
+    let shrunk = prior_ratchet.shrink_to(&observed_open).unwrap();
+    let ratchet_outcome =
+        verify_ratchet_transition(&prior_ratchet, &shrunk, &observed_open).unwrap();
+    assert!(ratchet_outcome.is_clean());
+
+    let check = TrustedComputedCheck {
+        id: "comparison-summary".to_string(),
+        summary: "Compared before/after releases and reconciled discrepancy ledger".to_string(),
+        artifact_bytes: comparison_bytes.clone(),
+        passed: true,
+    };
+    let receipt = AcceptanceReceipt::evaluate_trusted(
+        format!("{}/{}", before.dataset.dataset, after.id),
+        after.manifest.digest.clone(),
+        std::slice::from_ref(&check),
+        Vec::new(),
+        &applied,
+        Some(&ratchet_outcome),
+    )
+    .unwrap();
+    assert_eq!(receipt.certified.state, CertificationState::Certified);
+    assert!(receipt.certified.value);
+    let artifacts = BTreeMap::from([("comparison-summary".to_string(), comparison_bytes)]);
+    receipt
+        .verify_against_trusted(
+            &after.manifest.digest,
+            &artifacts,
+            &applied,
+            Some(&ratchet_outcome),
+        )
+        .unwrap();
+
+    // 4. Source-only change (new source_ref, identical row) expires disposition and blocks certification!
+    let next_source_ref = before.manifest.digest.clone();
+    assert_ne!(next_source_ref, source_ref_v1);
+    let expired = apply_dispositions(
+        &ledger,
+        &next_source_ref,
+        std::slice::from_ref(&row),
+        &taxonomy,
+    )
+    .unwrap();
+    assert_eq!(
+        expired.expired_entries.get("known-delta"),
+        Some(&ExpiryReason::SourceRefChanged)
+    );
+    assert_eq!(expired.blocking_rows, 1);
+    let blocked_receipt = AcceptanceReceipt::evaluate_trusted(
+        format!("{}/{}", before.dataset.dataset, after.id),
+        next_source_ref,
+        std::slice::from_ref(&check),
+        Vec::new(),
+        &expired,
+        Some(&ratchet_outcome),
+    )
+    .unwrap();
+    assert_eq!(
+        blocked_receipt.certified.state,
+        CertificationState::Uncertified
+    );
+    assert!(!blocked_receipt.certified.value);
+}
+
 #[path = "comparison/forward.rs"]
 mod forward;
