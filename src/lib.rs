@@ -14,6 +14,7 @@ pub mod export;
 pub mod http;
 pub mod job;
 pub mod json_admission;
+pub mod leaf_anchors;
 pub mod model;
 pub mod nquads;
 pub mod owner_worker;

@@ -52,6 +52,7 @@ impl ErrorKind {
                         | "existing_output"
                         | "disposition_conservation"
                         | "unresolved_ratchet_stale"
+                        | "leaf_anchor_collision"
                 ) =>
             {
                 Self::Conflict
@@ -81,7 +82,8 @@ impl ErrorKind {
             | "invalid_path"
             | "invalid_evidence"
             | "invalid_disposition"
-            | "invalid_acceptance_receipt" => Self::Unprocessable,
+            | "invalid_acceptance_receipt"
+            | "invalid_leaf_anchor" => Self::Unprocessable,
             _ => Self::Internal,
         }
     }
