@@ -132,6 +132,9 @@ impl Engine {
             }
         }
         let job_bytes = witness_bytes(&admitted.job, &budget)?;
+        // Recovery policy: already-retained legacy artifacts whose raw bytes violate strict
+        // duplicate-key or depth admission fail closed here with `invalid_json` before emitting
+        // outputs so operators must abandon and re-admit a canonical specification.
         let spec: JobSpec = crate::json_admission::parse_json_slice(&job_bytes.value)?;
         spec.validate()?;
         let mut inputs = Vec::new();

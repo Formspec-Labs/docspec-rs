@@ -648,9 +648,8 @@ fn verify_point_files(root: &Path, point: &RestorePoint, originals: bool) -> Res
     use std::os::unix::fs::MetadataExt;
     let mut verified = BTreeMap::new();
     let mut count = 0usize;
-    let mut verify = |object: &ObjectRef| -> Result<()> {
-        restore::regular_owned_file(root, Path::new(&object.path))?;
-        let metadata = fs::metadata(&object.path)?;
+    let mut verify_opened = |object: &ObjectRef, file: File| -> Result<()> {
+        let metadata = file.metadata()?;
         if metadata.len() != object.bytes {
             return Err(restore::invalid(
                 "restore object size differs from retained identity",
@@ -669,46 +668,52 @@ fn verify_point_files(root: &Path, point: &RestorePoint, originals: bool) -> Res
             }
             return Ok(());
         }
-        storage::verify_object(object)?;
+        storage::verify_object_file(object, file)?;
         verified.insert(physical, (identity.0.clone(), identity.1));
         count += 1;
         Ok(())
     };
-    verify(&point.catalog)?;
+    let catalog_file = restore::open_regular_owned_file(root, Path::new(&point.catalog.path))?;
+    verify_opened(&point.catalog, catalog_file)?;
     for object in &point.objects {
-        verify(&object.backup)?;
-        if originals && Path::new(&object.original.path).try_exists()? {
-            verify(&object.original)?;
+        let backup_file = restore::open_regular_owned_file(root, Path::new(&object.backup.path))?;
+        verify_opened(&object.backup, backup_file)?;
+        if originals
+            && let Some(original_file) =
+                restore::open_regular_owned_file_if_present(root, Path::new(&object.original.path))?
+        {
+            verify_opened(&object.original, original_file)?;
         }
     }
     Ok(count)
 }
 
 fn clear_incomplete_attempt(root: &Path, directory: &Path, limit: usize) -> Result<()> {
-    restore::plain_directory(root, directory)?;
-    match fs::symlink_metadata(directory.join("point.json")) {
-        Ok(_) => {
-            return Err(restore::invalid(
-                "completed restore artifact cannot be rebuilt",
-            ));
+    let dir = storage::custody_fs::OwnedDir::open(root, directory).map_err(|error| {
+        if error.code() == "invalid_path" {
+            restore::invalid("restore path traverses a symlink or non-directory")
+        } else {
+            error
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    })?;
+    if dir.entry_exists_nofollow("point.json")? {
+        return Err(restore::invalid(
+            "completed restore artifact cannot be rebuilt",
+        ));
     }
-    let mut paths = Vec::new();
+    let mut names = Vec::new();
     let mut bytes = 0usize;
-    // Validate the complete flat attempt before the first unlink. Unknown files,
-    // directories and symlinks refuse; this is not an orphan/directory sweep.
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        restore::regular_owned_file(root, &path)?;
-        let name = entry.file_name();
-        let name = name
-            .to_str()
-            .ok_or_else(|| restore::invalid("restore attempt filename is invalid"))?;
+    // Validate the complete flat attempt on the anchored directory descriptor before the
+    // first unlinkat. Unknown files, directories, and symlinks refuse.
+    for name in dir.regular_entry_names().map_err(|error| {
+        if error.code() == "invalid_path" {
+            restore::invalid("restore object is not a regular owned file")
+        } else {
+            error
+        }
+    })? {
         let supported = matches!(
-            name,
+            name.as_str(),
             "catalog.sqlite"
                 | "catalog.sqlite-journal"
                 | "catalog.sqlite-wal"
@@ -726,20 +731,21 @@ fn clear_incomplete_attempt(root: &Path, directory: &Path, limit: usize) -> Resu
             ));
         }
         bytes = bytes
-            .saturating_add(path.as_os_str().len())
-            .saturating_add(128);
+            .saturating_add(directory.as_os_str().len())
+            .saturating_add(name.len())
+            .saturating_add(129);
         if bytes > limit {
             return Err(Error::refusal(
                 "metadata_capacity",
                 "restore attempt cleanup exceeds its allowance",
             ));
         }
-        paths.push(path);
+        names.push(name);
     }
-    for path in paths {
-        fs::remove_file(path)?;
+    for name in &names {
+        dir.unlink_entry(name)?;
     }
-    File::open(directory)?.sync_all()?;
+    dir.sync()?;
     Ok(())
 }
 

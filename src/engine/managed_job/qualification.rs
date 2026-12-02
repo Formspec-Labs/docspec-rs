@@ -224,12 +224,13 @@ impl Engine {
         producer::check_policy(&admitted, &decision, policy_id)?;
         let budget = &self.inner.lifecycle.budget;
         let policy_bytes = witness_bytes(&decision.policy, budget)?;
-        let policy: CounterPolicy = serde_json::from_slice(&policy_bytes.value)?;
+        let policy: CounterPolicy = crate::json_admission::parse_json_slice(&policy_bytes.value)?;
         let job_bytes = witness_bytes(&admitted.job, budget)?;
-        let job: JobSpec = serde_json::from_slice(&job_bytes.value)?;
+        let job: JobSpec = crate::json_admission::parse_json_slice(&job_bytes.value)?;
         policy.validate(policy_id, &admitted.request.job.sha256, &job)?;
         let manifest_bytes = witness_bytes(&completed.manifest, budget)?;
-        let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes.value)?;
+        let manifest: serde_json::Value =
+            crate::json_admission::parse_json_value_slice(&manifest_bytes.value)?;
         if manifest["execution"] != "completed" || manifest["request_digest"] != digest {
             return Err(mismatch());
         }
@@ -525,9 +526,9 @@ impl Engine {
             ));
         }
         let bytes = read_artifact(policy, &self.inner.lifecycle.budget)?;
-        let resolved: CounterPolicy = serde_json::from_slice(&bytes.value)?;
+        let resolved: CounterPolicy = crate::json_admission::parse_json_slice(&bytes.value)?;
         let job_bytes = witness_bytes(&admitted.job, &self.inner.lifecycle.budget)?;
-        let job: JobSpec = serde_json::from_slice(&job_bytes.value)?;
+        let job: JobSpec = crate::json_admission::parse_json_slice(&job_bytes.value)?;
         resolved.validate(policy_id, &admitted.request.job.sha256, &job)?;
         let witness = self
             .prepare_witness(

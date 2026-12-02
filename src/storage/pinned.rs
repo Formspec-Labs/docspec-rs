@@ -601,8 +601,7 @@ pub(crate) async fn pin_bound_with_files(
                             object_io.check_available_admitted(shared, &handle)?;
                             objects.push(shared.clone());
                         } else {
-                            root.check_new_path(path)?;
-                            objects.push(object_io.identity_admitted(&owner, path, &handle)?);
+                            objects.push(root.admit_new_object(&owner, path, &object_io, &handle)?);
                         }
                     }
                     objects

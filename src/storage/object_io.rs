@@ -875,31 +875,70 @@ pub(super) enum PinRoot {
 }
 
 impl PinRoot {
-    pub(super) fn check_new_path(&self, path: &str) -> Result<()> {
-        let contained = match self {
+    fn open_local_anchored(&self, path: &str) -> Result<Option<std::fs::File>> {
+        match self {
             Self::Local { named, canonical } => {
                 let candidate = Path::new(path);
-                let anchored = if candidate.starts_with(named) {
-                    super::custody_fs::verify_owned_regular_file(named, candidate).is_ok()
+                let opened = if candidate.starts_with(named) {
+                    super::custody_fs::open_owned_regular_file(named, candidate)
                 } else if candidate.starts_with(canonical) {
-                    super::custody_fs::verify_owned_regular_file(canonical, candidate).is_ok()
+                    super::custody_fs::open_owned_regular_file(canonical, candidate)
                 } else {
-                    false
+                    return Err(Error::refusal(
+                        "unprotected_reference",
+                        "native snapshot references an object without an inherited protection owner",
+                    ));
                 };
-                anchored && std::fs::canonicalize(candidate)?.starts_with(canonical)
+                opened.map(Some).map_err(|error| {
+                    if error.code() == "invalid_path" {
+                        Error::refusal(
+                            "unprotected_reference",
+                            "native snapshot references an object without an inherited protection owner",
+                        )
+                    } else {
+                        error
+                    }
+                })
             }
             #[cfg(feature = "remote")]
-            Self::Remote(prefix) => path
-                .strip_prefix(prefix)
-                .is_some_and(|suffix| !suffix.is_empty()),
-        };
-        if !contained {
-            return Err(Error::refusal(
-                "unprotected_reference",
-                "native snapshot references an object without an inherited protection owner",
-            ));
+            Self::Remote(_) => Ok(None),
         }
-        Ok(())
+    }
+
+    pub(super) fn check_new_path(&self, path: &str) -> Result<()> {
+        match self {
+            Self::Local { .. } => self.open_local_anchored(path).map(|_| ()),
+            #[cfg(feature = "remote")]
+            Self::Remote(prefix) => {
+                let contained = path
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| !suffix.is_empty());
+                if !contained {
+                    return Err(Error::refusal(
+                        "unprotected_reference",
+                        "native snapshot references an object without an inherited protection owner",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Validates containment and computes the exact object identity using a single
+    /// descriptor-anchored `O_NOFOLLOW` open on local storage (eliminating check-then-reopen).
+    pub(super) fn admit_new_object(
+        &self,
+        owner: &Id,
+        path: &str,
+        object_io: &Objects,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<ObjectRef> {
+        object_io.validate_path(path)?;
+        if let Some(file) = self.open_local_anchored(path)? {
+            return super::object_from_file(owner, Path::new(path), file);
+        }
+        self.check_new_path(path)?;
+        object_io.identity_admitted(owner, path, handle)
     }
 }
 

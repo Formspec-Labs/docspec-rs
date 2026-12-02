@@ -10,8 +10,10 @@
 // Rust guideline compliant 2026-02-21
 
 use crate::{Error, Result};
+#[cfg(any(not(unix), test))]
+use std::fs;
 use std::{
-    fs::{self, File},
+    fs::File,
     io::Read,
     path::{Component, Path},
 };
@@ -81,6 +83,22 @@ pub fn open_owned_regular_file(root: impl AsRef<Path>, path: impl AsRef<Path>) -
     open_owned_regular_file_inner(root.as_ref(), path.as_ref())
 }
 
+/// Opens a regular file strictly beneath `root`, returning `Ok(None)` when absent.
+///
+/// # Errors
+/// Returns `invalid_path` if `path` escapes `root` or traverses a symlink or non-regular file,
+/// or `io` for non-`NotFound` filesystem failures.
+pub fn open_owned_regular_file_if_present(
+    root: impl AsRef<Path>,
+    path: impl AsRef<Path>,
+) -> Result<Option<File>> {
+    match open_owned_regular_file_inner(root.as_ref(), path.as_ref()) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if is_not_found(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Reads bounded bytes from a regular file strictly beneath `root` via anchored descent.
 ///
 /// # Errors
@@ -110,6 +128,144 @@ pub fn verify_owned_regular_file(root: impl AsRef<Path>, path: impl AsRef<Path>)
 /// or `io` if missing/unreadable.
 pub fn verify_owned_directory(root: impl AsRef<Path>, path: impl AsRef<Path>) -> Result<()> {
     verify_owned_directory_inner(root.as_ref(), path.as_ref())
+}
+
+/// Descriptor-anchored handle to a verified directory strictly at or beneath a custody root.
+///
+/// On Unix, all entry inspection, unlinking, and fsync operations execute relative to the
+/// held directory file descriptor rather than re-resolving pathnames.
+pub(crate) struct OwnedDir {
+    #[cfg(unix)]
+    fd: rustix::fd::OwnedFd,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
+
+impl OwnedDir {
+    /// Opens `path` at or strictly beneath `root` via descriptor-anchored `O_NOFOLLOW` descent.
+    ///
+    /// # Errors
+    /// Returns `invalid_path` on containment, symlink, or non-directory violations, or `io` on OS errors.
+    pub(crate) fn open(root: &Path, path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                fd: open_owned_dir_fd(root, path)?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            verify_owned_directory_inner(root, path)?;
+            Ok(Self {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+
+    /// Returns `true` if direct child `name` exists without following symlinks.
+    pub(crate) fn entry_exists_nofollow(&self, name: &str) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, statat};
+            use rustix::io::Errno;
+            match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Ok(true),
+                Err(Errno::NOENT) => Ok(false),
+                Err(errno) => Err(Error::from(std::io::Error::from(errno))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::symlink_metadata(self.path.join(name)) {
+                Ok(_) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(err.into()),
+            }
+        }
+    }
+
+    /// Lists direct child filenames after verifying every entry is a non-symlink regular file.
+    ///
+    /// # Errors
+    /// Returns `invalid_path` if any child is a symlink, subdirectory, FIFO, or non-UTF-8 name.
+    pub(crate) fn regular_entry_names(&self) -> Result<Vec<String>> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
+            let scan_fd = openat(
+                &self.fd,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?;
+            let mut dir = Dir::new(scan_fd).map_err(std::io::Error::from)?;
+            let mut names = Vec::new();
+            while let Some(entry_result) = dir.read() {
+                let entry = entry_result.map_err(std::io::Error::from)?;
+                let raw_name = entry.file_name();
+                let bytes = raw_name.to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                let stat = statat(&self.fd, raw_name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(std::io::Error::from)?;
+                if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                    return Err(invalid_path("custody directory contains non-regular entry"));
+                }
+                let name = std::str::from_utf8(bytes)
+                    .map_err(|_| invalid_path("custody directory entry name is not valid UTF-8"))?;
+                names.push(name.to_string());
+            }
+            Ok(names)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&self.path)? {
+                let entry = entry?;
+                let meta = fs::symlink_metadata(entry.path())?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(invalid_path("custody directory contains non-regular entry"));
+                }
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| invalid_path("custody directory entry name is not valid UTF-8"))?;
+                names.push(name);
+            }
+            Ok(names)
+        }
+    }
+
+    /// Unlinks a direct non-directory child relative to this anchored directory descriptor.
+    pub(crate) fn unlink_entry(&self, name: &str) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, unlinkat};
+            unlinkat(&self.fd, name, AtFlags::empty()).map_err(std::io::Error::from)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            fs::remove_file(self.path.join(name))?;
+            Ok(())
+        }
+    }
+
+    /// Flushes this anchored directory descriptor to durable storage.
+    pub(crate) fn sync(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            rustix::fs::fsync(&self.fd).map_err(std::io::Error::from)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            File::open(&self.path)?.sync_all()?;
+            Ok(())
+        }
+    }
 }
 
 /// Recursively verifies that every directory and file below `root` is non-symlink and regular.
@@ -207,19 +363,6 @@ fn open_regular_file_nofollow_inner(path: &Path) -> Result<File> {
     use rustix::fs::{FileType, Mode, OFlags, fcntl_getfl, fcntl_setfl, fstat, open};
     use rustix::io::Errno;
 
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(invalid_path(format!(
-            "custody path must not be a symlink: {}",
-            path.display()
-        )));
-    }
-    if !meta.file_type().is_file() {
-        return Err(invalid_path(format!(
-            "custody path must be a regular file: {}",
-            path.display()
-        )));
-    }
     let fd = open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -228,6 +371,10 @@ fn open_regular_file_nofollow_inner(path: &Path) -> Result<File> {
     .map_err(|errno| match errno {
         Errno::LOOP | Errno::MLINK => invalid_path(format!(
             "custody path must not be a symlink: {}",
+            path.display()
+        )),
+        Errno::ISDIR => invalid_path(format!(
+            "custody path must be a regular file: {}",
             path.display()
         )),
         other => Error::from(std::io::Error::from(other)),
@@ -341,6 +488,7 @@ fn open_child_dir_nofollow(
     Ok(child)
 }
 
+#[cfg(not(unix))]
 fn preflight_components_below(
     root: &Path,
     path: &Path,
@@ -379,13 +527,26 @@ fn preflight_components_below(
 }
 
 #[cfg(unix)]
+fn open_owned_dir_fd(root: &Path, path: &Path) -> Result<rustix::fd::OwnedFd> {
+    let parts = normal_components_below(root, path, true)?;
+    let mut held_dirs = Vec::with_capacity(parts.len().saturating_add(1));
+    held_dirs.push(open_root_dir(root)?);
+    let mut current_display = root.to_owned();
+    for segment in parts {
+        current_display.push(segment);
+        let parent = held_dirs.last().expect("root descriptor held");
+        let child = open_child_dir_nofollow(parent, segment, &current_display, path)?;
+        held_dirs.push(child);
+    }
+    Ok(held_dirs.pop().expect("at least root descriptor held"))
+}
+
+#[cfg(unix)]
 fn open_owned_regular_file_inner(root: &Path, path: &Path) -> Result<File> {
     use rustix::fs::{FileType, Mode, OFlags, fcntl_getfl, fcntl_setfl, fstat, openat};
     use rustix::io::Errno;
 
     let parts = normal_components_below(root, path, false)?;
-    preflight_components_below(root, path, &parts, false)?;
-
     let mut held_dirs = Vec::with_capacity(parts.len());
     held_dirs.push(open_root_dir(root)?);
     let mut current_display = root.to_owned();
@@ -407,6 +568,10 @@ fn open_owned_regular_file_inner(root: &Path, path: &Path) -> Result<File> {
         Errno::LOOP | Errno::MLINK => invalid_path(format!(
             "custody path traverses a symlink at {}: {}",
             path.display(),
+            path.display()
+        )),
+        Errno::ISDIR => invalid_path(format!(
+            "custody path must be a regular file: {}",
             path.display()
         )),
         other => Error::from(std::io::Error::from(other)),
@@ -434,19 +599,7 @@ fn open_owned_regular_file_inner(root: &Path, path: &Path) -> Result<File> {
 
 #[cfg(unix)]
 fn verify_owned_directory_inner(root: &Path, path: &Path) -> Result<()> {
-    let parts = normal_components_below(root, path, true)?;
-    preflight_components_below(root, path, &parts, true)?;
-
-    let mut held_dirs = Vec::with_capacity(parts.len().saturating_add(1));
-    held_dirs.push(open_root_dir(root)?);
-    let mut current_display = root.to_owned();
-    for segment in parts {
-        current_display.push(segment);
-        let parent = held_dirs.last().expect("root descriptor held");
-        let child = open_child_dir_nofollow(parent, segment, &current_display, path)?;
-        held_dirs.push(child);
-    }
-    Ok(())
+    open_owned_dir_fd(root, path).map(|_| ())
 }
 
 #[cfg(not(unix))]
@@ -798,6 +951,76 @@ mod tests {
                 .unwrap_err()
                 .code(),
             "invalid_path"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anchored_descriptor_hashes_original_file_across_path_replacement_and_owned_dir_unlinks_safely()
+     {
+        use crate::model::{Id, ObjectRef};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("objects");
+        fs::create_dir_all(&data_dir).unwrap();
+        let path = data_dir.join("part-0.parquet");
+        fs::write(&path, b"original-payload").unwrap();
+
+        // Open once via descriptor-anchored O_NOFOLLOW walk, then replace the path with a symlink.
+        let held = open_owned_regular_file(dir.path(), &path).unwrap();
+        let decoy = dir.path().join("decoy.parquet");
+        fs::write(&decoy, b"tampered-payload!!").unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+
+        // Hashing and verifying the held descriptor still reflects the checked original bytes.
+        let owner = Id::new("comments").unwrap();
+        let expected_digest = blake3::hash(b"original-payload").to_hex().to_string();
+        let verified = crate::storage::object_from_file(&owner, &path, held).unwrap();
+        assert_eq!(verified.digest, expected_digest);
+        assert_eq!(verified.bytes, 16);
+
+        // Fresh path-based open now refuses the replacement symlink, while absent path returns None.
+        assert_eq!(
+            open_owned_regular_file_if_present(dir.path(), &path)
+                .unwrap_err()
+                .code(),
+            "invalid_path"
+        );
+        assert!(
+            open_owned_regular_file_if_present(dir.path(), dir.path().join("objects/missing.bin"))
+                .unwrap()
+                .is_none()
+        );
+        let obj_check = ObjectRef {
+            owner,
+            path: decoy.to_string_lossy().into_owned(),
+            digest: blake3::hash(b"tampered-payload!!").to_hex().to_string(),
+            bytes: 18,
+        };
+        let decoy_fd = open_owned_regular_file(dir.path(), &decoy).unwrap();
+        crate::storage::verify_object_file(&obj_check, decoy_fd).unwrap();
+
+        // OwnedDir operates on the anchored directory descriptor even after renaming the path.
+        let attempt = dir.path().join("attempt-1");
+        fs::create_dir(&attempt).unwrap();
+        fs::write(attempt.join("object-0"), b"abc").unwrap();
+        let owned_dir = OwnedDir::open(dir.path(), &attempt).unwrap();
+        assert!(!owned_dir.entry_exists_nofollow("point.json").unwrap());
+        assert_eq!(owned_dir.regular_entry_names().unwrap(), vec!["object-0"]);
+
+        let renamed = dir.path().join("attempt-moved");
+        fs::rename(&attempt, &renamed).unwrap();
+        let fake_attempt = dir.path().join("attempt-1");
+        fs::create_dir(&fake_attempt).unwrap();
+        fs::write(fake_attempt.join("object-0"), b"do-not-delete").unwrap();
+
+        owned_dir.unlink_entry("object-0").unwrap();
+        owned_dir.sync().unwrap();
+        assert!(!renamed.join("object-0").exists());
+        assert!(
+            fake_attempt.join("object-0").exists(),
+            "descriptor-anchored unlinkat must not touch a replacement directory at the old path"
         );
     }
 }

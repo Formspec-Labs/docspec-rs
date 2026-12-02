@@ -2905,3 +2905,82 @@ fn failed_hardlink_input_admission_leaves_no_leaked_custody_file() {
 
     let _ = std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644));
 }
+
+#[tokio::test]
+async fn managed_job_refuses_duplicate_keys_in_command_and_nested_sql_parameters_before_admission()
+{
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("input.jsonl"),
+        "{\"id\":1,\"amount\":10}\n{\"id\":2,\"amount\":20}\n",
+    )
+    .unwrap();
+    let engine = Engine::open(root.path().join("workspace"), Limits::default())
+        .await
+        .unwrap();
+    let ManagedJobCommand::Prepare(mut prepare) = request(
+        root.path(),
+        "dup-sql-param",
+        "SELECT COUNT(*) - 2 AS invalid_rows FROM outputs.\"values\"",
+        None,
+    ) else {
+        unreachable!()
+    };
+
+    // Inject a duplicate key nested inside a SQL step's `parameters` JSON map.
+    let mut job_text = std::fs::read_to_string(&prepare.job.path).unwrap();
+    let needle = r#""name":"material""#;
+    let needle_pretty = r#""name": "material""#;
+    if job_text.contains(needle) {
+        job_text = job_text.replacen(
+            needle,
+            r#""name":"material","parameters":{"cfg":{"k":1,"k":2}}"#,
+            1,
+        );
+    } else {
+        assert!(
+            job_text.contains(needle_pretty),
+            "expected material step in fixture job.json"
+        );
+        job_text = job_text.replacen(
+            needle_pretty,
+            r#""name": "material", "parameters": {"cfg": {"k": 1, "k": 2}}"#,
+            1,
+        );
+    }
+    std::fs::write(&prepare.job.path, job_text.as_bytes()).unwrap();
+    let raw_job_sha = sha256(job_text.as_bytes());
+    prepare.job.sha256 = raw_job_sha.clone();
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&prepare.policy.path).unwrap()).unwrap();
+    policy["job_sha256"] = json!(raw_job_sha);
+    prepare.policy = artifact(prepare.policy.path, &policy);
+
+    let err = engine
+        .managed_job(ManagedJobCommand::Prepare(prepare.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_json");
+    assert!(
+        err.message().contains("duplicate JSON key"),
+        "expected duplicate JSON key diagnostic, got: {}",
+        err.message()
+    );
+    assert!(
+        engine
+            .job_record::<Admission>(&prepare.dataset, "job-operation/dup-sql-param")
+            .await
+            .unwrap()
+            .is_none(),
+        "rejected JobSpec must not commit a durable operation admission record"
+    );
+
+    // Direct library command bytes with a duplicate key are also rejected before admission.
+    let raw_cmd = br#"{"kind":"inspect","dataset":"managed","dataset":"managed","operation":"op"}"#;
+    let cmd_err = engine
+        .managed_job_bytes(raw_cmd.to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(cmd_err.code(), "invalid_json");
+    assert!(cmd_err.message().contains("duplicate JSON key"));
+}

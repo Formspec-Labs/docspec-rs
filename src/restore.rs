@@ -350,14 +350,28 @@ pub(crate) fn atomic_json(
     Ok(())
 }
 
-pub(crate) fn regular_owned_file(root: &Path, path: &Path) -> Result<()> {
-    storage::custody_fs::verify_owned_regular_file(root, path).map_err(|error| {
+pub(crate) fn open_regular_owned_file(root: &Path, path: &Path) -> Result<File> {
+    storage::custody_fs::open_owned_regular_file(root, path).map_err(|error| {
         if error.code() == "invalid_path" {
             invalid("restore object is not a regular owned file")
         } else {
             error
         }
     })
+}
+
+pub(crate) fn open_regular_owned_file_if_present(root: &Path, path: &Path) -> Result<Option<File>> {
+    storage::custody_fs::open_owned_regular_file_if_present(root, path).map_err(|error| {
+        if error.code() == "invalid_path" {
+            invalid("restore object is not a regular owned file")
+        } else {
+            error
+        }
+    })
+}
+
+pub(crate) fn regular_owned_file(root: &Path, path: &Path) -> Result<()> {
+    open_regular_owned_file(root, path).map(|_| ())
 }
 
 pub(crate) fn plain_directory(root: &Path, path: &Path) -> Result<()> {

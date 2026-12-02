@@ -167,6 +167,50 @@ pub fn parse_json_value_slice(bytes: &[u8]) -> Result<serde_json::Value> {
     parse_json_slice(bytes)
 }
 
+/// Strictly validates and deserializes `T` for HTTP admission.
+///
+/// Preserves Axum's `400 Bad Request` classification for malformed UTF-8 or JSON syntax
+/// while mapping duplicate keys, depth overflow, and typed schema mismatches to
+/// `422 Unprocessable Entity`.
+pub(crate) fn parse_json_slice_for_http<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let raw = std::str::from_utf8(bytes).map_err(|error| {
+        Error::refusal_with_kind(
+            crate::ErrorKind::BadRequest,
+            "invalid_json",
+            format!("JSON must be valid UTF-8: {error}"),
+        )
+    })?;
+    check_lexical_depth(raw.as_bytes(), MAX_JSON_DEPTH)?;
+    let mut precheck = serde_json::Deserializer::from_str(raw);
+    UniqueSeed {
+        depth: 0,
+        recursion_limit: MAX_JSON_DEPTH,
+    }
+    .deserialize(&mut precheck)
+    .map_err(classify_http_serde_error)?;
+    precheck.end().map_err(classify_http_serde_error)?;
+
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let value = T::deserialize(&mut deserializer).map_err(classify_http_serde_error)?;
+    deserializer.end().map_err(classify_http_serde_error)?;
+    Ok(value)
+}
+
+fn classify_http_serde_error(error: serde_json::Error) -> Error {
+    match error.classify() {
+        serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+            Error::refusal_with_kind(
+                crate::ErrorKind::BadRequest,
+                "invalid_json",
+                error.to_string(),
+            )
+        }
+        serde_json::error::Category::Data | serde_json::error::Category::Io => {
+            Error::refusal("invalid_json", error.to_string())
+        }
+    }
+}
+
 /// Iterative zero-recursion pass rejecting container nesting at or above `recursion_limit`.
 ///
 /// Respects JSON string literals and backslash escapes so brackets inside

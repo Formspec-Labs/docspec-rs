@@ -1077,14 +1077,18 @@ pub async fn append(table: &Table, catalog: &dyn Catalog, files: Vec<DataFile>) 
     Err(last_err.into())
 }
 
-/// Hashes immutable bytes using bounded reads.
+/// Hashes immutable bytes using bounded reads without following leaf symlinks.
 ///
 /// Retries interrupted reads through the maintained BLAKE3 reader.
 ///
 /// # Errors
-/// Returns filesystem failures without interpreting partial files as complete.
+/// Returns filesystem or custody failures without interpreting partial files as complete.
 pub fn digest(path: &Path) -> Result<(String, u64)> {
-    digest_reader(File::open(path)?)
+    digest_file(custody_fs::open_regular_file_nofollow(path)?)
+}
+
+pub(crate) fn digest_file(file: File) -> Result<(String, u64)> {
+    digest_reader(file)
 }
 
 fn digest_reader(input: impl Read) -> Result<(String, u64)> {
@@ -1094,13 +1098,29 @@ fn digest_reader(input: impl Read) -> Result<(String, u64)> {
 }
 
 pub(crate) fn object(owner: &Id, path: &Path) -> Result<ObjectRef> {
-    let (digest, bytes) = digest(path)?;
+    let file = custody_fs::open_regular_file_nofollow(path)?;
+    object_from_file(owner, path, file)
+}
+
+pub(crate) fn object_from_file(owner: &Id, path: &Path, file: File) -> Result<ObjectRef> {
+    let (digest, bytes) = digest_file(file)?;
     Ok(ObjectRef {
         owner: owner.clone(),
         path: path.to_string_lossy().into_owned(),
         digest,
         bytes,
     })
+}
+
+pub(crate) fn verify_object_file(object: &ObjectRef, file: File) -> Result<()> {
+    let (digest, bytes) = digest_file(file)?;
+    if digest != object.digest || bytes != object.bytes {
+        return Err(Error::refusal(
+            "corrupt_object",
+            format!("object identity differs for owner {}", object.owner),
+        ));
+    }
+    Ok(())
 }
 
 /// Verifies exact identity; file existence or a readable footer is insufficient.
@@ -1136,14 +1156,7 @@ pub fn verify_object(object: &ObjectRef) -> Result<()> {
         return Err(object_io::unregistered_remote_uri());
     }
     let file = custody_fs::open_regular_file_nofollow(Path::new(&object.path))?;
-    let (digest, bytes) = digest_reader(file)?;
-    if digest != object.digest || bytes != object.bytes {
-        return Err(Error::refusal(
-            "corrupt_object",
-            format!("object identity differs for owner {}", object.owner),
-        ));
-    }
-    Ok(())
+    verify_object_file(object, file)
 }
 
 /// Flushes directory metadata to durable storage after creating, renaming, or removing an entry.

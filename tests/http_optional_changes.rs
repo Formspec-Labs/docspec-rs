@@ -159,10 +159,82 @@ async fn http_routes_refuse_unknown_fields_with_422() {
         .header("content-type", "application/json")
         .body(Body::from(deep_payload))
         .unwrap();
-    let deep_response = router.oneshot(deep_request).await.unwrap();
+    let deep_response = router.clone().oneshot(deep_request).await.unwrap();
     assert_eq!(deep_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let deep_body: serde_json::Value =
         serde_json::from_slice(&to_bytes(deep_response.into_body(), 1 << 20).await.unwrap())
             .unwrap();
     assert_eq!(deep_body["code"], "invalid_json");
+    let deep_msg = deep_body["message"].as_str().unwrap();
+    assert!(
+        deep_msg.contains("recursion limit 128"),
+        "expected depth-limit refusal, got: {deep_msg}"
+    );
+    assert!(
+        !deep_msg.contains("expected a string"),
+        "depth check must fire before typed field deserialization, got: {deep_msg}"
+    );
+
+    // Malformed JSON syntax preserves Axum's 400 Bad Request semantics (distinct from 422 data errors).
+    let syntax_request = Request::post("/datasets/comments/operations/op-1/abandon")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"reason": "#))
+        .unwrap();
+    let syntax_response = router.clone().oneshot(syntax_request).await.unwrap();
+    assert_eq!(syntax_response.status(), StatusCode::BAD_REQUEST);
+    let syntax_body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(syntax_response.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(syntax_body["code"], "invalid_json");
+
+    // Malformed media types refuse with 415 Unsupported Media Type.
+    for bad_ct in ["text/plain", "application/+json", "application/a/b+json"] {
+        let bad_media = Request::post("/datasets/comments/operations/op-1/abandon")
+            .header("content-type", bad_ct)
+            .body(Body::from(r#"{"reason":"ok"}"#))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(bad_media).await.unwrap().status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "media type `{bad_ct}` must be refused with 415"
+        );
+    }
+
+    // Duplicate JSON keys inside X-Docspec-Spec on IPC /run must refuse before staging any file.
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let scratch_dir = root.path().join("workspace").join("scratch");
+    let list_files = |dir: &std::path::Path| -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+            .unwrap_or_default()
+    };
+    let scratch_before = list_files(&scratch_dir);
+    let dup_ipc_spec = r#"{"dataset":"comments","dataset":"other","operation":"op-ipc-dup","sql":"SELECT 1","definition":"v1"}"#;
+    let ipc_request = Request::post("/run")
+        .header("content-type", "application/vnd.apache.arrow.stream")
+        .header("x-docspec-spec", STANDARD.encode(dup_ipc_spec.as_bytes()))
+        .body(Body::from(vec![0u8; 64]))
+        .unwrap();
+    let ipc_response = router.oneshot(ipc_request).await.unwrap();
+    assert_eq!(ipc_response.status(), StatusCode::BAD_REQUEST);
+    let ipc_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(ipc_response.into_body(), 1 << 20).await.unwrap())
+            .unwrap();
+    assert_eq!(ipc_body["code"], "invalid_spec");
+    assert!(
+        ipc_body["message"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate JSON key"),
+        "expected duplicate JSON key in IPC header diagnostic, got: {}",
+        ipc_body["message"]
+    );
+    assert_eq!(
+        scratch_before,
+        list_files(&scratch_dir),
+        "duplicate-key IPC spec must refuse before staging any scratch file"
+    );
 }

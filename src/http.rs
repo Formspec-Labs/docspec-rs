@@ -153,11 +153,19 @@ where
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split(';').next())
             .is_some_and(|mime| {
-                let trimmed = mime.trim();
-                trimmed.eq_ignore_ascii_case("application/json")
-                    || (trimmed.len() > 5
-                        && trimmed.to_ascii_lowercase().starts_with("application/")
-                        && trimmed.to_ascii_lowercase().ends_with("+json"))
+                let lower = mime.trim().to_ascii_lowercase();
+                if lower == "application/json" {
+                    return true;
+                }
+                lower
+                    .strip_prefix("application/")
+                    .and_then(|sub| sub.strip_suffix("+json"))
+                    .is_some_and(|sub| {
+                        !sub.is_empty()
+                            && sub.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'+')
+                            })
+                    })
             });
         if !is_json {
             return Err((
@@ -169,7 +177,7 @@ where
         let bytes = axum::body::Bytes::from_request(req, state)
             .await
             .map_err(IntoResponse::into_response)?;
-        let value = crate::json_admission::parse_json_slice(&bytes)
+        let value = crate::json_admission::parse_json_slice_for_http(&bytes)
             .map_err(|error| HttpError(error).into_response())?;
         Ok(Self(value))
     }

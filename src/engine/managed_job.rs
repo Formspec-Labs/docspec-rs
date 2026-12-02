@@ -493,7 +493,7 @@ impl Engine {
             return Err(capacity());
         }
         let memory = budget.reserve(bytes.len().saturating_mul(32).saturating_add(4096))?;
-        let command: ManagedJobCommand = serde_json::from_slice(&bytes)?;
+        let command: ManagedJobCommand = crate::json_admission::parse_json_slice(&bytes)?;
         let disk = match &command {
             ManagedJobCommand::Prepare(_) => worker::DiskAdmission::Exclusive,
             ManagedJobCommand::Inspect { .. } => worker::DiskAdmission::Metadata,
@@ -933,7 +933,7 @@ impl Engine {
         }
         let budget = &self.inner.lifecycle.budget;
         let job_bytes = read_artifact(&request.job, budget)?;
-        let spec: JobSpec = serde_json::from_slice(&job_bytes.value)?;
+        let spec: JobSpec = crate::json_admission::parse_json_slice(&job_bytes.value)?;
         spec.validate()?;
         if spec
             .inputs
@@ -967,7 +967,8 @@ impl Engine {
         }
         validate_file_inventory(&spec, &request.file_inputs, &request.snapshot_inputs)?;
         let policy_bytes = read_artifact(&request.policy, budget)?;
-        let policy: qualification::CounterPolicy = serde_json::from_slice(&policy_bytes.value)?;
+        let policy: qualification::CounterPolicy =
+            crate::json_admission::parse_json_slice(&policy_bytes.value)?;
         policy.validate(&request.policy_id, &request.job.sha256, &spec)?;
         let directory = self
             .inner
