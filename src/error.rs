@@ -50,6 +50,8 @@ impl ErrorKind {
                         | "unproven_succession"
                         | "continuous_child_owned"
                         | "existing_output"
+                        | "disposition_conservation"
+                        | "unresolved_ratchet_stale"
                 ) =>
             {
                 Self::Conflict
@@ -77,7 +79,9 @@ impl ErrorKind {
             | "invalid_export"
             | "invalid_removal"
             | "invalid_path"
-            | "invalid_evidence" => Self::Unprocessable,
+            | "invalid_evidence"
+            | "invalid_disposition"
+            | "invalid_acceptance_receipt" => Self::Unprocessable,
             _ => Self::Internal,
         }
     }

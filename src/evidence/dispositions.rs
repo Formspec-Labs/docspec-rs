@@ -1,0 +1,2703 @@
+//! Visual-review and discrepancy disposition ledger, shrink-only ratchets, and acceptance receipts.
+// Rust guideline compliant 2026-02-21
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::evidence::{sha256_hex, valid_sha256_hex};
+use crate::json_admission::{parse_json_slice, parse_json_str};
+use crate::{Error, Result};
+
+/// Schema identifier for evidence-backed discrepancy disposition ledgers.
+pub const DISPOSITION_LEDGER_SCHEMA: &str = "docspec.dispositions.v1";
+/// Schema identifier for bidirectional shrink-only unresolved ratchets.
+pub const UNRESOLVED_RATCHET_SCHEMA: &str = "docspec.unresolved_ratchet.v1";
+/// Schema identifier for acceptance receipts separating computed and attested premises.
+pub const ACCEPTANCE_RECEIPT_SCHEMA: &str = "docspec.acceptance_receipt.v1";
+/// Default numeric reconciliation tolerance for arithmetic evidence claims.
+pub const DEFAULT_ARITHMETIC_TOLERANCE: f64 = 0.005;
+/// Maximum byte length permitted for an arithmetic reconciliation expression.
+pub const MAX_ARITHMETIC_EXPR_LEN: usize = 1024;
+/// Maximum parser recursion depth for nested parentheses and unary operators.
+pub const MAX_ARITHMETIC_DEPTH: usize = 64;
+
+/// Canonical fallback cause identifier assigned to unclassified or expired discrepancies.
+pub const UNCLASSIFIED_CAUSE_ID: &str = "unclassified";
+
+/// One cause in a neutral disagreement taxonomy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisagreementCauseDefinition {
+    /// Stable lowercase identifier for this cause.
+    pub id: String,
+    /// Whether an active discrepancy with this cause blocks acceptance or release.
+    pub blocks: bool,
+    /// Neutral plain-language definition without presuming either side authoritative.
+    pub description: String,
+}
+
+/// Neutral disagreement taxonomy defining which causes block acceptance and crosswalk aliases.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisagreementTaxonomy {
+    /// Canonical cause definitions keyed by `id`.
+    pub causes: BTreeMap<String, DisagreementCauseDefinition>,
+    /// External vocabulary crosswalks mapping `vocabulary -> external_code -> canonical_cause_id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub crosswalks: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl DisagreementTaxonomy {
+    /// Returns the default neutral taxonomy with standard crosswalks.
+    ///
+    /// Neither publisher output nor local parser/encoding output is presumed authoritative;
+    /// each cause states explicitly whether unresolved rows block certification.
+    pub fn default_neutral() -> Self {
+        let mut causes = BTreeMap::new();
+        for (id, blocks, description) in [
+            (
+                "source-departs-from-authority",
+                false,
+                "External publisher or counterpart record departs from controlling authority.",
+            ),
+            (
+                "parser-or-encoding-wrong",
+                true,
+                "Local extraction, parsing, or encoding departs from controlling authority.",
+            ),
+            (
+                "mapping-wrong",
+                true,
+                "Crosswalk, bridge, or projection maps one concept to the wrong target.",
+            ),
+            (
+                "convention",
+                false,
+                "Intentional formatting or representation convention with equivalent meaning.",
+            ),
+            (
+                UNCLASSIFIED_CAUSE_ID,
+                true,
+                "Open discrepancy whose root cause has not been verified or whose disposition expired.",
+            ),
+        ] {
+            causes.insert(
+                id.to_string(),
+                DisagreementCauseDefinition {
+                    id: id.to_string(),
+                    blocks,
+                    description: description.to_string(),
+                },
+            );
+        }
+
+        let mut crosswalks = BTreeMap::new();
+        crosswalks.insert(
+            "axiom-oracles-disposition-kind".to_string(),
+            BTreeMap::from([
+                (
+                    "upstream_engine_gap".to_string(),
+                    "source-departs-from-authority".to_string(),
+                ),
+                (
+                    "axiom_encoding_gap".to_string(),
+                    "parser-or-encoding-wrong".to_string(),
+                ),
+                ("bridge_artifact".to_string(), "mapping-wrong".to_string()),
+                ("explained_residual".to_string(), "convention".to_string()),
+                ("unexplained".to_string(), UNCLASSIFIED_CAUSE_ID.to_string()),
+            ]),
+        );
+        crosswalks.insert(
+            "axiom-mappings".to_string(),
+            BTreeMap::from([
+                (
+                    "counterpart-differs-from-law".to_string(),
+                    "source-departs-from-authority".to_string(),
+                ),
+                (
+                    "axiom-encoding-wrong".to_string(),
+                    "parser-or-encoding-wrong".to_string(),
+                ),
+                ("mapping-wrong".to_string(), "mapping-wrong".to_string()),
+                ("convention".to_string(), "convention".to_string()),
+                (
+                    UNCLASSIFIED_CAUSE_ID.to_string(),
+                    UNCLASSIFIED_CAUSE_ID.to_string(),
+                ),
+            ]),
+        );
+
+        Self { causes, crosswalks }
+    }
+
+    /// Parses and validates a taxonomy from strict JSON text.
+    ///
+    /// # Errors
+    /// Refuses duplicate keys, deep nesting, unknown fields, or invalid taxonomy invariants.
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let taxonomy: Self = parse_json_str(raw)?;
+        taxonomy.validate()?;
+        Ok(taxonomy)
+    }
+
+    /// Validates all cause identifiers, blocking fallback invariants, and crosswalk targets.
+    ///
+    /// # Errors
+    /// Refuses missing/non-blocking `unclassified`, key/id mismatches, or dangling crosswalk targets.
+    pub fn validate(&self) -> Result<()> {
+        if self.causes.is_empty() {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "disagreement taxonomy must define at least one cause",
+            ));
+        }
+        for (key, def) in &self.causes {
+            if key.trim().is_empty() || key != &def.id {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    format!("taxonomy cause key `{key}` must be non-empty and match `id`"),
+                ));
+            }
+            if def.description.trim().is_empty() {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    format!("taxonomy cause `{key}` must include a non-empty description"),
+                ));
+            }
+        }
+        let unclassified = self.causes.get(UNCLASSIFIED_CAUSE_ID).ok_or_else(|| {
+            Error::refusal(
+                "invalid_disposition",
+                "disagreement taxonomy must define blocking fallback cause `unclassified`",
+            )
+        })?;
+        if !unclassified.blocks {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "taxonomy fallback cause `unclassified` must set `blocks = true`",
+            ));
+        }
+        for (vocab, mappings) in &self.crosswalks {
+            if vocab.trim().is_empty() {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    "taxonomy crosswalk vocabulary name must not be empty",
+                ));
+            }
+            for (external, target) in mappings {
+                if external.trim().is_empty() {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        format!("taxonomy crosswalk `{vocab}` contains an empty external code"),
+                    ));
+                }
+                if !self.causes.contains_key(target) {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        format!(
+                            "taxonomy crosswalk `{vocab}:{external}` targets unknown cause `{target}`"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether `cause_id` blocks acceptance, failing closed on unknown causes.
+    ///
+    /// # Errors
+    /// Refuses unknown cause identifiers instead of assuming non-blocking status.
+    pub fn blocks(&self, cause_id: &str) -> Result<bool> {
+        self.causes
+            .get(cause_id)
+            .map(|def| def.blocks)
+            .ok_or_else(|| {
+                Error::refusal(
+                    "invalid_disposition",
+                    format!("unknown disagreement cause `{cause_id}`"),
+                )
+            })
+    }
+
+    /// Resolves an external vocabulary code into a canonical taxonomy cause identifier.
+    ///
+    /// # Errors
+    /// Refuses unknown vocabularies, unknown external codes, or dangling targets.
+    pub fn resolve_crosswalk(&self, vocabulary: &str, code: &str) -> Result<&str> {
+        let vocab = self.crosswalks.get(vocabulary).ok_or_else(|| {
+            Error::refusal(
+                "invalid_disposition",
+                format!("unknown crosswalk vocabulary `{vocabulary}`"),
+            )
+        })?;
+        let target = vocab.get(code).ok_or_else(|| {
+            Error::refusal(
+                "invalid_disposition",
+                format!("unknown code `{code}` in crosswalk vocabulary `{vocabulary}`"),
+            )
+        })?;
+        if !self.causes.contains_key(target) {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!("crosswalk `{vocabulary}:{code}` points to undefined cause `{target}`"),
+            ));
+        }
+        Ok(target.as_str())
+    }
+}
+
+/// Returns `true` when `value` is a 40-character lowercase hexadecimal Git commit SHA.
+pub fn valid_commit_sha40(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Returns `true` when `value` is a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn valid_artifact_sha256(value: &str) -> bool {
+    valid_sha256_hex(value)
+}
+
+/// Validates a cited HTTP(S) URL, refusing unpinned GitHub code links.
+///
+/// GitHub `/blob/`, `/tree/`, `/raw/`, `/blame/`, `/commit/`, `/commits/` paths and
+/// `raw.githubusercontent.com` paths must pin a full 40-character lowercase hex commit SHA.
+///
+/// # Errors
+/// Refuses malformed URLs, non-HTTP(S) schemes, or GitHub code links pinned to branches or tags.
+pub fn validate_cited_url(raw: &str) -> Result<()> {
+    let parsed = Url::parse(raw).map_err(|err| {
+        Error::refusal(
+            "invalid_disposition",
+            format!("invalid citation URL `{raw}`: {err}"),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!("citation URL `{raw}` must use http or https"),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!("citation URL `{raw}` must include a host"),
+        ));
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|iter| iter.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+
+    if host_lower == "raw.githubusercontent.com" {
+        // Expected: /<owner>/<repo>/<40-hex-commit>/<path...>
+        let rev = segments.get(2).copied().unwrap_or("");
+        if segments.len() < 4 || !valid_commit_sha40(rev) {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!(
+                    "raw.githubusercontent.com URL `{raw}` must pin a 40-hex commit SHA, not `{rev}`"
+                ),
+            ));
+        }
+    } else if host_lower == "github.com" || host_lower == "www.github.com" {
+        // Code-bearing paths: /<owner>/<repo>/(blob|tree|raw|blame|commit|commits)/<rev>/...
+        if segments.len() >= 3
+            && matches!(
+                segments[2],
+                "blob" | "tree" | "raw" | "blame" | "commit" | "commits"
+            )
+        {
+            let rev = segments.get(3).copied().unwrap_or("");
+            if !valid_commit_sha40(rev) {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    format!(
+                        "GitHub code URL `{raw}` must pin a 40-hex commit SHA instead of `{rev}`"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a safe relative path for a pinned evidence artifact.
+fn validate_relative_artifact_path(path: &str) -> Result<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed != path {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            "artifact pin path must be non-empty without surrounding whitespace",
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!("artifact pin path `{path}` must be a clean relative POSIX path"),
+        ));
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!("artifact pin path `{path}` contains traversal or empty segment"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ArithToken {
+    Number(f64),
+    Ident(String),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    LParen,
+    RParen,
+}
+
+fn tokenize_arithmetic(expr: &str) -> Result<Vec<ArithToken>> {
+    if expr.len() > MAX_ARITHMETIC_EXPR_LEN {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!("arithmetic expression exceeds {MAX_ARITHMETIC_EXPR_LEN} bytes"),
+        ));
+    }
+    let bytes = expr.as_bytes();
+    let mut index = 0usize;
+    let mut tokens = Vec::new();
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match byte {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                index += 1;
+            }
+            b'+' => {
+                tokens.push(ArithToken::Plus);
+                index += 1;
+            }
+            b'-' => {
+                tokens.push(ArithToken::Minus);
+                index += 1;
+            }
+            b'*' => {
+                tokens.push(ArithToken::Star);
+                index += 1;
+            }
+            b'/' => {
+                tokens.push(ArithToken::Slash);
+                index += 1;
+            }
+            b'(' => {
+                tokens.push(ArithToken::LParen);
+                index += 1;
+            }
+            b')' => {
+                tokens.push(ArithToken::RParen);
+                index += 1;
+            }
+            b'0'..=b'9' => {
+                let start = index;
+                while index < bytes.len() && bytes[index].is_ascii_digit() {
+                    index += 1;
+                }
+                if index < bytes.len() && bytes[index] == b'.' {
+                    index += 1;
+                    let frac_start = index;
+                    while index < bytes.len() && bytes[index].is_ascii_digit() {
+                        index += 1;
+                    }
+                    if index == frac_start {
+                        return Err(Error::refusal(
+                            "invalid_disposition",
+                            format!("malformed decimal literal in `{expr}`"),
+                        ));
+                    }
+                }
+                if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+                    index += 1;
+                    if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
+                        index += 1;
+                    }
+                    let exp_start = index;
+                    while index < bytes.len() && bytes[index].is_ascii_digit() {
+                        index += 1;
+                    }
+                    if index == exp_start {
+                        return Err(Error::refusal(
+                            "invalid_disposition",
+                            format!("malformed exponent literal in `{expr}`"),
+                        ));
+                    }
+                }
+                if index < bytes.len()
+                    && (bytes[index].is_ascii_alphabetic()
+                        || bytes[index] == b'_'
+                        || bytes[index] == b'.')
+                {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        format!("unexpected trailing character in numeric literal `{expr}`"),
+                    ));
+                }
+                let literal = &expr[start..index];
+                let value: f64 = literal.parse().map_err(|err| {
+                    Error::refusal(
+                        "invalid_disposition",
+                        format!("invalid numeric literal `{literal}`: {err}"),
+                    )
+                })?;
+                if !value.is_finite() {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        format!("non-finite numeric literal `{literal}`"),
+                    ));
+                }
+                tokens.push(ArithToken::Number(value));
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric()
+                        || bytes[index] == b'_'
+                        || bytes[index] == b'.')
+                {
+                    index += 1;
+                }
+                tokens.push(ArithToken::Ident(expr[start..index].to_string()));
+            }
+            _ => {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    format!("disallowed token at byte {index} in arithmetic expression `{expr}`"),
+                ));
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            "arithmetic expression must not be empty",
+        ));
+    }
+    Ok(tokens)
+}
+
+fn validate_row_variable_name(name: &str) -> Result<()> {
+    if matches!(name, "left" | "right" | "difference") {
+        return Ok(());
+    }
+    if let Some(fact_key) = name.strip_prefix("facts.")
+        && !fact_key.is_empty()
+        && !fact_key.contains('.')
+        && !fact_key.starts_with("__")
+    {
+        let mut chars = fact_key.bytes();
+        let first_ok = chars
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+        if first_ok && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Ok(());
+        }
+    }
+    Err(Error::refusal(
+        "invalid_disposition",
+        format!(
+            "disallowed row arithmetic variable `{name}`; expected left, right, difference, or facts.<ident>"
+        ),
+    ))
+}
+
+struct ArithParser<'a> {
+    tokens: &'a [ArithToken],
+    pos: usize,
+    allow_variables: bool,
+    vars: Option<&'a BTreeMap<String, f64>>,
+    referenced: BTreeSet<String>,
+}
+
+impl<'a> ArithParser<'a> {
+    fn parse_add_sub(&mut self, depth: usize) -> Result<f64> {
+        if depth > MAX_ARITHMETIC_DEPTH {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!("arithmetic expression exceeds max depth {MAX_ARITHMETIC_DEPTH}"),
+            ));
+        }
+        let mut acc = self.parse_mul_div(depth)?;
+        while let Some(tok) = self.tokens.get(self.pos) {
+            match tok {
+                ArithToken::Plus => {
+                    self.pos += 1;
+                    let rhs = self.parse_mul_div(depth)?;
+                    acc += rhs;
+                    ensure_finite_step(acc, "+")?;
+                }
+                ArithToken::Minus => {
+                    self.pos += 1;
+                    let rhs = self.parse_mul_div(depth)?;
+                    acc -= rhs;
+                    ensure_finite_step(acc, "-")?;
+                }
+                _ => break,
+            }
+        }
+        Ok(acc)
+    }
+
+    fn parse_mul_div(&mut self, depth: usize) -> Result<f64> {
+        let mut acc = self.parse_unary(depth)?;
+        while let Some(tok) = self.tokens.get(self.pos) {
+            match tok {
+                ArithToken::Star => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary(depth)?;
+                    acc *= rhs;
+                    ensure_finite_step(acc, "*")?;
+                }
+                ArithToken::Slash => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary(depth)?;
+                    if self.vars.is_some() || !self.allow_variables {
+                        if rhs == 0.0 {
+                            return Err(Error::refusal(
+                                "invalid_disposition",
+                                "division by zero in arithmetic expression",
+                            ));
+                        }
+                        acc /= rhs;
+                        ensure_finite_step(acc, "/")?;
+                    } else if rhs != 0.0 {
+                        acc /= rhs;
+                        if !acc.is_finite() {
+                            acc = 0.0;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(acc)
+    }
+
+    fn parse_unary(&mut self, depth: usize) -> Result<f64> {
+        if depth > MAX_ARITHMETIC_DEPTH {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!("arithmetic expression exceeds max depth {MAX_ARITHMETIC_DEPTH}"),
+            ));
+        }
+        match self.tokens.get(self.pos) {
+            Some(ArithToken::Plus) => {
+                self.pos += 1;
+                let value = self.parse_unary(depth + 1)?;
+                ensure_finite_step(value, "unary +")?;
+                Ok(value)
+            }
+            Some(ArithToken::Minus) => {
+                self.pos += 1;
+                let value = -self.parse_unary(depth + 1)?;
+                ensure_finite_step(value, "unary -")?;
+                Ok(value)
+            }
+            _ => self.parse_primary(depth),
+        }
+    }
+
+    fn parse_primary(&mut self, depth: usize) -> Result<f64> {
+        match self.tokens.get(self.pos) {
+            Some(ArithToken::Number(value)) => {
+                self.pos += 1;
+                ensure_finite_step(*value, "literal")?;
+                Ok(*value)
+            }
+            Some(ArithToken::Ident(name)) => {
+                self.pos += 1;
+                if !self.allow_variables {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        format!("identifier `{name}` is forbidden in constant arithmetic"),
+                    ));
+                }
+                validate_row_variable_name(name)?;
+                self.referenced.insert(name.clone());
+                if let Some(vars) = self.vars {
+                    let value = vars.get(name).copied().ok_or_else(|| {
+                        Error::refusal(
+                            "invalid_disposition",
+                            format!("missing row variable `{name}` for row_arithmetic"),
+                        )
+                    })?;
+                    ensure_finite_step(value, name)?;
+                    Ok(value)
+                } else {
+                    // Variable-extraction mode: substitute a non-zero finite probe.
+                    Ok(1.0)
+                }
+            }
+            Some(ArithToken::LParen) => {
+                self.pos += 1;
+                let value = self.parse_add_sub(depth + 1)?;
+                match self.tokens.get(self.pos) {
+                    Some(ArithToken::RParen) => {
+                        self.pos += 1;
+                        Ok(value)
+                    }
+                    _ => Err(Error::refusal(
+                        "invalid_disposition",
+                        "unclosed parenthesis in arithmetic expression",
+                    )),
+                }
+            }
+            _ => Err(Error::refusal(
+                "invalid_disposition",
+                format!("unexpected token at position {}", self.pos),
+            )),
+        }
+    }
+}
+
+fn ensure_finite_step(value: f64, op: &str) -> Result<()> {
+    if !value.is_finite() {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!("non-finite result produced during `{op}`"),
+        ));
+    }
+    Ok(())
+}
+
+/// Evaluates a constant-only arithmetic expression (`+ - * /`, unary `+/-`, parentheses).
+///
+/// Every literal, intermediate operation, and final value must remain finite.
+///
+/// # Errors
+/// Refuses identifiers, function calls, non-finite numbers, division by zero, or deep nesting.
+pub fn evaluate_arithmetic(expr: &str) -> Result<f64> {
+    let tokens = tokenize_arithmetic(expr)?;
+    let mut parser = ArithParser {
+        tokens: &tokens,
+        pos: 0,
+        allow_variables: false,
+        vars: None,
+        referenced: BTreeSet::new(),
+    };
+    let value = parser.parse_add_sub(0)?;
+    if parser.pos != tokens.len() {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!("trailing tokens in arithmetic expression `{expr}`"),
+        ));
+    }
+    ensure_finite_step(value, "result")?;
+    Ok(value)
+}
+
+/// Evaluates a row-scoped arithmetic expression over `left`, `right`, `difference`, and `facts.<ident>`.
+///
+/// # Errors
+/// Refuses disallowed variables, missing bindings, non-finite values, division by zero, or deep nesting.
+pub fn evaluate_row_arithmetic(expr: &str, vars: &BTreeMap<String, f64>) -> Result<f64> {
+    let tokens = tokenize_arithmetic(expr)?;
+    let mut parser = ArithParser {
+        tokens: &tokens,
+        pos: 0,
+        allow_variables: true,
+        vars: Some(vars),
+        referenced: BTreeSet::new(),
+    };
+    let value = parser.parse_add_sub(0)?;
+    if parser.pos != tokens.len() {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!("trailing tokens in row arithmetic expression `{expr}`"),
+        ));
+    }
+    ensure_finite_step(value, "result")?;
+    Ok(value)
+}
+
+/// Parses a row-scoped arithmetic expression and returns every referenced row variable.
+///
+/// # Errors
+/// Refuses invalid syntax, disallowed variable names, non-finite literals, or deep nesting.
+pub fn expression_variables(expr: &str) -> Result<BTreeSet<String>> {
+    let tokens = tokenize_arithmetic(expr)?;
+    let mut parser = ArithParser {
+        tokens: &tokens,
+        pos: 0,
+        allow_variables: true,
+        vars: None,
+        referenced: BTreeSet::new(),
+    };
+    let _ = parser.parse_add_sub(0)?;
+    if parser.pos != tokens.len() {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!("trailing tokens in row arithmetic expression `{expr}`"),
+        ));
+    }
+    Ok(parser.referenced)
+}
+
+fn validate_finite_tolerance(tolerance: Option<f64>) -> Result<f64> {
+    let value = tolerance.unwrap_or(DEFAULT_ARITHMETIC_TOLERANCE);
+    if !value.is_finite() || value < 0.0 {
+        return Err(Error::refusal(
+            "invalid_disposition",
+            format!("tolerance must be finite and non-negative, got {value}"),
+        ));
+    }
+    Ok(value)
+}
+
+/// Constant numeric reconciliation claim verified during disposition validation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArithmeticClaim {
+    /// Constant arithmetic expression (`+ - * /`, unary `+/-`, parentheses).
+    pub expression: String,
+    /// Expected finite numeric value.
+    pub equals: f64,
+    /// Non-negative finite reconciliation tolerance (defaults to `0.005`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<f64>,
+}
+
+impl ArithmeticClaim {
+    /// Evaluates and reconciles the constant arithmetic claim.
+    ///
+    /// # Errors
+    /// Refuses invalid expressions, non-finite targets/tolerances, or reconciliation mismatches.
+    pub fn verify(&self) -> Result<f64> {
+        if !self.equals.is_finite() {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "arithmetic claim `equals` must be finite",
+            ));
+        }
+        let tolerance = validate_finite_tolerance(self.tolerance)?;
+        let actual = evaluate_arithmetic(&self.expression)?;
+        if (actual - self.equals).abs() > tolerance {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!(
+                    "arithmetic claim `{}` evaluated to {actual}, expected {} within {tolerance}",
+                    self.expression, self.equals
+                ),
+            ));
+        }
+        Ok(actual)
+    }
+}
+
+/// Row-level numeric reconciliation claim evaluated against every selected discrepancy row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowArithmeticClaim {
+    /// Row expression referencing `left`, `right`, `difference`, or `facts.<ident>`.
+    pub expression: String,
+    /// Non-empty set of finite expected outcomes (row passes when matching any entry).
+    pub equals: Vec<f64>,
+    /// Non-negative finite reconciliation tolerance (defaults to `0.005`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<f64>,
+}
+
+impl RowArithmeticClaim {
+    /// Validates the claim syntax, variable references, target list, and tolerance.
+    ///
+    /// # Errors
+    /// Refuses expressions without row variables, empty/non-finite targets, or bad tolerances.
+    pub fn validate(&self) -> Result<()> {
+        let vars = expression_variables(&self.expression)?;
+        if vars.is_empty() {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!(
+                    "row_arithmetic expression `{}` must reference at least one row variable",
+                    self.expression
+                ),
+            ));
+        }
+        if self.equals.is_empty() {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "row_arithmetic `equals` must contain at least one finite value",
+            ));
+        }
+        if self.equals.iter().any(|v| !v.is_finite()) {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "row_arithmetic `equals` values must all be finite",
+            ));
+        }
+        let _ = validate_finite_tolerance(self.tolerance)?;
+        Ok(())
+    }
+
+    /// Evaluates this claim against one live discrepancy row.
+    ///
+    /// # Errors
+    /// Returns an error if evaluation fails or the result misses every expected value.
+    pub fn matches_row(&self, row: &DiscrepancyRow) -> Result<bool> {
+        let tolerance = validate_finite_tolerance(self.tolerance)?;
+        let vars = row.arithmetic_vars()?;
+        let actual = evaluate_row_arithmetic(&self.expression, &vars)?;
+        Ok(self
+            .equals
+            .iter()
+            .any(|expected| (actual - *expected).abs() <= tolerance))
+    }
+}
+
+/// Immutable Git commit pin citing code or specification evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitPin {
+    /// Repository slug or canonical identifier (e.g. `spicy-stack/docspec-rs`).
+    pub repository: String,
+    /// Full 40-character lowercase hexadecimal Git commit SHA.
+    pub commit_sha: String,
+    /// Optional relative path inside the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl CommitPin {
+    /// Validates that the commit pin names a non-empty repo and a 40-hex commit SHA.
+    ///
+    /// # Errors
+    /// Refuses empty repository names, short/non-hex commit SHAs, or unsafe relative paths.
+    pub fn validate(&self) -> Result<()> {
+        if self.repository.trim().is_empty() {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "commit pin repository must not be empty",
+            ));
+        }
+        if !valid_commit_sha40(&self.commit_sha) {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!(
+                    "commit pin `{}` must use a 40-char lowercase hex commit SHA",
+                    self.commit_sha
+                ),
+            ));
+        }
+        if let Some(path) = &self.path {
+            validate_relative_artifact_path(path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Immutable content-addressed artifact pin (e.g. visual review image or original publisher file).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactPin {
+    /// Clean relative path to the retained original or visual-review artifact.
+    pub path: String,
+    /// Exact 64-character lowercase hexadecimal SHA-256 digest of the artifact bytes.
+    pub sha256: String,
+    /// Optional locator (page number, record offset, or section identifier).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
+}
+
+impl ArtifactPin {
+    /// Validates the artifact path and 64-hex SHA-256 digest.
+    ///
+    /// # Errors
+    /// Refuses traversal/absolute paths or malformed SHA-256 digests.
+    pub fn validate(&self) -> Result<()> {
+        validate_relative_artifact_path(&self.path)?;
+        if !valid_artifact_sha256(&self.sha256) {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!(
+                    "artifact pin `{}` must carry a 64-char lowercase hex sha256",
+                    self.path
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Evidence supporting a discrepancy disposition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispositionEvidence {
+    /// Plain-language explanation of the observed discrepancy mechanism.
+    pub mechanism: String,
+    /// Constant numeric reconciliations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arithmetic: Vec<ArithmeticClaim>,
+    /// Row-level numeric reconciliations checked on every selected live row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_arithmetic: Vec<RowArithmeticClaim>,
+    /// Full 40-hex commit pins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_pins: Vec<CommitPin>,
+    /// Content-addressed 64-hex artifact pins (e.g. visual review originals).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_pins: Vec<ArtifactPin>,
+    /// Optional external upstream URL (GitHub code links must pin a 40-hex commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_url: Option<String>,
+    /// Optional issue tracker URL (GitHub code links must pin a 40-hex commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_issue: Option<String>,
+}
+
+impl DispositionEvidence {
+    /// Validates mechanism text, evidence anchors, URL commit pins, and arithmetic reconciliations.
+    ///
+    /// # Errors
+    /// Refuses empty mechanisms, unbacked assertions, unpinned GitHub links, or failing arithmetic.
+    pub fn validate(&self) -> Result<()> {
+        if self.mechanism.trim().is_empty() {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "disposition evidence must include a non-empty `mechanism`",
+            ));
+        }
+        for claim in &self.arithmetic {
+            claim.verify()?;
+        }
+        for claim in &self.row_arithmetic {
+            claim.validate()?;
+        }
+        for pin in &self.commit_pins {
+            pin.validate()?;
+        }
+        for pin in &self.artifact_pins {
+            pin.validate()?;
+        }
+        if let Some(url) = &self.upstream_url {
+            validate_cited_url(url)?;
+        }
+        if let Some(url) = &self.linked_issue {
+            validate_cited_url(url)?;
+        }
+        let has_anchor = !self.arithmetic.is_empty()
+            || !self.row_arithmetic.is_empty()
+            || !self.commit_pins.is_empty()
+            || !self.artifact_pins.is_empty()
+            || self.upstream_url.is_some()
+            || self.linked_issue.is_some();
+        if !has_anchor {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "disposition evidence requires at least one verified anchor (arithmetic, row_arithmetic, commit_pins, artifact_pins, upstream_url, or linked_issue)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Pinned live values that expire a disposition if source outputs drift.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedValues {
+    /// Expected left-side value (or `None` to pin absence).
+    #[serde(default)]
+    pub left: Option<f64>,
+    /// Expected right-side value (or `None` to pin absence).
+    #[serde(default)]
+    pub right: Option<f64>,
+    /// Optional finite non-negative tolerance for float pin comparison (defaults to `0.005`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<f64>,
+}
+
+impl PinnedValues {
+    /// Validates pinned numeric values and tolerance.
+    ///
+    /// # Errors
+    /// Refuses non-finite numbers or negative tolerances.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(v) = self.left
+            && !v.is_finite()
+        {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "pinned `left` value must be finite",
+            ));
+        }
+        if let Some(v) = self.right
+            && !v.is_finite()
+        {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "pinned `right` value must be finite",
+            ));
+        }
+        let _ = validate_finite_tolerance(self.tolerance)?;
+        Ok(())
+    }
+
+    fn matches_row(&self, row: &DiscrepancyRow) -> Result<bool> {
+        let tolerance = validate_finite_tolerance(self.tolerance)?;
+        let left_ok = match (self.left, row.left) {
+            (Some(a), Some(b)) => b.is_finite() && (a - b).abs() <= tolerance,
+            (None, None) => true,
+            _ => false,
+        };
+        let right_ok = match (self.right, row.right) {
+            (Some(a), Some(b)) => b.is_finite() && (a - b).abs() <= tolerance,
+            (None, None) => true,
+            _ => false,
+        };
+        Ok(left_ok && right_ok)
+    }
+}
+
+/// Cryptographic binding of a selector's matched population so drift expires the disposition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SelectorBinding {
+    /// Binds exact selected row identities, values, and count.
+    RowsSha256 {
+        /// Exact number of matched rows (must be at least 1).
+        units: usize,
+        /// Canonical 64-hex SHA-256 digest from [`selected_rows_sha256`].
+        rows_sha256: String,
+    },
+    /// Binds selected row `(signature, multiplicity)` population and count.
+    SignaturePopulationSha256 {
+        /// Exact number of matched rows (must be at least 1).
+        units: usize,
+        /// Canonical 64-hex SHA-256 digest from [`signature_population_sha256`].
+        signature_population_sha256: String,
+    },
+}
+
+impl SelectorBinding {
+    /// Validates unit count and 64-hex SHA-256 binding digest.
+    ///
+    /// # Errors
+    /// Refuses zero units or malformed SHA-256 digests.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::RowsSha256 { units, rows_sha256 } => {
+                if *units == 0 {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        "selector_binding `units` must be at least 1",
+                    ));
+                }
+                if !valid_artifact_sha256(rows_sha256) {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        "selector_binding `rows_sha256` must be a 64-char lowercase hex SHA-256",
+                    ));
+                }
+            }
+            Self::SignaturePopulationSha256 {
+                units,
+                signature_population_sha256,
+            } => {
+                if *units == 0 {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        "selector_binding `units` must be at least 1",
+                    ));
+                }
+                if !valid_artifact_sha256(signature_population_sha256) {
+                    return Err(Error::refusal(
+                        "invalid_disposition",
+                        "selector_binding `signature_population_sha256` must be a 64-char lowercase hex SHA-256",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn matches_rows(&self, rows: &[&DiscrepancyRow]) -> Result<bool> {
+        match self {
+            Self::RowsSha256 { units, rows_sha256 } => {
+                Ok(rows.len() == *units && selected_rows_sha256(rows)? == *rows_sha256)
+            }
+            Self::SignaturePopulationSha256 {
+                units,
+                signature_population_sha256,
+            } => Ok(rows.len() == *units
+                && signature_population_sha256_of(rows)? == *signature_population_sha256),
+        }
+    }
+}
+
+/// Narrow selector binding a disposition entry to specific discrepancy rows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscrepancySelector {
+    /// Explicit row identifiers.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub row_ids: BTreeSet<String>,
+    /// Optional row-identifier prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_id_prefix: Option<String>,
+    /// Optional discrepancy field name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Explicit row mismatch signatures.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub signatures: BTreeSet<String>,
+    /// Required exact string fact matches.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts_equals: BTreeMap<String, String>,
+}
+
+impl DiscrepancySelector {
+    /// Validates that the selector narrows rows rather than matching universally.
+    ///
+    /// # Errors
+    /// Refuses empty/universal selectors or blank identifier values.
+    pub fn validate(&self) -> Result<()> {
+        if self.row_ids.iter().any(|id| id.trim().is_empty()) {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "selector `row_ids` must not contain blank entries",
+            ));
+        }
+        if let Some(prefix) = &self.row_id_prefix
+            && prefix.trim().is_empty()
+        {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "selector `row_id_prefix` must not be blank",
+            ));
+        }
+        if let Some(field) = &self.field
+            && field.trim().is_empty()
+        {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "selector `field` must not be blank",
+            ));
+        }
+        if self.signatures.iter().any(|sig| sig.trim().is_empty()) {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "selector `signatures` must not contain blank entries",
+            ));
+        }
+        let has_constraint = !self.row_ids.is_empty()
+            || self.row_id_prefix.is_some()
+            || self.field.is_some()
+            || !self.signatures.is_empty()
+            || !self.facts_equals.is_empty();
+        if !has_constraint {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "universal discrepancy selectors are forbidden; specify at least one narrowing constraint",
+            ));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, row: &DiscrepancyRow, signature: &str) -> bool {
+        if !self.row_ids.is_empty() && !self.row_ids.contains(&row.row_id) {
+            return false;
+        }
+        if let Some(prefix) = &self.row_id_prefix
+            && !row.row_id.starts_with(prefix)
+        {
+            return false;
+        }
+        if let Some(field) = &self.field
+            && row.field != *field
+        {
+            return false;
+        }
+        if !self.signatures.is_empty() && !self.signatures.contains(signature) {
+            return false;
+        }
+        for (fact_key, expected) in &self.facts_equals {
+            if row.string_facts.get(fact_key) != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// One evidence-backed discrepancy disposition entry in a ledger.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispositionEntry {
+    /// Stable unique entry identifier within the ledger.
+    pub id: String,
+    /// Canonical cause identifier defined by the active [`DisagreementTaxonomy`].
+    pub cause: String,
+    /// Narrow selector identifying the governed rows.
+    pub selector: DiscrepancySelector,
+    /// Verified mechanism and evidence anchors.
+    pub evidence: DispositionEvidence,
+    /// Mandatory explicit expiration policy when underlying sources change.
+    pub expires_on_source_change: bool,
+    /// Optional pinned live values checked when `expires_on_source_change` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<PinnedValues>,
+    /// Optional cryptographic selector population binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector_binding: Option<SelectorBinding>,
+}
+
+impl DispositionEntry {
+    /// Validates this entry against `taxonomy`.
+    ///
+    /// # Errors
+    /// Refuses blank IDs, unknown causes, universal selectors, unbacked evidence, or invalid bindings.
+    pub fn validate(&self, taxonomy: &DisagreementTaxonomy) -> Result<()> {
+        if self.id.trim().is_empty() {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "disposition entry `id` must not be empty",
+            ));
+        }
+        let _ = taxonomy.blocks(&self.cause)?;
+        self.selector.validate()?;
+        self.evidence.validate()?;
+        if let Some(pinned) = &self.pinned {
+            pinned.validate()?;
+        }
+        if let Some(binding) = &self.selector_binding {
+            binding.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Schema-validated ledger of visual-review and discrepancy dispositions for one dataset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispositionLedger {
+    /// Must equal [`DISPOSITION_LEDGER_SCHEMA`].
+    pub schema_version: String,
+    /// Dataset or comparison suite governed by this ledger.
+    pub dataset: String,
+    /// Immutable source reference (40-hex commit or 64-hex SHA-256 digest).
+    pub source_ref: String,
+    /// Ordered disposition entries with unique IDs.
+    pub entries: Vec<DispositionEntry>,
+}
+
+impl DispositionLedger {
+    /// Parses and validates a disposition ledger from strict JSON text.
+    ///
+    /// # Errors
+    /// Refuses duplicate keys, deep nesting, unknown fields, or ledger invariant violations.
+    pub fn from_json_str(raw: &str, taxonomy: &DisagreementTaxonomy) -> Result<Self> {
+        let ledger: Self = parse_json_str(raw)?;
+        ledger.validate(taxonomy)?;
+        Ok(ledger)
+    }
+
+    /// Parses and validates a disposition ledger from strict JSON UTF-8 bytes.
+    ///
+    /// # Errors
+    /// Refuses invalid UTF-8, duplicate keys, deep nesting, unknown fields, or ledger violations.
+    pub fn from_json_slice(raw: &[u8], taxonomy: &DisagreementTaxonomy) -> Result<Self> {
+        let ledger: Self = parse_json_slice(raw)?;
+        ledger.validate(taxonomy)?;
+        Ok(ledger)
+    }
+
+    /// Validates ledger metadata, pinned `source_ref`, unique IDs, and every entry.
+    ///
+    /// # Errors
+    /// Refuses schema drift, unpinned `source_ref`, duplicate entry IDs, or invalid entries.
+    pub fn validate(&self, taxonomy: &DisagreementTaxonomy) -> Result<()> {
+        taxonomy.validate()?;
+        if self.schema_version != DISPOSITION_LEDGER_SCHEMA {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!(
+                    "expected disposition ledger schema `{DISPOSITION_LEDGER_SCHEMA}`, got `{}`",
+                    self.schema_version
+                ),
+            ));
+        }
+        if self.dataset.trim().is_empty() {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "disposition ledger `dataset` must not be empty",
+            ));
+        }
+        if !(valid_commit_sha40(&self.source_ref) || valid_artifact_sha256(&self.source_ref)) {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "disposition ledger `source_ref` must be a 40-hex commit SHA or 64-hex SHA-256 digest",
+            ));
+        }
+        let mut seen_ids = BTreeSet::new();
+        for entry in &self.entries {
+            if !seen_ids.insert(entry.id.as_str()) {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    format!("duplicate disposition entry id `{}`", entry.id),
+                ));
+            }
+            entry.validate(taxonomy)?;
+        }
+        Ok(())
+    }
+}
+
+/// One observed discrepancy row evaluated against a [`DispositionLedger`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscrepancyRow {
+    /// Stable unique identifier for this discrepancy row.
+    pub row_id: String,
+    /// Disagreed field or concept identifier.
+    pub field: String,
+    /// Optional left-side numeric value.
+    #[serde(default)]
+    pub left: Option<f64>,
+    /// Optional right-side numeric value.
+    #[serde(default)]
+    pub right: Option<f64>,
+    /// Optional numeric facts exposed to `row_arithmetic` as `facts.<name>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub numeric_facts: BTreeMap<String, f64>,
+    /// Optional categorical facts matched by `DiscrepancySelector::facts_equals`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub string_facts: BTreeMap<String, String>,
+    /// Optional pre-stamped mismatch signature; computed canonically when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+impl DiscrepancyRow {
+    fn validate(&self) -> Result<()> {
+        if self.row_id.trim().is_empty() || self.field.trim().is_empty() {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "discrepancy row `row_id` and `field` must be non-empty",
+            ));
+        }
+        if let Some(v) = self.left
+            && !v.is_finite()
+        {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!("discrepancy row `{}` has non-finite `left`", self.row_id),
+            ));
+        }
+        if let Some(v) = self.right
+            && !v.is_finite()
+        {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!("discrepancy row `{}` has non-finite `right`", self.row_id),
+            ));
+        }
+        for (name, value) in &self.numeric_facts {
+            if !value.is_finite() {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    format!(
+                        "discrepancy row `{}` has non-finite numeric fact `{name}`",
+                        self.row_id
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn arithmetic_vars(&self) -> Result<BTreeMap<String, f64>> {
+        let mut vars = BTreeMap::new();
+        if let Some(left) = self.left {
+            ensure_finite_step(left, "left")?;
+            vars.insert("left".to_string(), left);
+        }
+        if let Some(right) = self.right {
+            ensure_finite_step(right, "right")?;
+            vars.insert("right".to_string(), right);
+        }
+        if let (Some(left), Some(right)) = (self.left, self.right) {
+            let diff = left - right;
+            ensure_finite_step(diff, "difference")?;
+            vars.insert("difference".to_string(), diff);
+        }
+        for (name, value) in &self.numeric_facts {
+            ensure_finite_step(*value, name)?;
+            vars.insert(format!("facts.{name}"), *value);
+        }
+        Ok(vars)
+    }
+}
+
+fn canonical_float(value: Option<f64>) -> Result<serde_json::Value> {
+    match value {
+        None => Ok(serde_json::Value::Null),
+        Some(v) => {
+            if !v.is_finite() {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    "cannot canonicalize non-finite float value",
+                ));
+            }
+            let normalized = if v == 0.0 { 0.0 } else { v };
+            serde_json::Number::from_f64(normalized)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| {
+                    Error::refusal(
+                        "invalid_disposition",
+                        "failed to encode finite float into JSON",
+                    )
+                })
+        }
+    }
+}
+
+/// Computes the canonical 64-hex SHA-256 mismatch signature for one discrepancy row.
+///
+/// # Errors
+/// Refuses rows with non-finite numeric fields.
+pub fn mismatch_signature(row: &DiscrepancyRow) -> Result<String> {
+    row.validate()?;
+    if let Some(stamped) = &row.signature {
+        return Ok(stamped.clone());
+    }
+    let delta = match (row.left, row.right) {
+        (Some(l), Some(r)) => Some(l - r),
+        _ => None,
+    };
+    let mut numeric_facts = serde_json::Map::new();
+    for (k, v) in &row.numeric_facts {
+        numeric_facts.insert(k.clone(), canonical_float(Some(*v))?);
+    }
+    let payload = serde_json::json!({
+        "delta": canonical_float(delta)?,
+        "field": row.field,
+        "left": canonical_float(row.left)?,
+        "numeric_facts": numeric_facts,
+        "right": canonical_float(row.right)?,
+        "string_facts": row.string_facts,
+    });
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|err| Error::refusal("invalid_disposition", err.to_string()))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// Computes the canonical 64-hex SHA-256 digest over a selected set of rows (identity + values).
+///
+/// # Errors
+/// Refuses rows with non-finite numeric fields.
+pub fn selected_rows_sha256(rows: &[&DiscrepancyRow]) -> Result<String> {
+    let mut canonical_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        row.validate()?;
+        let sig = mismatch_signature(row)?;
+        canonical_rows.push((
+            row.row_id.as_str(),
+            row.field.as_str(),
+            serde_json::json!({
+                "field": row.field,
+                "left": canonical_float(row.left)?,
+                "right": canonical_float(row.right)?,
+                "row_id": row.row_id,
+                "signature": sig,
+            }),
+        ));
+    }
+    canonical_rows.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    let array: Vec<serde_json::Value> = canonical_rows.into_iter().map(|(_, _, v)| v).collect();
+    let bytes = serde_json::to_vec(&array)
+        .map_err(|err| Error::refusal("invalid_disposition", err.to_string()))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// Computes the canonical 64-hex SHA-256 digest over selected rows' `(signature, multiplicity)` pairs.
+///
+/// # Errors
+/// Refuses rows with non-finite numeric fields.
+pub fn signature_population_sha256_of(rows: &[&DiscrepancyRow]) -> Result<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in rows {
+        let sig = mismatch_signature(row)?;
+        *counts.entry(sig).or_insert(0) += 1;
+    }
+    let bytes = serde_json::to_vec(&counts)
+        .map_err(|err| Error::refusal("invalid_disposition", err.to_string()))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// Reason a disposition entry expired instead of silently classifying drifted rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiryReason {
+    /// Cryptographic `selector_binding` no longer matched the live row population.
+    SelectorBindingViolated,
+    /// At least one selected row failed a `row_arithmetic` claim.
+    RowArithmeticFailed,
+    /// At least one selected row drifted from `pinned` values while `expires_on_source_change` is true.
+    PinnedValuesChanged,
+    /// Selector matched zero live rows.
+    NoLiveRows,
+}
+
+/// One row's final classification after applying a disposition ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowClassification {
+    /// Discrepancy row identifier.
+    pub row_id: String,
+    /// Assigned disposition entry ID, or `None` when unclassified or expired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    /// Resolved canonical cause identifier (`unclassified` when unowned or expired).
+    pub cause: String,
+    /// Whether this row blocks acceptance under the active taxonomy.
+    pub blocks: bool,
+}
+
+/// Conserved summary counts and assignments produced by [`apply_dispositions`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedDispositions {
+    /// Total live discrepancy rows evaluated.
+    pub total_rows: usize,
+    /// Rows assigned to a live, non-expired disposition entry.
+    pub classified_rows: usize,
+    /// Rows left unclassified (including rows returned from expired entries).
+    pub unclassified_rows: usize,
+    /// Rows whose final cause sets `blocks = true`.
+    pub blocking_rows: usize,
+    /// Rows whose final cause sets `blocks = false`.
+    pub non_blocking_rows: usize,
+    /// Expired ledger entries keyed by entry ID.
+    pub expired_entries: BTreeMap<String, ExpiryReason>,
+    /// Final per-row classifications ordered by `row_id`.
+    pub assignments: Vec<RowClassification>,
+    /// Canonical 64-hex SHA-256 over the final row-to-entry-and-cause assignments.
+    pub assignment_sha256: String,
+}
+
+/// Applies `ledger` to live `rows` under `taxonomy` with strict conservation and expiration checks.
+///
+/// Conservation refuses any live discrepancy row matched by more than one disposition entry
+/// (`"disposition_conservation"`). Expired entries do not classify rows; their rows fall back to
+/// the blocking `unclassified` cause.
+///
+/// # Errors
+/// Refuses invalid ledgers, duplicate live `row_id`s, or multi-entry row overlap.
+pub fn apply_dispositions(
+    ledger: &DispositionLedger,
+    rows: &[DiscrepancyRow],
+    taxonomy: &DisagreementTaxonomy,
+) -> Result<AppliedDispositions> {
+    ledger.validate(taxonomy)?;
+
+    let mut seen_row_ids = BTreeSet::new();
+    let mut signatures = Vec::with_capacity(rows.len());
+    for row in rows {
+        row.validate()?;
+        if !seen_row_ids.insert(row.row_id.as_str()) {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!("duplicate live discrepancy row_id `{}`", row.row_id),
+            ));
+        }
+        signatures.push(mismatch_signature(row)?);
+    }
+
+    // Track ownership across all entries for strict conservation before checking expiration.
+    let mut row_owners: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    let mut entry_matches: Vec<Vec<usize>> = Vec::with_capacity(ledger.entries.len());
+    for entry in &ledger.entries {
+        let mut matched_indices = Vec::new();
+        for (idx, row) in rows.iter().enumerate() {
+            if entry.selector.matches(row, &signatures[idx]) {
+                matched_indices.push(idx);
+                row_owners.entry(idx).or_default().push(entry.id.as_str());
+            }
+        }
+        entry_matches.push(matched_indices);
+    }
+
+    for (row_idx, owners) in &row_owners {
+        if owners.len() > 1 {
+            return Err(Error::refusal(
+                "disposition_conservation",
+                format!(
+                    "discrepancy row `{}` matched multiple disposition entries: {}",
+                    rows[*row_idx].row_id,
+                    owners.join(", ")
+                ),
+            ));
+        }
+    }
+
+    let mut expired_entries = BTreeMap::new();
+    let mut active_assignment: BTreeMap<usize, (&str, &str)> = BTreeMap::new();
+
+    for (entry, matched_indices) in ledger.entries.iter().zip(entry_matches.iter()) {
+        if matched_indices.is_empty() {
+            expired_entries.insert(entry.id.clone(), ExpiryReason::NoLiveRows);
+            continue;
+        }
+        let matched_rows: Vec<&DiscrepancyRow> =
+            matched_indices.iter().map(|idx| &rows[*idx]).collect();
+
+        if let Some(binding) = &entry.selector_binding
+            && !binding.matches_rows(&matched_rows)?
+        {
+            expired_entries.insert(entry.id.clone(), ExpiryReason::SelectorBindingViolated);
+            continue;
+        }
+
+        let mut row_arith_failed = false;
+        for claim in &entry.evidence.row_arithmetic {
+            for row in &matched_rows {
+                match claim.matches_row(row) {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        row_arith_failed = true;
+                        break;
+                    }
+                }
+            }
+            if row_arith_failed {
+                break;
+            }
+        }
+        if row_arith_failed {
+            expired_entries.insert(entry.id.clone(), ExpiryReason::RowArithmeticFailed);
+            continue;
+        }
+
+        if entry.expires_on_source_change
+            && let Some(pinned) = &entry.pinned
+        {
+            let mut pin_drifted = false;
+            for row in &matched_rows {
+                if !pinned.matches_row(row)? {
+                    pin_drifted = true;
+                    break;
+                }
+            }
+            if pin_drifted {
+                expired_entries.insert(entry.id.clone(), ExpiryReason::PinnedValuesChanged);
+                continue;
+            }
+        }
+
+        for idx in matched_indices {
+            active_assignment.insert(*idx, (entry.id.as_str(), entry.cause.as_str()));
+        }
+    }
+
+    let mut assignments = Vec::with_capacity(rows.len());
+    let mut classified_rows = 0usize;
+    let mut unclassified_rows = 0usize;
+    let mut blocking_rows = 0usize;
+    let mut non_blocking_rows = 0usize;
+
+    for (idx, row) in rows.iter().enumerate() {
+        let (entry_id, cause) = match active_assignment.get(&idx) {
+            Some((entry_id, cause)) => {
+                classified_rows += 1;
+                (Some((*entry_id).to_string()), (*cause).to_string())
+            }
+            None => {
+                unclassified_rows += 1;
+                (None, UNCLASSIFIED_CAUSE_ID.to_string())
+            }
+        };
+        let blocks = taxonomy.blocks(&cause)?;
+        if blocks {
+            blocking_rows += 1;
+        } else {
+            non_blocking_rows += 1;
+        }
+        assignments.push(RowClassification {
+            row_id: row.row_id.clone(),
+            entry_id,
+            cause,
+            blocks,
+        });
+    }
+    assignments.sort_by(|a, b| a.row_id.cmp(&b.row_id));
+
+    let total_rows = rows.len();
+    debug_assert_eq!(classified_rows + unclassified_rows, total_rows);
+    debug_assert_eq!(blocking_rows + non_blocking_rows, total_rows);
+
+    let assignment_bytes = serde_json::to_vec(&assignments)
+        .map_err(|err| Error::refusal("invalid_disposition", err.to_string()))?;
+    let assignment_sha256 = sha256_hex(&assignment_bytes);
+
+    Ok(AppliedDispositions {
+        total_rows,
+        classified_rows,
+        unclassified_rows,
+        blocking_rows,
+        non_blocking_rows,
+        expired_entries,
+        assignments,
+        assignment_sha256,
+    })
+}
+
+/// One pinned item inside a bidirectional shrink-only unresolved ratchet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnresolvedEntry {
+    /// Stable identifier of the currently unresolved item.
+    pub id: String,
+    /// Brief explanation of why this item remains unresolved.
+    pub reason: String,
+    /// Exact 40-hex commit SHA or 64-hex SHA-256 artifact pin justifying this baseline entry.
+    pub pinned_ref: String,
+}
+
+/// Bidirectional shrink-only baseline of known unresolved discrepancies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnresolvedRatchet {
+    /// Must equal [`UNRESOLVED_RATCHET_SCHEMA`].
+    pub schema_version: String,
+    /// Scope or suite covered by this ratchet.
+    pub scope: String,
+    /// Pinned unresolved items (strictly unique by `id`).
+    pub entries: Vec<UnresolvedEntry>,
+}
+
+/// Bidirectional comparison result between a pinned ratchet and live unresolved IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RatchetOutcome {
+    /// Newly observed unresolved IDs absent from the ratchet (regression).
+    pub new_misses: BTreeSet<String>,
+    /// Pinned IDs no longer unresolved (stale ratchet entry that must be removed).
+    pub stale_resolved: BTreeSet<String>,
+    /// Pinned IDs that remain unresolved.
+    pub remaining: BTreeSet<String>,
+}
+
+impl RatchetOutcome {
+    /// Returns `true` when neither regressions nor stale resolved entries exist.
+    pub fn is_clean(&self) -> bool {
+        self.new_misses.is_empty() && self.stale_resolved.is_empty()
+    }
+}
+
+impl UnresolvedRatchet {
+    /// Parses and validates an unresolved ratchet from strict JSON text.
+    ///
+    /// # Errors
+    /// Refuses duplicate keys, deep nesting, unknown fields, or malformed entries.
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let ratchet: Self = parse_json_str(raw)?;
+        ratchet.validate()?;
+        Ok(ratchet)
+    }
+
+    /// Validates schema version, scope, unique IDs, and 40-hex/64-hex entry pins.
+    ///
+    /// # Errors
+    /// Refuses schema mismatches, duplicate IDs, blank reasons, or unpinned references.
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != UNRESOLVED_RATCHET_SCHEMA {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!(
+                    "expected unresolved ratchet schema `{UNRESOLVED_RATCHET_SCHEMA}`, got `{}`",
+                    self.schema_version
+                ),
+            ));
+        }
+        if self.scope.trim().is_empty() {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                "unresolved ratchet `scope` must not be empty",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for entry in &self.entries {
+            if entry.id.trim().is_empty() || entry.reason.trim().is_empty() {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    "unresolved ratchet entry `id` and `reason` must not be empty",
+                ));
+            }
+            if !(valid_commit_sha40(&entry.pinned_ref) || valid_artifact_sha256(&entry.pinned_ref))
+            {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    format!(
+                        "unresolved ratchet entry `{}` `pinned_ref` must be a 40-hex commit or 64-hex SHA-256",
+                        entry.id
+                    ),
+                ));
+            }
+            if !seen.insert(entry.id.as_str()) {
+                return Err(Error::refusal(
+                    "invalid_disposition",
+                    format!("duplicate unresolved ratchet entry id `{}`", entry.id),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes both new misses and stale resolved entries against `observed_unresolved`.
+    ///
+    /// # Errors
+    /// Refuses invalid ratchet definitions.
+    pub fn check(&self, observed_unresolved: &BTreeSet<String>) -> Result<RatchetOutcome> {
+        self.validate()?;
+        let pinned: BTreeSet<String> = self.entries.iter().map(|e| e.id.clone()).collect();
+        let new_misses = observed_unresolved.difference(&pinned).cloned().collect();
+        let stale_resolved = pinned.difference(observed_unresolved).cloned().collect();
+        let remaining = pinned.intersection(observed_unresolved).cloned().collect();
+        Ok(RatchetOutcome {
+            new_misses,
+            stale_resolved,
+            remaining,
+        })
+    }
+
+    /// Enforces the bidirectional shrink-only ratchet, failing closed on regressions OR stale entries.
+    ///
+    /// # Errors
+    /// Returns `"unresolved_ratchet_regression"` on new misses or `"unresolved_ratchet_stale"`
+    /// when previously pinned entries are now resolved and must be shrunk out.
+    pub fn enforce(&self, observed_unresolved: &BTreeSet<String>) -> Result<RatchetOutcome> {
+        let outcome = self.check(observed_unresolved)?;
+        if !outcome.new_misses.is_empty() {
+            let items: Vec<&str> = outcome.new_misses.iter().map(String::as_str).collect();
+            return Err(Error::refusal(
+                "unresolved_ratchet_regression",
+                format!(
+                    "new unresolved discrepancies detected: {}",
+                    items.join(", ")
+                ),
+            ));
+        }
+        if !outcome.stale_resolved.is_empty() {
+            let items: Vec<&str> = outcome.stale_resolved.iter().map(String::as_str).collect();
+            return Err(Error::refusal(
+                "unresolved_ratchet_stale",
+                format!(
+                    "resolved items still present in shrink-only ratchet (remove them): {}",
+                    items.join(", ")
+                ),
+            ));
+        }
+        Ok(outcome)
+    }
+
+    /// Produces a shrunk ratchet restricted to `remaining_unresolved`, refusing any expansion.
+    ///
+    /// # Errors
+    /// Returns `"unresolved_ratchet_regression"` if `remaining_unresolved` introduces any new ID.
+    pub fn shrink_to(&self, remaining_unresolved: &BTreeSet<String>) -> Result<Self> {
+        let outcome = self.check(remaining_unresolved)?;
+        if !outcome.new_misses.is_empty() {
+            let items: Vec<&str> = outcome.new_misses.iter().map(String::as_str).collect();
+            return Err(Error::refusal(
+                "unresolved_ratchet_regression",
+                format!(
+                    "shrink-only ratchet cannot add new unresolved entries: {}",
+                    items.join(", ")
+                ),
+            ));
+        }
+        let entries = self
+            .entries
+            .iter()
+            .filter(|entry| remaining_unresolved.contains(&entry.id))
+            .cloned()
+            .collect();
+        Ok(Self {
+            schema_version: self.schema_version.clone(),
+            scope: self.scope.clone(),
+            entries,
+        })
+    }
+}
+
+/// Epistemic provenance of one acceptance premise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceMode {
+    /// Independently re-executed and hashed from retained inputs and outputs.
+    Computed,
+    /// Asserted from an external report, manual visual review, or uncomputed attestation.
+    Attested,
+}
+
+/// Provenance pin attached to an acceptance premise.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptEvidencePin {
+    /// Required 64-hex SHA-256 digest for `Computed` premises; optional for `Attested`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+    /// Required source label for `Attested` premises (e.g. reviewer or upstream report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Required 40-hex commit or 64-hex digest pinning the attested source snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<String>,
+}
+
+/// One premise contributing to an acceptance receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptancePremise {
+    /// Unique premise identifier within the receipt.
+    pub id: String,
+    /// Whether this premise was `Computed` or `Attested`.
+    pub evidence_mode: EvidenceMode,
+    /// Whether this check passed on its own terms.
+    pub passed: bool,
+    /// Concise summary of what was checked.
+    pub summary: String,
+    /// Provenance pin matching `evidence_mode`.
+    pub pin: ReceiptEvidencePin,
+}
+
+impl AcceptancePremise {
+    /// Validates mode-specific pin requirements.
+    ///
+    /// # Errors
+    /// Refuses blank IDs/summaries, computed premises without 64-hex `artifact_sha256`,
+    /// or attested premises without `source` and pinned `source_commit`.
+    pub fn validate(&self) -> Result<()> {
+        if self.id.trim().is_empty() || self.summary.trim().is_empty() {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                "acceptance premise `id` and `summary` must not be empty",
+            ));
+        }
+        match self.evidence_mode {
+            EvidenceMode::Computed => {
+                let Some(digest) = &self.pin.artifact_sha256 else {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!("computed premise `{}` requires `artifact_sha256`", self.id),
+                    ));
+                };
+                if !valid_artifact_sha256(digest) {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "computed premise `{}` has invalid 64-hex `artifact_sha256`",
+                            self.id
+                        ),
+                    ));
+                }
+            }
+            EvidenceMode::Attested => {
+                let source = self.pin.source.as_deref().unwrap_or("").trim();
+                let commit = self.pin.source_commit.as_deref().unwrap_or("");
+                if source.is_empty() {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "attested premise `{}` requires a non-empty `source`",
+                            self.id
+                        ),
+                    ));
+                }
+                if !(valid_commit_sha40(commit) || valid_artifact_sha256(commit)) {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "attested premise `{}` requires a 40-hex commit or 64-hex SHA-256 `source_commit`",
+                            self.id
+                        ),
+                    ));
+                }
+                if let Some(digest) = &self.pin.artifact_sha256
+                    && !valid_artifact_sha256(digest)
+                {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "attested premise `{}` has invalid optional `artifact_sha256`",
+                            self.id
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Certification state for an acceptance receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertificationState {
+    /// Every premise was computed, passed, and zero open blockers remain.
+    Certified,
+    /// All premises were computed, but at least one premise failed or a blocker remains.
+    Uncertified,
+    /// Certification is unavailable because no premises exist or at least one premise is attested.
+    Unavailable,
+}
+
+/// Machine-checked certification verdict inside an [`AcceptanceReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertifiedVerdict {
+    /// Three-valued certification state (`certified`, `uncertified`, `unavailable`).
+    pub state: CertificationState,
+    /// Boolean certification flag; strictly `true` only when `state == Certified`.
+    pub value: bool,
+    /// Plain-language reason for the verdict.
+    pub reason: String,
+}
+
+/// Acceptance receipt enforcing strict separation between `computed` and `attested` premises.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptanceReceipt {
+    /// Must equal [`ACCEPTANCE_RECEIPT_SCHEMA`].
+    pub schema_version: String,
+    /// Release, dataset, or corpus target evaluated by this receipt.
+    pub target: String,
+    /// Ordered acceptance premises with unique IDs.
+    pub premises: Vec<AcceptancePremise>,
+    /// Open blocking discrepancy or ratchet IDs preventing certification.
+    #[serde(default)]
+    pub open_blockers: BTreeSet<String>,
+    /// Number of `Computed` premises.
+    pub computed_count: usize,
+    /// Number of `Attested` premises.
+    pub attested_count: usize,
+    /// Derived certification verdict (attested premises NEVER certify).
+    pub certified: CertifiedVerdict,
+}
+
+impl AcceptanceReceipt {
+    /// Evaluates premises and open blockers into a verified acceptance receipt.
+    ///
+    /// Attested premises NEVER certify: if any premise carries [`EvidenceMode::Attested`]
+    /// (or if `premises` is empty), `certified` is [`CertificationState::Unavailable`] with
+    /// `value = false` even when every premise passes and `open_blockers` is empty.
+    ///
+    /// # Errors
+    /// Refuses blank targets, duplicate premise IDs, blank blockers, or invalid premise pins.
+    pub fn evaluate(
+        target: impl Into<String>,
+        premises: Vec<AcceptancePremise>,
+        open_blockers: BTreeSet<String>,
+    ) -> Result<Self> {
+        let target = target.into();
+        if target.trim().is_empty() {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                "acceptance receipt `target` must not be empty",
+            ));
+        }
+        if open_blockers.iter().any(|b| b.trim().is_empty()) {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                "acceptance receipt `open_blockers` must not contain blank entries",
+            ));
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut computed_count = 0usize;
+        let mut attested_count = 0usize;
+        let mut failed_ids = Vec::new();
+        let mut attested_ids = Vec::new();
+
+        for premise in &premises {
+            if !seen.insert(premise.id.as_str()) {
+                return Err(Error::refusal(
+                    "invalid_acceptance_receipt",
+                    format!("duplicate acceptance premise id `{}`", premise.id),
+                ));
+            }
+            premise.validate()?;
+            match premise.evidence_mode {
+                EvidenceMode::Computed => computed_count += 1,
+                EvidenceMode::Attested => {
+                    attested_count += 1;
+                    attested_ids.push(premise.id.as_str());
+                }
+            }
+            if !premise.passed {
+                failed_ids.push(premise.id.as_str());
+            }
+        }
+
+        let certified = if premises.is_empty() {
+            CertifiedVerdict {
+                state: CertificationState::Unavailable,
+                value: false,
+                reason: "certification unavailable without computed premises".to_string(),
+            }
+        } else if attested_count > 0 {
+            CertifiedVerdict {
+                state: CertificationState::Unavailable,
+                value: false,
+                reason: format!(
+                    "certification unavailable because attested premises never certify: {}",
+                    attested_ids.join(", ")
+                ),
+            }
+        } else if !failed_ids.is_empty() {
+            CertifiedVerdict {
+                state: CertificationState::Uncertified,
+                value: false,
+                reason: format!("computed premises failed: {}", failed_ids.join(", ")),
+            }
+        } else if !open_blockers.is_empty() {
+            let blockers: Vec<&str> = open_blockers.iter().map(String::as_str).collect();
+            CertifiedVerdict {
+                state: CertificationState::Uncertified,
+                value: false,
+                reason: format!(
+                    "open blocking discrepancies remain: {}",
+                    blockers.join(", ")
+                ),
+            }
+        } else {
+            CertifiedVerdict {
+                state: CertificationState::Certified,
+                value: true,
+                reason: format!(
+                    "all {computed_count} computed premises passed with zero open blockers"
+                ),
+            }
+        };
+
+        Ok(Self {
+            schema_version: ACCEPTANCE_RECEIPT_SCHEMA.to_string(),
+            target,
+            premises,
+            open_blockers,
+            computed_count,
+            attested_count,
+            certified,
+        })
+    }
+
+    /// Parses and verifies an acceptance receipt from strict JSON text.
+    ///
+    /// # Errors
+    /// Refuses duplicate keys, unknown fields, tampered counts, or invalid certification claims.
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let receipt: Self = parse_json_str(raw)?;
+        receipt.verify()?;
+        Ok(receipt)
+    }
+
+    /// Verifies every premise and recomputes the certification verdict to detect tampering.
+    ///
+    /// # Errors
+    /// Refuses receipts claiming `certified.value == true` with attested premises, failed premises,
+    /// open blockers, mismatched counts, or schema drift.
+    pub fn verify(&self) -> Result<()> {
+        if self.schema_version != ACCEPTANCE_RECEIPT_SCHEMA {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                format!(
+                    "expected acceptance receipt schema `{ACCEPTANCE_RECEIPT_SCHEMA}`, got `{}`",
+                    self.schema_version
+                ),
+            ));
+        }
+        let expected = Self::evaluate(
+            self.target.clone(),
+            self.premises.clone(),
+            self.open_blockers.clone(),
+        )?;
+        if self.computed_count != expected.computed_count
+            || self.attested_count != expected.attested_count
+        {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                "acceptance receipt computed/attested counts do not match premises",
+            ));
+        }
+        if self.certified.state != expected.certified.state
+            || self.certified.value != expected.certified.value
+        {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                format!(
+                    "acceptance receipt certification verdict {:?} (value={}) violates computed/attested rules; expected {:?} (value={})",
+                    self.certified.state,
+                    self.certified.value,
+                    expected.certified.state,
+                    expected.certified.value
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit40(ch: char) -> String {
+        std::iter::repeat_n(ch, 40).collect()
+    }
+
+    fn sha64(ch: char) -> String {
+        std::iter::repeat_n(ch, 64).collect()
+    }
+
+    fn sample_row(row_id: &str, left: f64, right: f64) -> DiscrepancyRow {
+        DiscrepancyRow {
+            row_id: row_id.to_string(),
+            field: "benefit_amount".to_string(),
+            left: Some(left),
+            right: Some(right),
+            numeric_facts: BTreeMap::from([("months".to_string(), 12.0)]),
+            string_facts: BTreeMap::from([("state".to_string(), "CO".to_string())]),
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn neutral_taxonomy_resolves_crosswalks_and_fails_closed_on_unknown_causes() {
+        let taxonomy = DisagreementTaxonomy::default_neutral();
+        taxonomy.validate().unwrap();
+
+        assert!(!taxonomy.blocks("source-departs-from-authority").unwrap());
+        assert!(taxonomy.blocks("parser-or-encoding-wrong").unwrap());
+        assert!(taxonomy.blocks("mapping-wrong").unwrap());
+        assert!(!taxonomy.blocks("convention").unwrap());
+        assert!(taxonomy.blocks("unclassified").unwrap());
+
+        assert_eq!(
+            taxonomy
+                .resolve_crosswalk("axiom-oracles-disposition-kind", "upstream_engine_gap")
+                .unwrap(),
+            "source-departs-from-authority"
+        );
+        assert_eq!(
+            taxonomy
+                .resolve_crosswalk("axiom-mappings", "axiom-encoding-wrong")
+                .unwrap(),
+            "parser-or-encoding-wrong"
+        );
+
+        let err = taxonomy.blocks("invented-cause").unwrap_err();
+        assert_eq!(err.code(), "invalid_disposition");
+        assert_eq!(
+            taxonomy
+                .resolve_crosswalk("axiom-mappings", "no-such-code")
+                .unwrap_err()
+                .code(),
+            "invalid_disposition"
+        );
+
+        // Non-blocking `unclassified` is rejected.
+        let mut bad = taxonomy.clone();
+        bad.causes.get_mut("unclassified").unwrap().blocks = false;
+        assert_eq!(bad.validate().unwrap_err().code(), "invalid_disposition");
+    }
+
+    #[test]
+    fn restricted_arithmetic_evaluates_safely_and_refuses_overflow_div_zero_and_calls() {
+        let value = evaluate_arithmetic("(3398.52 - 3386.87) * 2 / 2 + -0.0").unwrap();
+        assert!((value - 11.65).abs() < 1e-9);
+
+        // Row arithmetic with allowed variables and facts.<ident>.
+        let vars = BTreeMap::from([
+            ("left".to_string(), 120.0),
+            ("right".to_string(), 108.0),
+            ("difference".to_string(), 12.0),
+            ("facts.months".to_string(), 12.0),
+        ]);
+        assert!(
+            (evaluate_row_arithmetic("difference / facts.months", &vars).unwrap() - 1.0).abs()
+                < 1e-9
+        );
+        assert_eq!(
+            expression_variables("left - right + facts.months").unwrap(),
+            BTreeSet::from([
+                "facts.months".to_string(),
+                "left".to_string(),
+                "right".to_string()
+            ])
+        );
+
+        for bad in [
+            "1 / 0",
+            "1 / (2 - 2)",
+            "1e309",
+            "1e200 * 1e200",
+            "1 / (1e200 * 1e200)",
+            "__import__('os')",
+            "left + 1",
+            "1 == 1",
+            "1 ** 2",
+            &format!("{}1{}", "(".repeat(70), ")".repeat(70)),
+        ] {
+            assert_eq!(
+                evaluate_arithmetic(bad).unwrap_err().code(),
+                "invalid_disposition",
+                "expected refusal for `{bad}`"
+            );
+        }
+
+        // Row arithmetic rejects non-whitelisted variables and deep attribute traversal.
+        for bad_row in ["facts.__class__", "facts.a.b", "unknown_var + 1"] {
+            assert_eq!(
+                expression_variables(bad_row).unwrap_err().code(),
+                "invalid_disposition",
+                "expected refusal for `{bad_row}`"
+            );
+        }
+    }
+
+    #[test]
+    fn github_code_urls_require_40_hex_commit_pins() {
+        let sha = commit40('a');
+        validate_cited_url(&format!(
+            "https://github.com/org/repo/blob/{sha}/src/lib.rs#L10"
+        ))
+        .unwrap();
+        validate_cited_url(&format!(
+            "https://raw.githubusercontent.com/org/repo/{sha}/data/table.json"
+        ))
+        .unwrap();
+        // Issue URLs (not code links) remain valid.
+        validate_cited_url("https://github.com/org/repo/issues/42").unwrap();
+
+        for unpinned in [
+            "https://github.com/org/repo/blob/main/src/lib.rs",
+            "https://github.com/org/repo/tree/v1.2.3/src",
+            "https://github.com/org/repo/blob/abcdef1/src/lib.rs",
+            "https://github.com/org/repo/commit/HEAD",
+            "https://raw.githubusercontent.com/org/repo/main/data/table.json",
+            "https://raw.githubusercontent.com/org/repo/refs/heads/main/data/table.json",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(
+                validate_cited_url(unpinned).unwrap_err().code(),
+                "invalid_disposition",
+                "expected refusal for `{unpinned}`"
+            );
+        }
+    }
+
+    #[test]
+    fn disposition_ledger_enforces_conservation_bindings_pins_and_expiry() {
+        let taxonomy = DisagreementTaxonomy::default_neutral();
+        let row1 = sample_row("case-1", 3398.52, 3386.87);
+        let row2 = sample_row("case-2", 500.0, 488.35);
+        let rows = vec![row1.clone(), row2.clone()];
+
+        let binding_digest = selected_rows_sha256(&[&row1, &row2]).unwrap();
+        let ledger = DispositionLedger {
+            schema_version: DISPOSITION_LEDGER_SCHEMA.to_string(),
+            dataset: "us-co-snap".to_string(),
+            source_ref: sha64('b'),
+            entries: vec![DispositionEntry {
+                id: "rounding-convention".to_string(),
+                cause: "convention".to_string(),
+                selector: DiscrepancySelector {
+                    row_id_prefix: Some("case-".to_string()),
+                    ..Default::default()
+                },
+                evidence: DispositionEvidence {
+                    mechanism: "Publisher rounds monthly components before summing.".to_string(),
+                    arithmetic: vec![ArithmeticClaim {
+                        expression: "3398.52 - 3386.87".to_string(),
+                        equals: 11.65,
+                        tolerance: None,
+                    }],
+                    row_arithmetic: vec![RowArithmeticClaim {
+                        expression: "left - right".to_string(),
+                        equals: vec![11.65],
+                        tolerance: Some(0.01),
+                    }],
+                    commit_pins: vec![CommitPin {
+                        repository: "spicy-stack/docspec-rs".to_string(),
+                        commit_sha: commit40('c'),
+                        path: Some("src/evidence/dispositions.rs".to_string()),
+                    }],
+                    artifact_pins: vec![ArtifactPin {
+                        path: "reviews/case-1.png".to_string(),
+                        sha256: sha64('d'),
+                        locator: Some("page 4".to_string()),
+                    }],
+                    upstream_url: None,
+                    linked_issue: None,
+                },
+                expires_on_source_change: true,
+                pinned: None,
+                selector_binding: Some(SelectorBinding::RowsSha256 {
+                    units: 2,
+                    rows_sha256: binding_digest,
+                }),
+            }],
+        };
+
+        let applied = apply_dispositions(&ledger, &rows, &taxonomy).unwrap();
+        assert_eq!(applied.total_rows, 2);
+        assert_eq!(applied.classified_rows, 2);
+        assert_eq!(applied.unclassified_rows, 0);
+        assert_eq!(applied.blocking_rows, 0);
+        assert_eq!(applied.non_blocking_rows, 2);
+        assert!(applied.expired_entries.is_empty());
+
+        // Source drift violates selector_binding -> expires entry and falls back to blocking unclassified!
+        let drifted_rows = vec![row1.clone(), sample_row("case-2", 500.0, 480.0)];
+        let drifted = apply_dispositions(&ledger, &drifted_rows, &taxonomy).unwrap();
+        assert_eq!(
+            drifted.expired_entries.get("rounding-convention"),
+            Some(&ExpiryReason::SelectorBindingViolated)
+        );
+        assert_eq!(drifted.classified_rows, 0);
+        assert_eq!(drifted.unclassified_rows, 2);
+        assert_eq!(drifted.blocking_rows, 2);
+        assert_eq!(drifted.non_blocking_rows, 0);
+
+        // Without selector_binding, row_arithmetic failure expires the entry cleanly.
+        let mut no_binding = ledger.clone();
+        no_binding.entries[0].selector_binding = None;
+        let arith_expired = apply_dispositions(&no_binding, &drifted_rows, &taxonomy).unwrap();
+        assert_eq!(
+            arith_expired.expired_entries.get("rounding-convention"),
+            Some(&ExpiryReason::RowArithmeticFailed)
+        );
+        assert_eq!(arith_expired.blocking_rows, 2);
+
+        // Pinned value drift with expires_on_source_change = true expires the entry.
+        let mut pinned_ledger = no_binding.clone();
+        pinned_ledger.entries[0].evidence.row_arithmetic.clear();
+        pinned_ledger.entries[0].pinned = Some(PinnedValues {
+            left: Some(3398.52),
+            right: Some(3386.87),
+            tolerance: Some(0.01),
+        });
+        pinned_ledger.entries[0].selector = DiscrepancySelector {
+            row_ids: BTreeSet::from(["case-1".to_string()]),
+            ..Default::default()
+        };
+        let pin_drifted = apply_dispositions(
+            &pinned_ledger,
+            &[sample_row("case-1", 3398.52, 3380.00)],
+            &taxonomy,
+        )
+        .unwrap();
+        assert_eq!(
+            pin_drifted.expired_entries.get("rounding-convention"),
+            Some(&ExpiryReason::PinnedValuesChanged)
+        );
+        assert_eq!(pin_drifted.blocking_rows, 1);
+
+        // Conservation check refuses overlapping disposition entries on a single row.
+        let mut overlapping = ledger.clone();
+        let mut second = overlapping.entries[0].clone();
+        second.id = "second-owner".to_string();
+        second.selector = DiscrepancySelector {
+            row_ids: BTreeSet::from(["case-1".to_string()]),
+            ..Default::default()
+        };
+        second.selector_binding = None;
+        overlapping.entries.push(second);
+        let err = apply_dispositions(&overlapping, &rows, &taxonomy).unwrap_err();
+        assert_eq!(err.code(), "disposition_conservation");
+    }
+
+    #[test]
+    fn signature_population_binding_and_strict_json_admission_work() {
+        let taxonomy = DisagreementTaxonomy::default_neutral();
+        let row = sample_row("case-1", 100.0, 90.0);
+        let sig_pop = signature_population_sha256_of(&[&row]).unwrap();
+        let raw = format!(
+            r#"{{
+                "schema_version": "{DISPOSITION_LEDGER_SCHEMA}",
+                "dataset": "snap",
+                "source_ref": "{}",
+                "entries": [{{
+                    "id": "e1",
+                    "cause": "source-departs-from-authority",
+                    "selector": {{"row_ids": ["case-1"]}},
+                    "evidence": {{
+                        "mechanism": "Documented upstream issue",
+                        "upstream_url": "https://github.com/org/repo/issues/1"
+                    }},
+                    "expires_on_source_change": true,
+                    "selector_binding": {{
+                        "mode": "signature_population_sha256",
+                        "units": 1,
+                        "signature_population_sha256": "{sig_pop}"
+                    }}
+                }}]
+            }}"#,
+            commit40('a')
+        );
+        let ledger = DispositionLedger::from_json_str(&raw, &taxonomy).unwrap();
+        let applied = apply_dispositions(&ledger, &[row], &taxonomy).unwrap();
+        assert_eq!(applied.classified_rows, 1);
+        assert_eq!(applied.blocking_rows, 0);
+
+        // Duplicate JSON keys or missing expires_on_source_change are refused.
+        let dup_raw = raw.replace(
+            r#""dataset": "snap""#,
+            r#""dataset": "snap", "dataset": "x""#,
+        );
+        assert_eq!(
+            DispositionLedger::from_json_str(&dup_raw, &taxonomy)
+                .unwrap_err()
+                .code(),
+            "invalid_json"
+        );
+        let missing_expiry = raw.replace(r#""expires_on_source_change": true,"#, "");
+        assert_eq!(
+            DispositionLedger::from_json_str(&missing_expiry, &taxonomy)
+                .unwrap_err()
+                .code(),
+            "invalid_json"
+        );
+    }
+
+    #[test]
+    fn bidirectional_unresolved_ratchet_refuses_new_misses_and_stale_resolved_entries() {
+        let ratchet = UnresolvedRatchet {
+            schema_version: UNRESOLVED_RATCHET_SCHEMA.to_string(),
+            scope: "cfr-7-273".to_string(),
+            entries: vec![
+                UnresolvedEntry {
+                    id: "miss-a".to_string(),
+                    reason: "Pending agency clarification".to_string(),
+                    pinned_ref: commit40('a'),
+                },
+                UnresolvedEntry {
+                    id: "miss-b".to_string(),
+                    reason: "Table layout gap".to_string(),
+                    pinned_ref: sha64('b'),
+                },
+            ],
+        };
+
+        // Exact match passes cleanly.
+        let exact = BTreeSet::from(["miss-a".to_string(), "miss-b".to_string()]);
+        let clean = ratchet.enforce(&exact).unwrap();
+        assert!(clean.is_clean());
+        assert_eq!(clean.remaining, exact);
+
+        // New miss fails with regression.
+        let regressed = BTreeSet::from([
+            "miss-a".to_string(),
+            "miss-b".to_string(),
+            "miss-c".to_string(),
+        ]);
+        let err = ratchet.enforce(&regressed).unwrap_err();
+        assert_eq!(err.code(), "unresolved_ratchet_regression");
+
+        // Resolved item still in ratchet fails with stale (bidirectional ratchet!).
+        let shrunk_obs = BTreeSet::from(["miss-a".to_string()]);
+        let err = ratchet.enforce(&shrunk_obs).unwrap_err();
+        assert_eq!(err.code(), "unresolved_ratchet_stale");
+
+        // Shrinking succeeds and refuses expansion.
+        let shrunk = ratchet.shrink_to(&shrunk_obs).unwrap();
+        assert_eq!(shrunk.entries.len(), 1);
+        assert!(shrunk.enforce(&shrunk_obs).unwrap().is_clean());
+        assert_eq!(
+            shrunk.shrink_to(&exact).unwrap_err().code(),
+            "unresolved_ratchet_regression"
+        );
+    }
+
+    #[test]
+    fn acceptance_receipts_never_certify_attested_premises_and_detect_tampering() {
+        let computed_ok = AcceptancePremise {
+            id: "schema-conformance".to_string(),
+            evidence_mode: EvidenceMode::Computed,
+            passed: true,
+            summary: "Recomputed Arrow schema and SHA-256 digest".to_string(),
+            pin: ReceiptEvidencePin {
+                artifact_sha256: Some(sha64('1')),
+                source: None,
+                source_commit: None,
+            },
+        };
+        let attested_ok = AcceptancePremise {
+            id: "visual-review-note".to_string(),
+            evidence_mode: EvidenceMode::Attested,
+            passed: true,
+            summary: "Manual visual inspection report signed off".to_string(),
+            pin: ReceiptEvidencePin {
+                artifact_sha256: None,
+                source: Some("visual-review-log".to_string()),
+                source_commit: Some(commit40('2')),
+            },
+        };
+
+        // Computed-only passing premises certify cleanly.
+        let certified =
+            AcceptanceReceipt::evaluate("release/v1", vec![computed_ok.clone()], BTreeSet::new())
+                .unwrap();
+        assert_eq!(certified.certified.state, CertificationState::Certified);
+        assert!(certified.certified.value);
+        assert_eq!(certified.computed_count, 1);
+        assert_eq!(certified.attested_count, 0);
+        certified.verify().unwrap();
+
+        // Any attested premise forces Unavailable / false even when all pass and zero blockers exist!
+        let mixed = AcceptanceReceipt::evaluate(
+            "release/v1",
+            vec![computed_ok.clone(), attested_ok.clone()],
+            BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(mixed.certified.state, CertificationState::Unavailable);
+        assert!(!mixed.certified.value);
+        assert_eq!(mixed.computed_count, 1);
+        assert_eq!(mixed.attested_count, 1);
+        mixed.verify().unwrap();
+
+        // Tampering an attested receipt to claim `certified = true` is refused.
+        let mut tampered = mixed.clone();
+        tampered.certified.state = CertificationState::Certified;
+        tampered.certified.value = true;
+        let raw_tampered = serde_json::to_string(&tampered).unwrap();
+        assert_eq!(
+            AcceptanceReceipt::from_json_str(&raw_tampered)
+                .unwrap_err()
+                .code(),
+            "invalid_acceptance_receipt"
+        );
+
+        // Open blockers prevent certification even with 100% passing computed premises.
+        let blocked = AcceptanceReceipt::evaluate(
+            "release/v1",
+            vec![computed_ok.clone()],
+            BTreeSet::from(["row-99".to_string()]),
+        )
+        .unwrap();
+        assert_eq!(blocked.certified.state, CertificationState::Uncertified);
+        assert!(!blocked.certified.value);
+
+        // Empty premises -> Unavailable / false.
+        let empty = AcceptanceReceipt::evaluate("release/v1", Vec::new(), BTreeSet::new()).unwrap();
+        assert_eq!(empty.certified.state, CertificationState::Unavailable);
+        assert!(!empty.certified.value);
+    }
+}

@@ -1,5 +1,7 @@
 //! Receipt values associated with exact, stable source occurrences.
 
+pub mod dispositions;
+
 use crate::model::{Id, InputSpec, NativeSnapshotRef, ObjectRef, OperationId, TablePin};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
