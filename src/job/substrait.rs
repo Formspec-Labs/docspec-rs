@@ -13,7 +13,8 @@ use datafusion_substrait::{
     extensions::Extensions,
     logical_plan::{
         consumer::{
-            SubstraitConsumer, from_read_rel, from_substrait_plan_with_consumer, from_substrait_rel,
+            SubstraitConsumer, from_aggregate_rel, from_read_rel,
+            from_substrait_plan_with_consumer, from_substrait_rel, from_substrait_type,
         },
         producer::to_substrait_plan,
     },
@@ -186,6 +187,61 @@ fn has_enhancement(common: Option<&RelCommon>) -> bool {
     common.is_some_and(|common| common.advanced_extension.is_some())
 }
 
+fn substrait_type_nullability(
+    dt: &substrait::proto::Type,
+) -> datafusion::common::Result<Option<bool>> {
+    let Some(kind) = dt.kind.as_ref() else {
+        return Ok(None);
+    };
+    #[expect(
+        deprecated,
+        reason = "inspect deprecated Substrait type variants consistently with datafusion-substrait"
+    )]
+    let raw = match kind {
+        substrait::proto::r#type::Kind::Bool(v) => v.nullability,
+        substrait::proto::r#type::Kind::I8(v) => v.nullability,
+        substrait::proto::r#type::Kind::I16(v) => v.nullability,
+        substrait::proto::r#type::Kind::I32(v) => v.nullability,
+        substrait::proto::r#type::Kind::I64(v) => v.nullability,
+        substrait::proto::r#type::Kind::Fp32(v) => v.nullability,
+        substrait::proto::r#type::Kind::Fp64(v) => v.nullability,
+        substrait::proto::r#type::Kind::Timestamp(v) => v.nullability,
+        substrait::proto::r#type::Kind::Date(v) => v.nullability,
+        substrait::proto::r#type::Kind::Time(v) => v.nullability,
+        substrait::proto::r#type::Kind::TimestampTz(v) => v.nullability,
+        substrait::proto::r#type::Kind::IntervalYear(v) => v.nullability,
+        substrait::proto::r#type::Kind::IntervalDay(v) => v.nullability,
+        substrait::proto::r#type::Kind::IntervalCompound(v) => v.nullability,
+        substrait::proto::r#type::Kind::Uuid(v) => v.nullability,
+        substrait::proto::r#type::Kind::String(v) => v.nullability,
+        substrait::proto::r#type::Kind::Binary(v) => v.nullability,
+        substrait::proto::r#type::Kind::FixedChar(v) => v.nullability,
+        substrait::proto::r#type::Kind::Varchar(v) => v.nullability,
+        substrait::proto::r#type::Kind::FixedBinary(v) => v.nullability,
+        substrait::proto::r#type::Kind::Decimal(v) => v.nullability,
+        substrait::proto::r#type::Kind::PrecisionTime(v) => v.nullability,
+        substrait::proto::r#type::Kind::PrecisionTimestamp(v) => v.nullability,
+        substrait::proto::r#type::Kind::PrecisionTimestampTz(v) => v.nullability,
+        substrait::proto::r#type::Kind::Struct(v) => v.nullability,
+        substrait::proto::r#type::Kind::List(v) => v.nullability,
+        substrait::proto::r#type::Kind::Map(v) => v.nullability,
+        substrait::proto::r#type::Kind::Func(v) => v.nullability,
+        substrait::proto::r#type::Kind::UserDefined(v) => v.nullability,
+        substrait::proto::r#type::Kind::UserDefinedTypeReference(_) => {
+            substrait::proto::r#type::Nullability::Required as i32
+        }
+        substrait::proto::r#type::Kind::Alias(v) => v.nullability,
+    };
+    match substrait::proto::r#type::Nullability::try_from(raw) {
+        Ok(substrait::proto::r#type::Nullability::Required) => Ok(Some(false)),
+        Ok(substrait::proto::r#type::Nullability::Nullable) => Ok(Some(true)),
+        Ok(substrait::proto::r#type::Nullability::Unspecified) => Ok(None),
+        Err(_) => Err(DataFusionError::Plan(format!(
+            "unsupported Substrait aggregate output_type nullability {raw}"
+        ))),
+    }
+}
+
 #[expect(
     deprecated,
     reason = "refuse legacy arguments that the consumer can ignore"
@@ -196,7 +252,6 @@ fn supported_aggregate(relation: &AggregateRel) -> bool {
             measure.measure.as_ref().is_some_and(|function| {
                 function.phase == AggregationPhase::Unspecified as i32
                     && function.options.is_empty()
-                    && function.output_type.is_none()
                     && function.args.is_empty()
                     && matches!(
                         AggregationInvocation::try_from(function.invocation),
@@ -276,6 +331,54 @@ impl SubstraitConsumer for NamedInputs<'_> {
         from_substrait_rel(self, relation).await
     }
 
+    async fn consume_aggregate(
+        &self,
+        rel: &AggregateRel,
+    ) -> datafusion::common::Result<LogicalPlan> {
+        let plan = from_aggregate_rel(self, rel).await?;
+        let measure_count = rel.measures.len();
+        let fields = plan.schema().fields();
+        let Some(measure_end) = (if rel.groupings.len() > 1 {
+            fields.len().checked_sub(1)
+        } else {
+            Some(fields.len())
+        }) else {
+            return Err(DataFusionError::Plan(
+                "Substrait aggregate output schema shorter than declared measures".into(),
+            ));
+        };
+        let Some(measure_start) = measure_end.checked_sub(measure_count) else {
+            return Err(DataFusionError::Plan(
+                "Substrait aggregate output schema shorter than declared measures".into(),
+            ));
+        };
+        for (measure, output_field) in rel.measures.iter().zip(&fields[measure_start..measure_end])
+        {
+            let Some(declared) = measure
+                .measure
+                .as_ref()
+                .and_then(|f| f.output_type.as_ref())
+            else {
+                continue;
+            };
+            let declared_type = from_substrait_type(self, declared, &[], &mut 0)?;
+            if &declared_type != output_field.data_type() {
+                return Err(DataFusionError::Plan(
+                    "Substrait aggregate output_type does not match decoded aggregate field".into(),
+                ));
+            }
+            if let Some(declared_nullable) = substrait_type_nullability(declared)?
+                && declared_nullable != output_field.is_nullable()
+            {
+                return Err(DataFusionError::Plan(
+                    "Substrait aggregate output_type nullability does not match decoded aggregate field"
+                        .into(),
+                ));
+            }
+        }
+        Ok(plan)
+    }
+
     async fn consume_read(&self, read: &ReadRel) -> datafusion::common::Result<LogicalPlan> {
         // DataFusion only passes scan filters to the provider. A separate FilterRel
         // preserves required filtering even when the provider prunes approximately.
@@ -352,8 +455,8 @@ fn receipt(plan: &Plan, path: PathBuf, bytes: &[u8]) -> Result<SubstraitReceipt>
         version: serde_json::to_value(&plan.version)?,
         extension_declarations,
         extensions_sha256: sha256(&extension_bytes),
-        datafusion: "55.2.0".into(),
-        datafusion_substrait: "55.2.0".into(),
+        datafusion: "56.0.0".into(),
+        datafusion_substrait: "56.0.0".into(),
         substrait_rust: "0.63.0".into(),
         standard_validity: "unknown".into(),
     })
@@ -363,10 +466,54 @@ fn receipt(plan: &Plan, path: PathBuf, bytes: &[u8]) -> Result<SubstraitReceipt>
 mod tests {
     use super::*;
     use crate::budget::Limits;
+    use arrow::datatypes::{DataType, Field, Schema};
     use substrait::proto::{
-        JoinRel, PlanRel, RelRoot, extensions::SimpleExtensionDeclaration,
+        JoinRel, PlanRel, RelRoot,
+        extensions::SimpleExtensionDeclaration,
         extensions::simple_extension_declaration::ExtensionFunction,
+        r#type::{Kind, Nullability, String as SubstraitString},
     };
+
+    fn orders_schema() -> Schema {
+        Schema::new(vec![
+            Field::new("customer_id", DataType::Utf8, true),
+            Field::new("amount_cents", DataType::Int64, true),
+        ])
+    }
+
+    fn job_with_orders(root: &Path, label: &str) -> Job {
+        let job = Job::new(Limits::default(), root.join(label)).unwrap();
+        job.context
+            .register_table(
+                "orders",
+                Arc::new(super::super::plan::SchemaOnlyTable(Arc::new(
+                    orders_schema(),
+                ))),
+            )
+            .unwrap();
+        job
+    }
+
+    async fn save_orders_aggregate_plan(root: &Path) -> (PathBuf, SubstraitReceipt, Plan) {
+        let saver = job_with_orders(root, "save-scratch");
+        let frame = saver
+            .sql("SELECT customer_id, COALESCE(SUM(amount_cents), CAST(0 AS BIGINT)) AS total FROM orders GROUP BY customer_id")
+            .await
+            .unwrap();
+        let path = root.join("agg.substrait");
+        let readable_path = root.join("agg.json");
+        let receipt = saver
+            .save_substrait(
+                frame,
+                &PlanDestinations {
+                    path: path.clone(),
+                    readable_path,
+                },
+            )
+            .unwrap();
+        let plan = Plan::decode(std::fs::read(&path).unwrap().as_slice()).unwrap();
+        (path, receipt, plan)
+    }
 
     fn single_relation(relation: rel::RelType) -> Plan {
         Plan {
@@ -383,10 +530,8 @@ mod tests {
         }
     }
 
-    async fn decoded_error(plan: Plan) -> Error {
-        let root = tempfile::tempdir().unwrap();
-        let job = Job::new(Limits::default(), root.path().join("scratch")).unwrap();
-        let path = root.path().join("saved-plan.substrait");
+    async fn read_plan_error(job: &Job, root: &Path, label: &str, plan: Plan) -> Error {
+        let path = root.join(format!("{label}.substrait"));
         let bytes = plan.encode_to_vec();
         std::fs::write(&path, &bytes).unwrap();
         job.read_substrait(&SavedPlan {
@@ -395,6 +540,12 @@ mod tests {
         })
         .await
         .expect_err("the guarded consumer must refuse these saved bytes")
+    }
+
+    async fn decoded_error(plan: Plan) -> Error {
+        let root = tempfile::tempdir().unwrap();
+        let job = Job::new(Limits::default(), root.path().join("scratch")).unwrap();
+        read_plan_error(&job, root.path(), "saved-plan", plan).await
     }
 
     #[tokio::test]
@@ -432,5 +583,106 @@ mod tests {
             })
             .into();
         assert_eq!(decoded_error(plan).await.code(), "substrait_extensions");
+    }
+
+    #[tokio::test]
+    async fn aggregate_sql_round_trips_with_declared_output_type() {
+        let root = tempfile::tempdir().unwrap();
+        let (path, saved_receipt, _plan) = save_orders_aggregate_plan(root.path()).await;
+        assert_eq!(saved_receipt.datafusion, "56.0.0");
+        assert_eq!(saved_receipt.datafusion_substrait, "56.0.0");
+
+        let reader = job_with_orders(root.path(), "read-scratch");
+        let (frame, decoded_receipt, _memory) = reader
+            .read_substrait(&SavedPlan {
+                path,
+                sha256: saved_receipt.sha256,
+            })
+            .await
+            .unwrap();
+        assert_eq!(decoded_receipt.datafusion, "56.0.0");
+        assert_eq!(decoded_receipt.datafusion_substrait, "56.0.0");
+        let fields = frame.schema().fields();
+        assert_eq!(fields[0].name(), "customer_id");
+        assert_eq!(fields[0].data_type(), &DataType::Utf8);
+        assert_eq!(fields[1].name(), "total");
+        assert_eq!(fields[1].data_type(), &DataType::Int64);
+        assert!(!fields[1].is_nullable());
+    }
+
+    fn mutate_aggregate_measure_type(rel: &mut Rel, new_type: substrait::proto::Type) -> bool {
+        let Some(rel_type) = rel.rel_type.as_mut() else {
+            return false;
+        };
+        match rel_type {
+            rel::RelType::Aggregate(agg) => {
+                if let Some(func) = agg
+                    .measures
+                    .first_mut()
+                    .and_then(|measure| measure.measure.as_mut())
+                {
+                    func.output_type = Some(new_type);
+                    return true;
+                }
+                false
+            }
+            rel::RelType::Project(proj) => proj
+                .input
+                .as_mut()
+                .is_some_and(|input| mutate_aggregate_measure_type(input, new_type)),
+            rel::RelType::Filter(filter) => filter
+                .input
+                .as_mut()
+                .is_some_and(|input| mutate_aggregate_measure_type(input, new_type)),
+            rel::RelType::Sort(sort) => sort
+                .input
+                .as_mut()
+                .is_some_and(|input| mutate_aggregate_measure_type(input, new_type)),
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_aggregate_output_type_refuses() {
+        let root = tempfile::tempdir().unwrap();
+        let (_path, _receipt, mut wrong_type_plan) = save_orders_aggregate_plan(root.path()).await;
+        let mut wrong_nullability_plan = wrong_type_plan.clone();
+
+        let root_rel = match &mut wrong_type_plan.relations[0].rel_type {
+            Some(plan_rel::RelType::Root(r)) => r.input.as_mut().unwrap(),
+            _ => panic!("expected Root rel"),
+        };
+        assert!(mutate_aggregate_measure_type(
+            root_rel,
+            substrait::proto::Type {
+                kind: Some(Kind::String(SubstraitString {
+                    type_variation_reference: 0,
+                    nullability: Nullability::Nullable as i32,
+                })),
+            },
+        ));
+        let reader = job_with_orders(root.path(), "read-mutated");
+        let wrong_type_err =
+            read_plan_error(&reader, root.path(), "wrong-type", wrong_type_plan).await;
+        assert!(wrong_type_err.message().contains("output_type"));
+
+        let root_rel_null = match &mut wrong_nullability_plan.relations[0].rel_type {
+            Some(plan_rel::RelType::Root(r)) => r.input.as_mut().unwrap(),
+            _ => panic!("expected Root rel"),
+        };
+        assert!(mutate_aggregate_measure_type(
+            root_rel_null,
+            substrait::proto::Type {
+                kind: Some(substrait::proto::r#type::Kind::I64(
+                    substrait::proto::r#type::I64 {
+                        type_variation_reference: 0,
+                        nullability: Nullability::Required as i32,
+                    },
+                )),
+            },
+        ));
+        let wrong_null_err =
+            read_plan_error(&reader, root.path(), "wrong-null", wrong_nullability_plan).await;
+        assert!(wrong_null_err.message().contains("output_type"));
     }
 }
