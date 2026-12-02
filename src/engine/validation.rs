@@ -29,11 +29,11 @@ pub(in crate::engine) fn deserialize_stamped_release<'de, D: serde::Deserializer
     deserializer: D,
     stamp_field: &str,
 ) -> std::result::Result<(ReleasePin, Option<String>), D::Error> {
-    let value = serde_json::Value::deserialize(deserializer)?;
+    let mut value = serde_json::Value::deserialize(deserializer)?;
     let validator = serde_json::from_value(
         value
-            .get(stamp_field)
-            .cloned()
+            .as_object_mut()
+            .and_then(|map| map.remove(stamp_field))
             .unwrap_or(serde_json::Value::Null),
     )
     .map_err(serde::de::Error::custom)?;

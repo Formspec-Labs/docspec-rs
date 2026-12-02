@@ -123,4 +123,46 @@ async fn http_routes_refuse_unknown_fields_with_422() {
             "route {path} must reject unknown fields"
         );
     }
+
+    // Duplicate keys and excessive JSON nesting must fail closed at the HTTP boundary.
+    let dup_request = Request::post("/datasets/comments/operations/op-1/abandon")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"reason":"a","reason":"b"}"#))
+        .unwrap();
+    let dup_response = router.clone().oneshot(dup_request).await.unwrap();
+    assert_eq!(dup_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let dup_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(dup_response.into_body(), 1 << 20).await.unwrap())
+            .unwrap();
+    assert_eq!(dup_body["code"], "invalid_json");
+
+    let unknown_abandon = Request::post("/datasets/comments/operations/op-1/abandon")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"reason":"a","extra":1}"#))
+        .unwrap();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(unknown_abandon)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let deep_payload = format!(
+        r#"{{"reason":{}0{}}}"#,
+        "[".repeat(docspec::json_admission::MAX_JSON_DEPTH + 1),
+        "]".repeat(docspec::json_admission::MAX_JSON_DEPTH + 1)
+    );
+    let deep_request = Request::post("/datasets/comments/operations/op-1/abandon")
+        .header("content-type", "application/json")
+        .body(Body::from(deep_payload))
+        .unwrap();
+    let deep_response = router.oneshot(deep_request).await.unwrap();
+    assert_eq!(deep_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let deep_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(deep_response.into_body(), 1 << 20).await.unwrap())
+            .unwrap();
+    assert_eq!(deep_body["code"], "invalid_json");
 }

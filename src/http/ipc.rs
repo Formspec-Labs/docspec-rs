@@ -209,12 +209,13 @@ pub(super) async fn stage_run(
     body: Body,
 ) -> Result<StagedIpc<RunSpec>> {
     let spec_bytes = decode_spec_header(headers)?;
-    let ipc_spec: IpcRunSpec = serde_json::from_slice(&spec_bytes).map_err(|e| {
-        Error::refusal(
-            "invalid_spec",
-            format!("invalid RunSpec in X-Docspec-Spec header: {e}"),
-        )
-    })?;
+    let ipc_spec: IpcRunSpec =
+        crate::json_admission::parse_json_slice(&spec_bytes).map_err(|e| {
+            Error::refusal(
+                "invalid_spec",
+                format!("invalid RunSpec in X-Docspec-Spec header: {e}"),
+            )
+        })?;
     let expected_digest = resolve_expected_digest(headers, ipc_spec.expected_digest.as_deref())?;
     let (staged_path, parquet_digest) = stage_ipc_stream_to_parquet(
         &engine.scratch_dir(),
@@ -249,12 +250,13 @@ pub(super) async fn stage_update(
     body: Body,
 ) -> Result<StagedIpc<UpdateSpec>> {
     let spec_bytes = decode_spec_header(headers)?;
-    let ipc_spec: IpcUpdateSpec = serde_json::from_slice(&spec_bytes).map_err(|e| {
-        Error::refusal(
-            "invalid_spec",
-            format!("invalid UpdateSpec in X-Docspec-Spec header: {e}"),
-        )
-    })?;
+    let ipc_spec: IpcUpdateSpec =
+        crate::json_admission::parse_json_slice(&spec_bytes).map_err(|e| {
+            Error::refusal(
+                "invalid_spec",
+                format!("invalid UpdateSpec in X-Docspec-Spec header: {e}"),
+            )
+        })?;
     let expected_digest =
         resolve_expected_digest(headers, ipc_spec.replacements.digest.as_deref())?;
     let (staged_path, parquet_digest) = stage_ipc_stream_to_parquet(

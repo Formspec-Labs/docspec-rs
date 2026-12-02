@@ -13,6 +13,7 @@ pub mod evidence;
 pub mod export;
 pub mod http;
 pub mod job;
+pub mod json_admission;
 pub mod model;
 pub mod nquads;
 pub mod owner_worker;

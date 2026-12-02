@@ -76,6 +76,7 @@ impl ErrorKind {
             | "invalid_compaction"
             | "invalid_export"
             | "invalid_removal"
+            | "invalid_path"
             | "invalid_evidence" => Self::Unprocessable,
             _ => Self::Internal,
         }

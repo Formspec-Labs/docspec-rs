@@ -181,31 +181,22 @@ impl Objects {
                     Error::refusal("invalid_path", "witness path requires a parent directory")
                 })?;
                 std::fs::create_dir_all(parent)?;
-                match std::fs::symlink_metadata(target) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                            return Err(Error::refusal(
-                                "invalid_path",
-                                "witness target is a symlink or special file",
-                            ));
-                        }
-                        if !resuming {
-                            return Err(Error::refusal(
-                                "managed_job_identity",
-                                "witness target already exists",
-                            ));
-                        }
-                        let file = std::fs::File::open(target)?;
-                        crate::evidence::verify_reader_digests(
-                            file,
-                            expected.bytes,
-                            expected_sha256,
-                            (!expected.digest.is_empty()).then_some(expected.digest.as_str()),
-                        )?;
-                        return Ok(());
+                if let Some(file) =
+                    super::custody_fs::open_regular_file_nofollow_if_present(target)?
+                {
+                    if !resuming {
+                        return Err(Error::refusal(
+                            "managed_job_identity",
+                            "witness target already exists",
+                        ));
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
+                    crate::evidence::verify_reader_digests(
+                        file,
+                        expected.bytes,
+                        expected_sha256,
+                        (!expected.digest.is_empty()).then_some(expected.digest.as_str()),
+                    )?;
+                    return Ok(());
                 }
                 let mut temp = StagedTempFile::new_in(parent)?;
                 for chunk in bytes.chunks(crate::evidence::WITNESS_STREAM_CHUNK_BYTES) {
@@ -216,14 +207,7 @@ impl Objects {
                 match temp.persist_noclobber(target) {
                     Ok(()) => Ok(()),
                     Err(err) if resuming && err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let meta = std::fs::symlink_metadata(target)?;
-                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                            return Err(Error::refusal(
-                                "invalid_path",
-                                "witness target is a symlink or special file",
-                            ));
-                        }
-                        let file = std::fs::File::open(target)?;
+                        let file = super::custody_fs::open_regular_file_nofollow(target)?;
                         crate::evidence::verify_reader_digests(
                             file,
                             expected.bytes,
@@ -318,20 +302,13 @@ impl Objects {
         match self {
             Self::Local => {
                 let target = Path::new(&witness.reference.path);
-                let meta = std::fs::symlink_metadata(target)?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(Error::refusal(
-                        "invalid_path",
-                        "witness source is a symlink or special file",
-                    ));
-                }
-                if meta.len() != witness.reference.bytes {
+                let file = super::custody_fs::open_regular_file_nofollow(target)?;
+                if file.metadata()?.len() != witness.reference.bytes {
                     return Err(Error::refusal(
                         "managed_job_identity",
                         "retained whole-job artifact size differs from witness",
                     ));
                 }
-                let file = std::fs::File::open(target)?;
                 crate::evidence::stream_digests(
                     file,
                     Some(writer),
@@ -783,12 +760,15 @@ impl Objects {
         match self {
             Self::Local => {
                 use std::io::Read;
-                let mut file = match std::fs::File::open(&expected.path) {
-                    Ok(file) => file,
-                    Err(error) if allow_absence && error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(false);
+                let mut file = if allow_absence {
+                    match super::custody_fs::open_regular_file_nofollow_if_present(Path::new(
+                        &expected.path,
+                    ))? {
+                        Some(file) => file,
+                        None => return Ok(false),
                     }
-                    Err(error) => return Err(error.into()),
+                } else {
+                    super::custody_fs::open_regular_file_nofollow(Path::new(&expected.path))?
                 };
                 if file.metadata()?.len() != expected.bytes {
                     return Err(corrupt());
@@ -846,7 +826,10 @@ impl Objects {
     pub(super) fn pin_root(&self, location: &str) -> Result<PinRoot> {
         self.validate_path(location)?;
         match self {
-            Self::Local => Ok(PinRoot::Local(std::fs::canonicalize(location)?)),
+            Self::Local => Ok(PinRoot::Local {
+                named: PathBuf::from(location),
+                canonical: std::fs::canonicalize(location)?,
+            }),
             #[cfg(feature = "remote")]
             Self::Remote(_) => Ok(PinRoot::Remote(format!("{location}/"))),
         }
@@ -883,7 +866,10 @@ impl Objects {
 // Table containment is narrower than configured remote read scope. It applies
 // only to new references; inherited exact identities retain their original owner.
 pub(super) enum PinRoot {
-    Local(PathBuf),
+    Local {
+        named: PathBuf,
+        canonical: PathBuf,
+    },
     #[cfg(feature = "remote")]
     Remote(String),
 }
@@ -891,9 +877,16 @@ pub(super) enum PinRoot {
 impl PinRoot {
     pub(super) fn check_new_path(&self, path: &str) -> Result<()> {
         let contained = match self {
-            Self::Local(root) => {
-                std::fs::canonicalize(path)?.starts_with(root)
-                    && !std::fs::symlink_metadata(path)?.file_type().is_symlink()
+            Self::Local { named, canonical } => {
+                let candidate = Path::new(path);
+                let anchored = if candidate.starts_with(named) {
+                    super::custody_fs::verify_owned_regular_file(named, candidate).is_ok()
+                } else if candidate.starts_with(canonical) {
+                    super::custody_fs::verify_owned_regular_file(canonical, candidate).is_ok()
+                } else {
+                    false
+                };
+                anchored && std::fs::canonicalize(candidate)?.starts_with(canonical)
             }
             #[cfg(feature = "remote")]
             Self::Remote(prefix) => path

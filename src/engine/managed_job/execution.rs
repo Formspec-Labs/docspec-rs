@@ -132,7 +132,7 @@ impl Engine {
             }
         }
         let job_bytes = witness_bytes(&admitted.job, &budget)?;
-        let spec: JobSpec = serde_json::from_slice(&job_bytes.value)?;
+        let spec: JobSpec = crate::json_admission::parse_json_slice(&job_bytes.value)?;
         spec.validate()?;
         let mut inputs = Vec::new();
         let mut schemas = BTreeMap::new();
@@ -863,7 +863,8 @@ impl Engine {
         let (job_id, candidate, view_set_digest, outputs, reports, result, completion_manifest) =
             if let Some(completed) = completed {
                 let bytes = witness_bytes(&completed.manifest, &self.inner.lifecycle.budget)?;
-                let document: serde_json::Value = serde_json::from_slice(&bytes.value)?;
+                let document: serde_json::Value =
+                    crate::json_admission::parse_json_value_slice(&bytes.value)?;
                 input_custody = input_custody::completed_references(&document)?;
                 input_custody_memory = self.request_memory(&input_custody)?;
                 (
@@ -1013,7 +1014,7 @@ impl Engine {
     ) -> Result<Held<PartialResult>> {
         let budget = &self.inner.lifecycle.budget;
         let bytes = witness_bytes(&admitted.job, budget)?;
-        let spec: JobSpec = serde_json::from_slice(&bytes.value)?;
+        let spec: JobSpec = crate::json_admission::parse_json_slice(&bytes.value)?;
         let mut result = JobResult {
             job_id: spec.id.clone(),
             job_spec_sha256: admitted.job.sha256.clone(),
@@ -1281,17 +1282,10 @@ pub(super) fn read_retained(reference: &ObjectRef, budget: &Budget) -> Result<He
     let memory =
         budget.reserve(size.saturating_add(crate::evidence::WITNESS_STREAM_CHUNK_BYTES))?;
     let target = Path::new(&reference.path);
-    let meta = std::fs::symlink_metadata(target)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(Error::refusal(
-            "invalid_path",
-            "retained object path must be a regular non-symlink file",
-        ));
-    }
-    if meta.len() != reference.bytes {
+    let mut file = crate::storage::custody_fs::open_regular_file_nofollow(target)?;
+    if file.metadata()?.len() != reference.bytes {
         return Err(mismatch());
     }
-    let mut file = File::open(target)?;
     let mut bytes = Vec::with_capacity(size);
     let mut hasher = blake3::Hasher::new();
     let mut chunk = vec![0_u8; crate::evidence::WITNESS_STREAM_CHUNK_BYTES];

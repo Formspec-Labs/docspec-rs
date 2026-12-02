@@ -136,6 +136,45 @@ pub fn router(engine: Engine) -> Router {
 
 struct HttpError(Error);
 
+/// Strict JSON extractor enforcing duplicate-key and nesting-depth admission.
+pub(super) struct StrictJson<T>(pub(super) T);
+
+impl<S, T> FromRequest<S> for StrictJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let is_json = req
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| {
+                let trimmed = mime.trim();
+                trimmed.eq_ignore_ascii_case("application/json")
+                    || (trimmed.len() > 5
+                        && trimmed.to_ascii_lowercase().starts_with("application/")
+                        && trimmed.to_ascii_lowercase().ends_with("+json"))
+            });
+        if !is_json {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected request with `Content-Type: application/json`",
+            )
+                .into_response());
+        }
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let value = crate::json_admission::parse_json_slice(&bytes)
+            .map_err(|error| HttpError(error).into_response())?;
+        Ok(Self(value))
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ComparisonRequest {
@@ -153,7 +192,7 @@ fn source_group() -> String {
 
 async fn compare(
     State(engine): State<Engine>,
-    Json(request): Json<ComparisonRequest>,
+    StrictJson(request): StrictJson<ComparisonRequest>,
 ) -> Result<Json<Comparison>, HttpError> {
     let options = request.options.unwrap_or(ComparisonOptions {
         identity: ComparisonIdentity::Values,
@@ -168,7 +207,7 @@ async fn compare(
 
 async fn changes(
     State(engine): State<Engine>,
-    Json(request): Json<ComparisonRequest>,
+    StrictJson(request): StrictJson<ComparisonRequest>,
 ) -> Result<Response, HttpError> {
     let batches = engine
         .changes(
@@ -192,7 +231,7 @@ async fn changes(
 
 async fn inspect_changes(
     State(engine): State<Engine>,
-    Json(version): Json<VersionRef>,
+    StrictJson(version): StrictJson<VersionRef>,
 ) -> Result<Json<Option<CertifiedChanges>>, HttpError> {
     Ok(Json(engine.change_certificate(&version).await?))
 }
@@ -232,26 +271,26 @@ impl IntoResponse for HttpError {
 
 async fn seal_generation(
     State(engine): State<Engine>,
-    Json(seal): Json<GenerationSeal>,
+    StrictJson(seal): StrictJson<GenerationSeal>,
 ) -> Result<Json<GenerationSeal>, HttpError> {
     Ok(Json(engine.seal_generation(&seal).await?))
 }
 
 async fn capture_inputs(
     State(engine): State<Engine>,
-    Json(inputs): Json<std::collections::BTreeMap<Id, VersionRef>>,
+    StrictJson(inputs): StrictJson<std::collections::BTreeMap<Id, VersionRef>>,
 ) -> Result<Json<InputCoverage>, HttpError> {
     Ok(Json(engine.capture_inputs(&inputs).await?))
 }
 async fn correct_dependencies(
     State(engine): State<Engine>,
-    Json(correction): Json<DependencyCorrection>,
+    StrictJson(correction): StrictJson<DependencyCorrection>,
 ) -> Result<Json<CorrectionDecision>, HttpError> {
     Ok(Json(engine.correct_dependencies(&correction).await?))
 }
 async fn plan(
     State(engine): State<Engine>,
-    Json(spec): Json<RunSpec>,
+    StrictJson(spec): StrictJson<RunSpec>,
 ) -> Result<Json<crate::engine::RunPlan>, HttpError> {
     Ok(Json(engine.plan(&spec).await?))
 }
@@ -267,9 +306,7 @@ async fn run(State(engine): State<Engine>, request: Request) -> Result<Json<Rele
         }
         return result.map(Json).map_err(|e| HttpError(e).into_response());
     }
-    let Json(spec) = Json::<RunSpec>::from_request(request, &engine)
-        .await
-        .map_err(IntoResponse::into_response)?;
+    let StrictJson(spec) = StrictJson::<RunSpec>::from_request(request, &engine).await?;
     engine
         .run(&spec)
         .await
@@ -279,7 +316,7 @@ async fn run(State(engine): State<Engine>, request: Request) -> Result<Json<Rele
 
 async fn export(
     State(engine): State<Engine>,
-    Json(spec): Json<ExportSpec>,
+    StrictJson(spec): StrictJson<ExportSpec>,
 ) -> Result<Json<ExportPin>, HttpError> {
     Ok(Json(engine.export(&spec).await?))
 }
@@ -308,7 +345,7 @@ async fn export_pin(
 
 async fn compact(
     State(engine): State<Engine>,
-    Json(spec): Json<CompactionSpec>,
+    StrictJson(spec): StrictJson<CompactionSpec>,
 ) -> Result<Json<CompactionResult>, HttpError> {
     Ok(Json(engine.compact(&spec).await?))
 }
@@ -329,7 +366,7 @@ struct RestorePointRequest {
 
 async fn create_restore_point(
     State(engine): State<Engine>,
-    Json(request): Json<RestorePointRequest>,
+    StrictJson(request): StrictJson<RestorePointRequest>,
 ) -> Result<Json<RestorePointRef>, HttpError> {
     Ok(Json(
         engine
@@ -339,7 +376,7 @@ async fn create_restore_point(
 }
 async fn plan_update(
     State(engine): State<Engine>,
-    Json(spec): Json<UpdateSpec>,
+    StrictJson(spec): StrictJson<UpdateSpec>,
 ) -> Result<Json<crate::engine::RunPlan>, HttpError> {
     Ok(Json(engine.plan_update(&spec).await?))
 }
@@ -358,9 +395,7 @@ async fn update(
         }
         return result.map(Json).map_err(|e| HttpError(e).into_response());
     }
-    let Json(spec) = Json::<UpdateSpec>::from_request(request, &engine)
-        .await
-        .map_err(IntoResponse::into_response)?;
+    let StrictJson(spec) = StrictJson::<UpdateSpec>::from_request(request, &engine).await?;
     engine
         .update(&spec)
         .await
@@ -369,25 +404,25 @@ async fn update(
 }
 async fn plan_evidence(
     State(engine): State<Engine>,
-    Json(spec): Json<EvidenceSpec>,
+    StrictJson(spec): StrictJson<EvidenceSpec>,
 ) -> Result<Json<crate::engine::RunPlan>, HttpError> {
     Ok(Json(engine.plan_evidence(&spec).await?))
 }
 async fn update_evidence(
     State(engine): State<Engine>,
-    Json(spec): Json<EvidenceSpec>,
+    StrictJson(spec): StrictJson<EvidenceSpec>,
 ) -> Result<Json<ReleasePin>, HttpError> {
     Ok(Json(engine.update_evidence(&spec).await?))
 }
 async fn plan_schema(
     State(engine): State<Engine>,
-    Json(spec): Json<SchemaSpec>,
+    StrictJson(spec): StrictJson<SchemaSpec>,
 ) -> Result<Json<crate::engine::RunPlan>, HttpError> {
     Ok(Json(engine.plan_schema(&spec).await?))
 }
 async fn evolve_schema(
     State(engine): State<Engine>,
-    Json(spec): Json<SchemaSpec>,
+    StrictJson(spec): StrictJson<SchemaSpec>,
 ) -> Result<Json<ReleasePin>, HttpError> {
     Ok(Json(engine.evolve_schema(&spec).await?))
 }
@@ -401,6 +436,7 @@ async fn inspect(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AbandonRequest {
     reason: String,
 }
@@ -414,7 +450,7 @@ struct FenceRequest {
 async fn fence_operations(
     State(engine): State<Engine>,
     Path(dataset): Path<String>,
-    Json(request): Json<FenceRequest>,
+    StrictJson(request): StrictJson<FenceRequest>,
 ) -> Result<Json<u64>, HttpError> {
     Ok(Json(
         engine
@@ -426,7 +462,7 @@ async fn fence_operations(
 async fn abandon(
     State(engine): State<Engine>,
     Path((dataset, operation)): Path<(String, String)>,
-    Json(request): Json<AbandonRequest>,
+    StrictJson(request): StrictJson<AbandonRequest>,
 ) -> Result<Json<Abandonment>, HttpError> {
     Ok(Json(
         engine
@@ -453,46 +489,47 @@ async fn release(
 
 async fn plan_backfill(
     State(engine): State<Engine>,
-    Json(spec): Json<BackfillSpec>,
+    StrictJson(spec): StrictJson<BackfillSpec>,
 ) -> Result<Json<crate::engine::BackfillPlan>, HttpError> {
     Ok(Json(engine.plan_backfill(&spec).await?))
 }
 async fn backfill(
     State(engine): State<Engine>,
-    Json(spec): Json<BackfillSpec>,
+    StrictJson(spec): StrictJson<BackfillSpec>,
 ) -> Result<Json<ReleasePin>, HttpError> {
     Ok(Json(engine.backfill(&spec).await?))
 }
 
 async fn plan_continuous_backfill(
     State(engine): State<Engine>,
-    Json(spec): Json<ContinuousBackfillSpec>,
+    StrictJson(spec): StrictJson<ContinuousBackfillSpec>,
 ) -> Result<Json<ContinuousBackfillPlan>, HttpError> {
     Ok(Json(engine.plan_continuous_backfill(&spec).await?))
 }
 
 async fn continuous_backfill(
     State(engine): State<Engine>,
-    Json(spec): Json<ContinuousBackfillSpec>,
+    StrictJson(spec): StrictJson<ContinuousBackfillSpec>,
 ) -> Result<Json<ReleasePin>, HttpError> {
     Ok(Json(engine.continuous_backfill(&spec).await?))
 }
 
 async fn plan_refresh(
     State(engine): State<Engine>,
-    Json(spec): Json<RefreshSpec>,
+    StrictJson(spec): StrictJson<RefreshSpec>,
 ) -> Result<Json<crate::engine::RunPlan>, HttpError> {
     Ok(Json(engine.plan_refresh(&spec).await?))
 }
 
 async fn refresh(
     State(engine): State<Engine>,
-    Json(spec): Json<RefreshSpec>,
+    StrictJson(spec): StrictJson<RefreshSpec>,
 ) -> Result<Json<ReleasePin>, HttpError> {
     Ok(Json(engine.refresh(&spec).await?))
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SuccessionRequest {
     prior: VersionRef,
     target: VersionRef,
@@ -500,7 +537,7 @@ struct SuccessionRequest {
 
 async fn succession(
     State(engine): State<Engine>,
-    Json(request): Json<SuccessionRequest>,
+    StrictJson(request): StrictJson<SuccessionRequest>,
 ) -> Result<Json<SuccessionProof>, HttpError> {
     Ok(Json(
         engine
@@ -538,6 +575,7 @@ async fn read_export(
 }
 
 #[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct GroupReadQuery {
     #[serde(default)]
     columns: Option<String>,
@@ -560,7 +598,7 @@ async fn read_group(
 async fn read_keys(
     State(engine): State<Engine>,
     Path((dataset, version)): Path<(String, String)>,
-    Json(spec): Json<crate::model::KeyReadSpec>,
+    StrictJson(spec): StrictJson<crate::model::KeyReadSpec>,
 ) -> Result<Response, HttpError> {
     read(engine, dataset, version, ReadKind::Keys(spec)).await
 }
@@ -662,7 +700,7 @@ struct RemoteRestoreRequest {
 #[cfg(feature = "remote")]
 async fn restore_remote(
     State(engine): State<Engine>,
-    Json(request): Json<RemoteRestoreRequest>,
+    StrictJson(request): StrictJson<RemoteRestoreRequest>,
 ) -> Result<Json<crate::restore::remote::RestoredRemoteCatalog>, HttpError> {
     let target = crate::storage::remote::remote_storage(
         &request.target_owned_prefix,

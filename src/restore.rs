@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::Read,
     path::{Component, Path, PathBuf},
 };
 
@@ -153,9 +152,27 @@ pub(crate) fn read_point(
         ));
     }
     let path = Path::new(&reference.manifest.path);
-    regular_owned_file(root, path)?;
-    storage::verify_object(&reference.manifest)?;
-    let point: RestorePoint = read_json(path, limit)?;
+    let bytes = storage::custody_fs::read_owned_regular_file_bounded(root, path, limit).map_err(
+        |error| {
+            if error.code() == "invalid_path" {
+                invalid("restore object is not a regular owned file")
+            } else {
+                error
+            }
+        },
+    )?;
+    if bytes.len() as u64 != reference.manifest.bytes
+        || blake3::hash(&bytes).to_hex().as_str() != reference.manifest.digest
+    {
+        return Err(Error::refusal(
+            "corrupt_object",
+            format!(
+                "object identity differs for owner {}",
+                reference.manifest.owner
+            ),
+        ));
+    }
+    let point: RestorePoint = crate::json_admission::parse_json_slice(&bytes)?;
     validate_point(root, reference, &point)?;
     Ok(point)
 }
@@ -297,27 +314,15 @@ pub(crate) fn backup_path(root: &Path, object: &ObjectRef) -> Result<()> {
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, limit: usize) -> Result<T> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(invalid("restore metadata must be a regular file"));
-    }
-    if metadata.len() > limit as u64 {
-        return Err(Error::refusal(
-            "metadata_capacity",
-            "restore metadata exceeds its allowance",
-        ));
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(limit.saturating_add(1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(Error::refusal(
-            "metadata_capacity",
-            "restore metadata exceeds its allowance",
-        ));
-    }
-    Ok(serde_json::from_slice(&bytes)?)
+    let bytes =
+        storage::custody_fs::read_regular_file_nofollow_bounded(path, limit).map_err(|error| {
+            if error.code() == "invalid_path" {
+                invalid("restore metadata must be a regular file")
+            } else {
+                error
+            }
+        })?;
+    crate::json_admission::parse_json_slice(&bytes)
 }
 
 pub(crate) fn atomic_json(
@@ -346,29 +351,23 @@ pub(crate) fn atomic_json(
 }
 
 pub(crate) fn regular_owned_file(root: &Path, path: &Path) -> Result<()> {
-    lexical_owned_path(root, path)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid("restore object has no parent"))?;
-    plain_directory(root, parent)?;
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(invalid("restore object is not a regular owned file"));
-    }
-    Ok(())
+    storage::custody_fs::verify_owned_regular_file(root, path).map_err(|error| {
+        if error.code() == "invalid_path" {
+            invalid("restore object is not a regular owned file")
+        } else {
+            error
+        }
+    })
 }
 
 pub(crate) fn plain_directory(root: &Path, path: &Path) -> Result<()> {
-    let relative = lexical_owned_path(root, path)?;
-    let mut current = root.to_owned();
-    for part in relative.components() {
-        current.push(part);
-        let metadata = fs::symlink_metadata(&current)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(invalid("restore path traverses a symlink or non-directory"));
+    storage::custody_fs::verify_owned_directory(root, path).map_err(|error| {
+        if error.code() == "invalid_path" {
+            invalid("restore path traverses a symlink or non-directory")
+        } else {
+            error
         }
-    }
-    Ok(())
+    })
 }
 
 fn lexical_owned_path<'a>(root: &Path, path: &'a Path) -> Result<&'a Path> {
@@ -387,4 +386,37 @@ fn lexical_owned_path<'a>(root: &Path, path: &'a Path) -> Result<&'a Path> {
         return Err(invalid("restore object path is not canonical"));
     }
     Ok(relative)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_json_refuses_duplicate_keys_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let dup = dir.path().join("dup.json");
+        fs::write(&dup, br#"{"format":1,"format":1}"#).unwrap();
+        let err = read_json::<serde_json::Value>(&dup, 1024).unwrap_err();
+        assert_eq!(err.code(), "invalid_json");
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real.json");
+            fs::write(&target, br#"{"ok":true}"#).unwrap();
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = read_json::<serde_json::Value>(&link, 1024).unwrap_err();
+            assert_eq!(err.code(), "invalid_restore_point");
+
+            let sub = dir.path().join("real-dir");
+            fs::create_dir(&sub).unwrap();
+            let leaf = sub.join("point.json");
+            fs::write(&leaf, br#"{"ok":true}"#).unwrap();
+            let dir_link = dir.path().join("dir-link");
+            std::os::unix::fs::symlink(&sub, &dir_link).unwrap();
+            let err = regular_owned_file(dir.path(), &dir_link.join("point.json")).unwrap_err();
+            assert_eq!(err.code(), "invalid_restore_point");
+        }
+    }
 }

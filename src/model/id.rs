@@ -54,6 +54,7 @@ pub type OperationId = Id;
 
 /// An explicit decision to stop an operation while retaining its completed work.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Abandonment {
     pub dataset: Id,
     pub operation: OperationId,
@@ -64,6 +65,8 @@ pub struct Abandonment {
 }
 
 /// An immutable object bound to its protection owner and exact bytes.
+// Intentionally accepts flattened `ValidationCompletion` records that also carry
+// `validator`, `origins`, and `dependencies` alongside the base object fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectRef {
     pub owner: Id,
@@ -73,6 +76,8 @@ pub struct ObjectRef {
 }
 
 /// An independently readable, exact native snapshot.
+// Intentionally accepts flattened `PreparedCompletion` records that also carry
+// `origins` and `dependencies` alongside the base table-pin fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TablePin {
     pub table: String,
@@ -123,6 +128,7 @@ pub struct CompactionResult {
 }
 
 /// Exact native interpretation without copying the table's physical object inventory.
+// Intentionally accepts TablePin records that also carry `table`, `objects`, and `rows`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeSnapshotRef {
     pub metadata: ObjectRef,
@@ -142,6 +148,7 @@ impl From<&TablePin> for NativeSnapshotRef {
 
 /// A complete data, schema, evidence, and input-coverage selection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DatasetPin {
     pub format: u32,
     pub dataset: Id,
@@ -172,6 +179,8 @@ pub struct DatasetPin {
 }
 
 /// An immutable consumer release selected through the lifecycle table.
+// Intentionally accepts stamped readback records (`validator` / `scalar_validator`)
+// alongside the strict `DatasetPin` and `ObjectRef` sub-structures.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleasePin {
     pub id: Id,
@@ -205,6 +214,7 @@ pub enum VerificationLevel {
 
 /// Reports the scope of completed checks; routine counts come from metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerificationReport {
     pub level: VerificationLevel,
     pub tables_checked: usize,
@@ -219,6 +229,7 @@ pub struct VerificationReport {
 
 /// Exact identity of one accepted release, without embedding its payload inventory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VersionRef {
     pub dataset: Id,
     pub version: Id,
@@ -260,6 +271,7 @@ pub struct InputCoverage {
 
 /// Accepted predecessor, committed atomically with the selected result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Succession {
     pub selected: VersionRef,
     pub predecessor: Option<VersionRef>,
@@ -270,6 +282,7 @@ pub struct Succession {
 
 /// Evidence that target coverage follows prior coverage on the observed selected chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SuccessionProof {
     pub prior: VersionRef,
     pub target: VersionRef,
@@ -283,6 +296,7 @@ pub struct SuccessionProof {
 
 /// An expensive completed phase retained independently of its parent operation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhaseResult {
     pub operation: OperationId,
     pub phase: String,
@@ -302,6 +316,7 @@ pub struct PhaseResult {
 
 /// Small immutable references needed to recover or reuse a completed phase.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhaseDependencies {
     /// Equivalent related-input sources actually consumed by this completion.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -318,6 +333,7 @@ pub struct PhaseDependencies {
 
 /// Mutable eligibility and coverage facts checked by the same lifecycle commit.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Authority {
     pub definition: String,
     pub eligibility: u64,
@@ -340,6 +356,7 @@ pub struct Authority {
 
 /// Objects protected by an owner before a consumer can promise their availability.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Protection {
     pub id: Id,
     pub consumer: Id,

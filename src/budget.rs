@@ -37,7 +37,7 @@ pub(crate) use view_compaction::without as without_retained_compaction;
 
 /// Declared limits for one workspace execution host.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub compute_threads: usize,
     pub memory_bytes: usize,

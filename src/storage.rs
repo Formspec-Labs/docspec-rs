@@ -3,6 +3,7 @@
 
 mod batch;
 pub(crate) mod custody;
+pub mod custody_fs;
 pub(crate) use batch::{
     arrow_schema_to_schema_auto_assign_ids, coerce_batch, coerce_data_type, compact_batch_slice,
     compact_retained, effective_batch_bytes, has_list_of_struct, has_splittable_skewed_column,
@@ -403,7 +404,18 @@ fn check_object_available(object: &ObjectRef) -> Result<()> {
     if object_io::is_remote_uri(&object.path) {
         return Err(object_io::unregistered_remote_uri());
     }
-    let metadata = std::fs::metadata(&object.path).map_err(|_| {
+    let file =
+        custody_fs::open_regular_file_nofollow(Path::new(&object.path)).map_err(|error| {
+            if error.code() == "invalid_path" {
+                error
+            } else {
+                Error::refusal(
+                    "unavailable_phase",
+                    "retained completion references an unavailable object",
+                )
+            }
+        })?;
+    let metadata = file.metadata().map_err(|_| {
         Error::refusal(
             "unavailable_phase",
             "retained completion references an unavailable object",
@@ -1123,7 +1135,8 @@ pub fn verify_object(object: &ObjectRef) -> Result<()> {
     if object_io::is_remote_uri(&object.path) {
         return Err(object_io::unregistered_remote_uri());
     }
-    let (digest, bytes) = digest(Path::new(&object.path))?;
+    let file = custody_fs::open_regular_file_nofollow(Path::new(&object.path))?;
+    let (digest, bytes) = digest_reader(file)?;
     if digest != object.digest || bytes != object.bytes {
         return Err(Error::refusal(
             "corrupt_object",

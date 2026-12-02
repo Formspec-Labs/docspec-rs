@@ -13,7 +13,7 @@ pub(super) struct RemovalRequest {
 
 pub(super) async fn plan_removal(
     State(engine): State<Engine>,
-    Json(request): Json<RemovalRequest>,
+    StrictJson(request): StrictJson<RemovalRequest>,
 ) -> Result<Json<RemovalPlan>, HttpError> {
     Ok(Json(
         engine
@@ -29,7 +29,7 @@ pub(super) async fn plan_removal(
 
 pub(super) async fn inspect_retention(
     State(engine): State<Engine>,
-    Json(objects): Json<Vec<ObjectRef>>,
+    StrictJson(objects): StrictJson<Vec<ObjectRef>>,
 ) -> Result<Json<RetentionInspection>, HttpError> {
     Ok(Json(engine.inspect_retention(&objects).await?))
 }

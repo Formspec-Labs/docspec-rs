@@ -25,6 +25,7 @@ const IO_BUF_BYTES: usize = 64 * 1024;
 
 /// Digest identity of the source Parquet file consumed by [`export_nquads`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportNquadsInput {
     pub path: PathBuf,
     pub sha256: String,
@@ -32,6 +33,7 @@ pub struct ExportNquadsInput {
 
 /// Digest and quad-count summary of the written `.nq` output file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportNquadsOutput {
     pub path: PathBuf,
     pub sha256: String,
@@ -41,6 +43,7 @@ pub struct ExportNquadsOutput {
 
 /// Machine-readable receipt returned by `docspec export-nquads`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportNquadsResult {
     pub status: String,
     pub input: ExportNquadsInput,

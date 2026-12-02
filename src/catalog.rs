@@ -27,6 +27,7 @@ use std::{
 
 /// Summary of a durable lifecycle baseline compaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LifecycleCompactionResult {
     /// Active native lifecycle snapshots before compaction.
     pub revisions_before: usize,

@@ -23,7 +23,7 @@ use futures::TryStreamExt;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::{
     fs::{File, OpenOptions},
-    io::{BufReader, BufWriter, Write},
+    io::{BufWriter, Write},
     net::SocketAddr,
     path::PathBuf,
 };
@@ -789,7 +789,7 @@ async fn execute_engine_command(
                 dataset: Id,
                 operation: Id,
             }
-            let identity: Identity = serde_json::from_slice(&bytes)?;
+            let identity: Identity = docspec::json_admission::parse_json_slice(&bytes)?;
             match engine.managed_job_bytes(bytes).await {
                 Ok(result) => print_json(&result)?,
                 Err(error) => {
@@ -1409,12 +1409,19 @@ async fn write_stream(
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: PathBuf) -> anyhow::Result<T> {
+    use std::io::Read as _;
+    const MAX_CLI_JSON_BYTES: u64 = 32 << 20;
     let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    anyhow::ensure!(size <= MAX_CLI_JSON_BYTES, "metadata input exceeds 32 MiB");
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_CLI_JSON_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     anyhow::ensure!(
-        file.metadata()?.len() <= 32 << 20,
+        bytes.len() as u64 <= MAX_CLI_JSON_BYTES,
         "metadata input exceeds 32 MiB"
     );
-    Ok(serde_json::from_reader(BufReader::new(file))?)
+    Ok(docspec::json_admission::parse_json_slice(&bytes)?)
 }
 
 fn read_json_with_sha256<T: serde::de::DeserializeOwned>(
@@ -1429,7 +1436,7 @@ fn read_json_with_sha256<T: serde::de::DeserializeOwned>(
     file.take(size.saturating_add(1)).read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() as u64 == size, "metadata input size changed");
     let digest = format!("{:x}", Sha256::digest(&bytes));
-    let parsed = serde_json::from_slice(&bytes)?;
+    let parsed = docspec::json_admission::parse_json_slice(&bytes)?;
     Ok((parsed, digest))
 }
 

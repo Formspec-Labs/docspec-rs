@@ -23,6 +23,7 @@ impl<'de, T: DeserializeOwned + Serialize> Deserialize<'de> for Strict<T> {
 }
 
 pub(super) fn decode<T: DeserializeOwned + Serialize>(json: &str) -> Result<T> {
+    crate::json_admission::validate_json_str(json)?;
     Ok(serde_json::from_str::<Strict<T>>(json)?.0)
 }
 

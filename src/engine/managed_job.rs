@@ -1307,14 +1307,7 @@ pub(crate) fn verify_witness_local(witness: &JobArtifactWitness, budget: &Budget
     }
     let _memory = budget.reserve(crate::evidence::WITNESS_STREAM_CHUNK_BYTES.saturating_mul(4))?;
     let target = Path::new(&witness.reference.path);
-    let meta = std::fs::symlink_metadata(target)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(Error::refusal(
-            "invalid_path",
-            "retained witness path must be a regular non-symlink file",
-        ));
-    }
-    let file = File::open(target)?;
+    let file = crate::storage::custody_fs::open_regular_file_nofollow(target)?;
     crate::evidence::verify_reader_digests(
         file,
         witness.reference.bytes,

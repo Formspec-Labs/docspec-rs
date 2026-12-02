@@ -163,6 +163,7 @@ struct ObservedArtifact {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct AcceptedQualification {
     identity: String,
     evidence: ExternalEvidence,
@@ -927,12 +928,12 @@ impl Engine {
         let (rules, _rules_memory) = read_artifact(&evidence.rules, &lifecycle.budget)?;
         let (report, _report_memory) = read_artifact(&evidence.native_report, &lifecycle.budget)?;
         let (read, _read_memory) = read_artifact(&evidence.native_read, &lifecycle.budget)?;
-        let evaluated: EvaluatedQuality = serde_json::from_slice(&report)?;
+        let evaluated: EvaluatedQuality = crate::json_admission::parse_json_slice(&report)?;
         let (evaluator_report, _evaluator_memory) =
             read_artifact(&evaluated.native_report, &lifecycle.budget)?;
-        let native_read: NativeReadReceipt = serde_json::from_slice(&read)?;
-        let native_report = serde_json::from_slice(&report)?;
-        let evaluator_report = serde_json::from_slice(&evaluator_report)?;
+        let native_read: NativeReadReceipt = crate::json_admission::parse_json_slice(&read)?;
+        let native_report = crate::json_admission::parse_json_value_slice(&report)?;
+        let evaluator_report = crate::json_admission::parse_json_value_slice(&evaluator_report)?;
         let lock = self.lock(dataset).await;
         let _guard = lock.lock().await;
         let view = self.existing_lifecycle_view(dataset).await?;
@@ -1030,7 +1031,7 @@ impl Engine {
         }
         validate_dcc(
             &evaluated,
-            &serde_json::from_slice(&rules)?,
+            &crate::json_admission::parse_json_slice(&rules)?,
             DccReport::deserialize(&evaluator_report)?,
             &native_read,
         )?;

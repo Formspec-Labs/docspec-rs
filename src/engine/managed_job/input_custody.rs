@@ -168,7 +168,7 @@ impl Engine {
             self.check_operation_available(view, &reference.operation)
                 .await?;
             let job_bytes = witness_bytes(&original.job, budget)?;
-            let original_spec: JobSpec = serde_json::from_slice(&job_bytes.value)?;
+            let original_spec: JobSpec = crate::json_admission::parse_json_slice(&job_bytes.value)?;
             let (ordinal, original_input) = original_spec
                 .inputs
                 .iter()
@@ -395,7 +395,7 @@ impl Engine {
     ) -> Result<Held<Vec<JobInputCustodyRef>>> {
         let budget = &self.inner.lifecycle.budget;
         let bytes = witness_bytes(&admitted.job, budget)?;
-        let spec: JobSpec = serde_json::from_slice(&bytes.value)?;
+        let spec: JobSpec = crate::json_admission::parse_json_slice(&bytes.value)?;
         let mut result = Vec::new();
         let mut memory = budget.reserve(0)?;
         for (index, input) in spec

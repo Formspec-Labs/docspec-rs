@@ -13,7 +13,7 @@ use crate::{
     model::Id,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs::File, io::Read, path::Path};
+use std::{io::Read, path::Path};
 
 /// Format tag identifying the unified SHA-256-only managed release manifest JSON.
 pub const MANAGED_MANIFEST_FORMAT: &str = "docspec-manifest-sha256-v1";
@@ -103,6 +103,31 @@ impl ManagedManifest {
             sha256,
             entries,
         })
+    }
+
+    /// Parses and verifies a [`ManagedManifest`] from strict UTF-8 JSON text.
+    ///
+    /// Refuses duplicate keys, nesting above [`crate::json_admission::MAX_JSON_DEPTH`],
+    /// unknown fields, unsorted entries, and tampered self-digests.
+    ///
+    /// # Errors
+    /// Returns `invalid_json` on JSON admission failures or `invalid_managed_manifest`
+    /// if semantic verification fails.
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let manifest: Self = crate::json_admission::parse_json_str(raw)?;
+        manifest.verify()?;
+        Ok(manifest)
+    }
+
+    /// Parses and verifies a [`ManagedManifest`] from strict UTF-8 JSON bytes.
+    ///
+    /// # Errors
+    /// Returns `invalid_json` on UTF-8 or JSON admission failures or
+    /// `invalid_managed_manifest` if semantic verification fails.
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self> {
+        let manifest: Self = crate::json_admission::parse_json_slice(bytes)?;
+        manifest.verify()?;
+        Ok(manifest)
     }
 
     /// Verifies format version, entry SHA-256 syntax, deterministic order, and self-digest.
@@ -272,7 +297,7 @@ pub(in crate::engine) fn read_sha256_artifact(
     mismatch: fn() -> Error,
     capacity: fn() -> Error,
 ) -> Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)> {
-    let file = File::open(path)?;
+    let file = crate::storage::custody_fs::open_regular_file_nofollow(path)?;
     let size = file.metadata()?.len();
     if expected_size.is_some_and(|expected| size != expected) {
         return Err(mismatch());
@@ -299,21 +324,16 @@ fn read_verified_candidate_manifest(
         ));
     }
     let path = Path::new(&manifest.path);
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(invalid_manifest(
-            "candidate manifest path must be a regular non-symlink file",
-        ));
-    }
-    if meta.len() != manifest.bytes {
-        return Err(invalid_manifest(
-            "candidate manifest size differs from receipt identity",
-        ));
-    }
-    let file = File::open(path)?;
+    let file = crate::storage::custody_fs::open_regular_file_nofollow(path).map_err(|error| {
+        if error.code() == "invalid_path" {
+            invalid_manifest("candidate manifest path must be a regular non-symlink file")
+        } else {
+            error
+        }
+    })?;
     if file.metadata()?.len() != manifest.bytes {
         return Err(invalid_manifest(
-            "candidate manifest size changed during read",
+            "candidate manifest size differs from receipt identity",
         ));
     }
     let capacity = usize::try_from(manifest.bytes)
@@ -408,9 +428,33 @@ mod tests {
         assert!(!serialized.contains("blake3"));
         assert!(!serialized.contains("bytes_base64"));
 
-        let decoded: ManagedManifest = serde_json::from_str(&serialized).unwrap();
+        let decoded = ManagedManifest::from_json_str(&serialized).unwrap();
         assert_eq!(decoded, first);
         decoded.verify().unwrap();
+
+        let duplicate_key = serialized.replacen(
+            r#""kind":"managed_job""#,
+            r#""kind":"managed_job","kind":"managed_job""#,
+            1,
+        );
+        assert_eq!(
+            ManagedManifest::from_json_str(&duplicate_key)
+                .unwrap_err()
+                .code(),
+            "invalid_json"
+        );
+
+        let unknown_field = serialized.replacen(
+            r#""kind":"managed_job""#,
+            r#""kind":"managed_job","rogue":true"#,
+            1,
+        );
+        assert_eq!(
+            ManagedManifest::from_json_str(&unknown_field)
+                .unwrap_err()
+                .code(),
+            "invalid_json"
+        );
 
         let mut tampered = first.clone();
         tampered.entries[0].size = Some(999);
