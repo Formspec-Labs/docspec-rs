@@ -270,6 +270,41 @@ impl ManagedBuildReceipt {
     pub fn to_sha256_manifest(&self) -> Result<super::managed_manifest::ManagedManifest> {
         super::managed_manifest::ManagedManifest::from_managed_build(self)
     }
+
+    #[cfg(test)]
+    pub(super) fn fixture_for_manifest_test(
+        dataset: Id,
+        operation: Id,
+        policy_id: Id,
+        rules_sha256: String,
+        candidate: Option<VersionRef>,
+    ) -> Self {
+        Self {
+            dataset,
+            operation,
+            request_digest: "a".repeat(64),
+            computation_identity: "b".repeat(64),
+            policy: QualificationPolicy {
+                id: policy_id,
+                rules_sha256,
+                evaluator: Evaluator {
+                    id: "eval".into(),
+                    version: "1".into(),
+                    distribution_sha256: "c".repeat(64),
+                },
+                semantics: Semantics {
+                    id: "sem".into(),
+                    revision: "1".into(),
+                },
+                required_checks: Vec::new(),
+                expected_epoch: 0,
+                expected_selection: None,
+            },
+            candidate,
+            accepted_qualification: None,
+            selection: "pending",
+        }
+    }
 }
 
 /// Exact native source version to stream through the local workspace owner.

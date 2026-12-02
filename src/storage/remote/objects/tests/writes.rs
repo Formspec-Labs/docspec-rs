@@ -1803,3 +1803,74 @@ async fn remote_out_of_line_witness_uploads_from_memory_without_get_on_fresh_or_
     assert_eq!(server.count_method("GET"), 0);
     assert_eq!(server.count_method("HEAD"), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_file_checked_refuses_missing_or_invalid_digests() {
+    let server = ConcurrentS3Server::start(false).await;
+    let objects = server.objects();
+    let budget = Budget::new(Limits::default()).unwrap();
+
+    let payload = b"fail-closed remote file upload bytes".to_vec();
+    let valid_sha256 = crate::evidence::sha256_hex(&payload);
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), &payload).unwrap();
+
+    let mut no_blake3 = object(&payload);
+    no_blake3.digest.clear();
+
+    // Public upload_file with empty BLAKE3 digest must fail closed with zero PUTs.
+    let err = objects
+        .upload_file(&no_blake3, source.path().to_owned(), &budget)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "object_changed");
+    assert_eq!(server.count_method("PUT"), 0);
+
+    // upload_file_checked with neither BLAKE3 nor SHA-256 must fail closed.
+    let err = objects
+        .upload_file_checked(&no_blake3, None, source.path().to_owned(), &budget)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "object_changed");
+    assert_eq!(server.count_method("PUT"), 0);
+
+    // upload_file_checked with malformed SHA-256 must fail closed before reading/uploading.
+    let err = objects
+        .upload_file_checked(
+            &no_blake3,
+            Some("not-a-64-hex-sha256"),
+            source.path().to_owned(),
+            &budget,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "object_changed");
+    assert_eq!(server.count_method("PUT"), 0);
+
+    // upload_file_checked with mismatched valid SHA-256 must fail closed with zero PUTs.
+    let wrong_sha256 = "0".repeat(64);
+    assert_ne!(wrong_sha256, valid_sha256);
+    let err = objects
+        .upload_file_checked(
+            &no_blake3,
+            Some(&wrong_sha256),
+            source.path().to_owned(),
+            &budget,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "object_changed");
+    assert_eq!(server.count_method("PUT"), 0);
+
+    // upload_file_checked with empty BLAKE3 and matching valid SHA-256 succeeds cleanly.
+    objects
+        .upload_file_checked(
+            &no_blake3,
+            Some(&valid_sha256),
+            source.path().to_owned(),
+            &budget,
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.count_method("PUT"), 1);
+}

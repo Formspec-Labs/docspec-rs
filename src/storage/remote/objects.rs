@@ -1080,6 +1080,14 @@ impl RemoteObjects {
         use sha2::Sha256;
 
         let key = self.scope.key(&expected.path)?;
+        if expected.digest.is_empty() && expected_sha256.is_none() {
+            return Err(source_changed());
+        }
+        if let Some(sha) = expected_sha256
+            && !crate::evidence::valid_sha256_hex(sha)
+        {
+            return Err(source_changed());
+        }
         if expected.bytes > MAX_UPLOAD_BYTES {
             return Err(Error::refusal(
                 "capacity",

@@ -135,8 +135,13 @@ impl ManagedManifest {
 
     /// Projects a [`ManagedBuildReceipt`] into a unified SHA-256 manifest.
     ///
+    /// Verifies that any local candidate manifest is a regular non-symlink file within
+    /// bounded metadata limits whose exact byte length and BLAKE3 digest match the
+    /// receipt before sealing its SHA-256 digest.
+    ///
     /// # Errors
-    /// Returns a refusal error if required receipt SHA-256 fields are malformed.
+    /// Returns a refusal error if required receipt SHA-256 fields are malformed or the
+    /// candidate manifest fails symlink, size, or digest verification.
     pub fn from_managed_build(receipt: &ManagedBuildReceipt) -> Result<Self> {
         let mut entries = vec![ManagedManifestEntry {
             role: "rules".into(),
@@ -147,7 +152,8 @@ impl ManagedManifest {
             rows: None,
         }];
         if let Some(candidate) = receipt.candidate() {
-            let manifest_bytes = std::fs::read(&candidate.manifest.path)?;
+            let max_bytes = crate::budget::Limits::default().max_metadata_bytes as u64;
+            let manifest_bytes = read_verified_candidate_manifest(&candidate.manifest, max_bytes)?;
             entries.push(ManagedManifestEntry {
                 role: "release_manifest".into(),
                 name: candidate.version.as_str().to_owned(),
@@ -283,6 +289,53 @@ pub(in crate::engine) fn read_sha256_artifact(
     Ok((bytes, memory))
 }
 
+fn read_verified_candidate_manifest(
+    manifest: &crate::model::ObjectRef,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    if manifest.bytes > max_bytes {
+        return Err(invalid_manifest(
+            "candidate manifest size exceeds metadata limit",
+        ));
+    }
+    let path = Path::new(&manifest.path);
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(invalid_manifest(
+            "candidate manifest path must be a regular non-symlink file",
+        ));
+    }
+    if meta.len() != manifest.bytes {
+        return Err(invalid_manifest(
+            "candidate manifest size differs from receipt identity",
+        ));
+    }
+    let file = File::open(path)?;
+    if file.metadata()?.len() != manifest.bytes {
+        return Err(invalid_manifest(
+            "candidate manifest size changed during read",
+        ));
+    }
+    let capacity = usize::try_from(manifest.bytes)
+        .map_err(|_| invalid_manifest("candidate manifest size is not addressable"))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(manifest.bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != manifest.bytes {
+        return Err(invalid_manifest(
+            "candidate manifest byte count differs from receipt identity",
+        ));
+    }
+    if !valid_sha256_hex(&manifest.digest)
+        || blake3::hash(&bytes).to_hex().as_str() != manifest.digest
+    {
+        return Err(invalid_manifest(
+            "candidate manifest digest differs from receipt identity",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn validate_entry(entry: &ManagedManifestEntry) -> Result<()> {
     if entry.role.trim().is_empty()
         || entry.name.trim().is_empty()
@@ -400,6 +453,114 @@ mod tests {
                 Some(&"f".repeat(64)),
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn from_managed_build_verifies_candidate_manifest_and_rejects_symlinks_truncation_and_tampering()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let dataset = Id::new("comments").unwrap();
+        let operation = Id::new("op-build").unwrap();
+        let policy_id = Id::new("pol-1").unwrap();
+        let rules_sha = sha256_hex(b"rules-v1");
+
+        let manifest_path = root.path().join("release-manifest.json");
+        let manifest_bytes = br#"{"dataset":"comments","version":"op-build"}"#;
+        std::fs::write(&manifest_path, manifest_bytes).unwrap();
+        let valid_ref = crate::model::ObjectRef {
+            owner: dataset.clone(),
+            path: manifest_path.to_string_lossy().into_owned(),
+            digest: blake3::hash(manifest_bytes).to_hex().to_string(),
+            bytes: manifest_bytes.len() as u64,
+        };
+        let make_receipt = |manifest: crate::model::ObjectRef| {
+            ManagedBuildReceipt::fixture_for_manifest_test(
+                dataset.clone(),
+                operation.clone(),
+                policy_id.clone(),
+                rules_sha.clone(),
+                Some(crate::model::VersionRef {
+                    dataset: dataset.clone(),
+                    version: operation.clone(),
+                    manifest,
+                }),
+            )
+        };
+
+        // 1. Valid candidate manifest succeeds and seals pure SHA-256 identity.
+        let sealed = make_receipt(valid_ref.clone())
+            .to_sha256_manifest()
+            .unwrap();
+        sealed.verify().unwrap();
+        assert_eq!(sealed.kind, "managed_build");
+        let manifest_entry = sealed
+            .entries
+            .iter()
+            .find(|entry| entry.role == "release_manifest")
+            .unwrap();
+        assert_eq!(manifest_entry.sha256, sha256_hex(manifest_bytes));
+        assert_eq!(manifest_entry.size, Some(manifest_bytes.len() as u64));
+        assert!(!serde_json::to_string(&sealed).unwrap().contains("blake3"));
+
+        // 2. Symlink path is refused fail-closed even when targeting valid bytes.
+        #[cfg(unix)]
+        {
+            let link_path = root.path().join("manifest-symlink.json");
+            std::os::unix::fs::symlink(&manifest_path, &link_path).unwrap();
+            let mut symlink_ref = valid_ref.clone();
+            symlink_ref.path = link_path.to_string_lossy().into_owned();
+            assert_eq!(
+                make_receipt(symlink_ref)
+                    .to_sha256_manifest()
+                    .unwrap_err()
+                    .code(),
+                "invalid_managed_manifest"
+            );
+        }
+
+        // 3. Oversized declared manifest is refused fail-closed before reading.
+        let mut oversized_ref = valid_ref.clone();
+        oversized_ref.bytes = (crate::budget::Limits::default().max_metadata_bytes as u64) + 1;
+        assert_eq!(
+            make_receipt(oversized_ref)
+                .to_sha256_manifest()
+                .unwrap_err()
+                .code(),
+            "invalid_managed_manifest"
+        );
+
+        // 4. Empty candidate BLAKE3 digest is refused fail-closed.
+        let mut empty_digest_ref = valid_ref.clone();
+        empty_digest_ref.digest.clear();
+        assert_eq!(
+            make_receipt(empty_digest_ref)
+                .to_sha256_manifest()
+                .unwrap_err()
+                .code(),
+            "invalid_managed_manifest"
+        );
+
+        // 5. Same-length tampered bytes (mismatched BLAKE3) are refused fail-closed.
+        let mut tampered_bytes = manifest_bytes.to_vec();
+        tampered_bytes[0] ^= 0x01;
+        std::fs::write(&manifest_path, &tampered_bytes).unwrap();
+        assert_eq!(
+            make_receipt(valid_ref.clone())
+                .to_sha256_manifest()
+                .unwrap_err()
+                .code(),
+            "invalid_managed_manifest"
+        );
+
+        // 6. Truncated manifest (size mismatch) is refused fail-closed.
+        std::fs::write(&manifest_path, &manifest_bytes[..5]).unwrap();
+        assert_eq!(
+            make_receipt(valid_ref)
+                .to_sha256_manifest()
+                .unwrap_err()
+                .code(),
+            "invalid_managed_manifest"
         );
     }
 }
