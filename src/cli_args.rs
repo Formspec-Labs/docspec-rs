@@ -31,36 +31,6 @@ fn subcommand_positional_flags(cmd: &str) -> &'static [&'static str] {
         "inspect-changes" => &["--version"],
         "inspect-retention" => &["--objects"],
         "plan-removal" => &["--dataset", "--removal", "--objects", "--reason"],
-        "plan-export-stage-removal" => &["--dataset", "--removal", "--operation", "--reason"],
-        "plan-export-file-removal" => &[
-            "--dataset",
-            "--removal",
-            "--operation",
-            "--file",
-            "--reason",
-        ],
-        "plan-export-retirement"
-        | "plan-availability-retirement"
-        | "plan-operation-retirement"
-        | "plan-compaction-retirement" => &["--dataset", "--retirement", "--operation", "--reason"],
-        "retire-export"
-        | "remove-objects"
-        | "prepare-remote-removal"
-        | "retire-phases"
-        | "retire-changes"
-        | "retire-restore-points"
-        | "retire-generation"
-        | "retire-grants"
-        | "retire-availability"
-        | "retire-operation"
-        | "retire-compaction" => &["--plan"],
-        "resume-remote-removal" => &["--dataset", "--removal", "--authority"],
-        "inspect-removal" | "resume-removal" => &["--dataset", "--removal"],
-        "plan-phase-retirement" => &["--dataset", "--retirement", "--keys", "--reason"],
-        "plan-change-retirement" => &["--dataset", "--retirement", "--versions", "--reason"],
-        "plan-restore-point-retirement" => &["--dataset", "--retirement", "--points", "--reason"],
-        "plan-generation-retirement" => &["--family", "--retirement", "--generation", "--reason"],
-        "plan-grant-retirement" => &["--owner", "--retirement", "--keys", "--reason"],
         "abandon" => &["--dataset", "--operation", "--reason"],
         "release" => &["--dataset", "--version"],
         "latest-export" => &["--dataset", "--channel"],
@@ -164,22 +134,22 @@ mod tests {
     fn cli_accepts_both_long_flags_and_positional_args() {
         let by_flags = parse_cli(&[
             "docspec",
-            "plan-phase-retirement",
+            "plan-removal",
             "--dataset",
             "comments",
-            "--retirement",
+            "--removal",
             "prepared",
-            "--keys",
-            "keys.json",
+            "--objects",
+            "objects.json",
             "--reason",
             "done",
         ]);
         let by_pos = parse_cli(&[
             "docspec",
-            "plan-phase-retirement",
+            "plan-removal",
             "comments",
             "prepared",
-            "keys.json",
+            "objects.json",
             "done",
         ]);
         assert_eq!(format!("{by_flags:?}"), format!("{by_pos:?}"));

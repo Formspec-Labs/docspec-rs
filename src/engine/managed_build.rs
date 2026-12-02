@@ -1040,9 +1040,6 @@ impl Engine {
                     .quality_candidate(&view, operation)
                     .await?
                     .ok_or_else(quality_pending)?,
-                protections: self
-                    .retained_protections(&view, &format!("readback/{operation}"))
-                    .await?,
             };
             (spec, admission, release)
         };

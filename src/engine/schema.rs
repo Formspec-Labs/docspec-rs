@@ -222,15 +222,8 @@ impl Engine {
                 ..PhaseDependencies::default()
             }),
         };
-        let view = self.inner.lifecycle.open(&spec.dataset).await?;
-        let protections = self.request_protections(&view, &spec.operation).await?;
-        self.complete(
-            &OperationRequest::Schema(spec.clone()),
-            operation,
-            phase,
-            protections,
-        )
-        .await
+        self.complete(&OperationRequest::Schema(spec.clone()), operation, phase)
+            .await
     }
 
     pub(super) async fn process_schema(

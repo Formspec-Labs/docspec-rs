@@ -442,7 +442,11 @@ impl RemoteRemoval {
         self
     }
 
-    pub(crate) fn check(&self, generation: uuid::Uuid, expected: &[ObjectRef]) -> Result<()> {
+    /// Checks that this temporary authority covers the exact generation and objects.
+    ///
+    /// # Errors
+    /// Refuses expired credentials, mismatched generations, or unexpected objects.
+    pub fn check(&self, generation: uuid::Uuid, expected: &[ObjectRef]) -> Result<()> {
         if generation != self.generation
             || removal_now()? >= self.expires
             || expected
@@ -454,14 +458,22 @@ impl RemoteRemoval {
         Ok(())
     }
 
-    pub(crate) fn check_plan(&self, generation: uuid::Uuid, expected: &[ObjectRef]) -> Result<()> {
+    /// Checks that this temporary authority matches the exact candidate set cardinality.
+    ///
+    /// # Errors
+    /// Refuses mismatched counts, generations, expired credentials, or unexpected objects.
+    pub fn check_plan(&self, generation: uuid::Uuid, expected: &[ObjectRef]) -> Result<()> {
         if expected.len() != self.exact.len() {
             return Err(removal_authority());
         }
         self.check(generation, expected)
     }
 
-    pub(crate) async fn remove(
+    /// Verifies and deletes one authorized object using the configured audit mode.
+    ///
+    /// # Errors
+    /// Refuses expired credentials, mismatched identity, or remote transport errors.
+    pub async fn remove(
         &self,
         reader: &RemoteObjects,
         expected: &ObjectRef,
@@ -471,7 +483,11 @@ impl RemoteRemoval {
             .await
     }
 
-    pub(crate) async fn remove_with_audit(
+    /// Verifies and deletes one authorized object with explicit `deep_audit` control.
+    ///
+    /// # Errors
+    /// Refuses expired credentials, mismatched identity, or remote transport errors.
+    pub async fn remove_with_audit(
         &self,
         reader: &RemoteObjects,
         expected: &ObjectRef,
@@ -527,7 +543,11 @@ impl RemoteRemoval {
             .await
     }
 
-    pub(crate) async fn absent(&self, expected: &ObjectRef, budget: &Budget) -> Result<bool> {
+    /// Returns `true` when the authorized object is confirmed absent via `HEAD`.
+    ///
+    /// # Errors
+    /// Refuses expired credentials, scope mismatches, or remote transport errors.
+    pub async fn absent(&self, expected: &ObjectRef, budget: &Budget) -> Result<bool> {
         self.check(self.generation, std::slice::from_ref(expected))?;
         let key = self.objects.scope.key(&expected.path)?;
         let actor = self.clone();

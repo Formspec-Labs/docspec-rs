@@ -144,14 +144,11 @@ fn pending(key: &str, completion: &FileCompletion) -> BTreeMap<String, FileCompl
     BTreeMap::from([(key.into(), completion.clone())])
 }
 
-fn assembly(engine: &Engine, dataset: &Id) -> FileAssembly {
+fn assembly() -> FileAssembly {
     FileAssembly {
         files: Vec::new(),
         inherited: Vec::new(),
         origins: Vec::new(),
-        protections: Some(
-            ReferenceProtections::empty(dataset, &engine.inner.lifecycle.budget).unwrap(),
-        ),
         bytes: 0,
     }
 }
@@ -203,25 +200,15 @@ async fn completion_descriptors_refuse_duplicate_outputs_and_changed_bytes() {
 }
 
 #[tokio::test]
-async fn concurrent_acknowledgments_assemble_one_winner_with_its_own_scope() {
+async fn concurrent_acknowledgments_assemble_one_winner() {
     let root = tempfile::tempdir().unwrap();
     let engine = Engine::open(root.path(), limits()).await.unwrap();
     let fixture = fixture(&engine).await;
     let mut first = pending(&fixture.key, &fixture.first);
     let mut second = pending(&fixture.key, &fixture.second);
-    let scope =
-        ReferenceProtections::empty(fixture.request.dataset(), &engine.inner.lifecycle.budget)
-            .unwrap();
-    // Both workers completed different physical outputs before either acknowledgment.
-    // Their protection differs, so adopting the loser's scope is observable too.
     let (first, second) = tokio::join!(
-        engine.acknowledge_files(
-            &fixture.request,
-            &fixture.operation,
-            &mut first,
-            Some(&scope)
-        ),
-        engine.acknowledge_files(&fixture.request, &fixture.operation, &mut second, None),
+        engine.acknowledge_files(&fixture.request, &fixture.operation, &mut first),
+        engine.acknowledge_files(&fixture.request, &fixture.operation, &mut second),
     );
     let first = first.unwrap();
     let second = second.unwrap();
@@ -233,27 +220,19 @@ async fn concurrent_acknowledgments_assemble_one_winner_with_its_own_scope() {
         first[0].completion.descriptor,
         second[0].completion.descriptor
     );
-    assert_eq!(
-        first[0].protections.is_some(),
-        second[0].protections.is_some()
-    );
     let winner = &first[0].completion;
     let loser = if winner.outputs == fixture.first.outputs {
         &fixture.second
     } else {
         &fixture.first
     };
-    assert_eq!(
-        first[0].protections.is_some(),
-        winner.outputs == fixture.first.outputs
-    );
     // Only the canonical descriptor may be read, even when the loser is unavailable.
     std::fs::remove_file(&loser.descriptor.path).unwrap();
     let expected = winner.outputs.clone();
     let execution = winner.execution.clone();
     let generation = first[0].generation.clone();
-    let mut first_assembly = assembly(&engine, fixture.request.dataset());
-    let mut second_assembly = assembly(&engine, fixture.request.dataset());
+    let mut first_assembly = assembly();
+    let mut second_assembly = assembly();
     first_assembly
         .append(
             first,
@@ -282,10 +261,6 @@ async fn concurrent_acknowledgments_assemble_one_winner_with_its_own_scope() {
         assert_eq!(assembled.origins[0].completion.execution, execution);
         assert_eq!(assembled.origins[0].completion.outputs, expected);
     }
-    assert_eq!(
-        first_assembly.protections.is_some(),
-        second_assembly.protections.is_some()
-    );
     let view = engine
         .inner
         .lifecycle
@@ -294,82 +269,4 @@ async fn concurrent_acknowledgments_assemble_one_winner_with_its_own_scope() {
         .unwrap();
     let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
     assert_eq!(rows.revision(&fixture.key), Some(generation.revision));
-    engine
-        .check_reference_binding(&view, &fixture.key)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn retired_completion_gets_a_new_generation_and_retry_keeps_that_winner() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = Engine::open(root.path(), limits()).await.unwrap();
-    let fixture = fixture(&engine).await;
-    let scope =
-        ReferenceProtections::empty(fixture.request.dataset(), &engine.inner.lifecycle.budget)
-            .unwrap();
-    let mut pending_first = pending(&fixture.key, &fixture.first);
-    let original = engine
-        .acknowledge_files(
-            &fixture.request,
-            &fixture.operation,
-            &mut pending_first,
-            None,
-        )
-        .await
-        .unwrap()
-        .remove(0);
-    let plan = engine
-        .plan_phase_retirement(
-            fixture.request.dataset(),
-            &id("retire"),
-            std::slice::from_ref(&fixture.key),
-            "replace retired work",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&plan).await.unwrap();
-    let mut pending_second = pending(&fixture.key, &fixture.second);
-    let replacement = engine
-        .acknowledge_files(
-            &fixture.request,
-            &fixture.operation,
-            &mut pending_second,
-            Some(&scope),
-        )
-        .await
-        .unwrap();
-    assert!(pending_second.is_empty());
-    assert!(replacement[0].generation.revision > original.generation.revision);
-    assert_eq!(replacement[0].completion.outputs, fixture.second.outputs);
-    assert!(replacement[0].protections.is_some());
-    assert_eq!(
-        stop_after(Some("files"), "files").unwrap_err().code(),
-        "injected_failure"
-    );
-    let generation = replacement[0].generation.clone();
-    drop(replacement);
-    drop(engine);
-    let engine = Engine::open(root.path(), limits()).await.unwrap();
-    let mut retry = pending(&fixture.key, &fixture.first);
-    let retained = engine
-        .acknowledge_files(&fixture.request, &fixture.operation, &mut retry, None)
-        .await
-        .unwrap();
-    assert_eq!(retained[0].generation, generation);
-    assert_eq!(retained[0].completion.outputs, fixture.second.outputs);
-    assert!(retained[0].protections.is_some());
-    let mut assembled = assembly(&engine, fixture.request.dataset());
-    assembled
-        .append(
-            retained,
-            &fixture.expressions,
-            0,
-            &engine.inner.lifecycle.budget,
-            &mut crate::engine::verification::Checks::composition(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(assembled.inherited, fixture.second.outputs);
-    assert!(assembled.protections.is_some());
 }

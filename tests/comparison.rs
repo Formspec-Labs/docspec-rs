@@ -749,34 +749,19 @@ async fn default_only_changes_report_schema_rules_without_inventing_value_change
 async fn returned_change_stream_holds_maintenance_admission_until_drop() {
     let root = tempfile::tempdir().unwrap();
     let (engine, before, _) = scalar::fixture(root.path(), false).await;
-    let records = engine.inspect(&before.dataset.dataset).await.unwrap();
-    let key = records
-        .keys()
-        .find(|key| key.starts_with("phase/"))
-        .unwrap()
-        .clone();
-    let plan = engine
-        .plan_phase_retirement(
-            &before.dataset.dataset,
-            &scalar::id("retire-phase"),
-            &[key],
-            "finish recovery promise",
-        )
-        .await
-        .unwrap();
     let stream = engine
         .changes(&before, &before, "source", &ComparisonOptions::default())
         .await
         .unwrap();
-    let retirement = engine.retire_phases(&plan);
-    tokio::pin!(retirement);
+    let shutdown = engine.shutdown();
+    tokio::pin!(shutdown);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), &mut retirement)
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut shutdown)
             .await
             .is_err()
     );
     drop(stream);
-    tokio::time::timeout(std::time::Duration::from_secs(10), retirement)
+    tokio::time::timeout(std::time::Duration::from_secs(10), shutdown)
         .await
         .unwrap()
         .unwrap();

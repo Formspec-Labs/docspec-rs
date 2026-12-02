@@ -12,8 +12,8 @@ use crate::{
         Abandonment, BackfillSpec, CertifiedChanges, CompactionResult, CompactionSpec, Comparison,
         ComparisonIdentity, ComparisonOptions, ContinuousBackfillPlan, ContinuousBackfillSpec,
         CorrectionDecision, DependencyCorrection, GenerationSeal, Id, InputCoverage, ObjectRef,
-        RefreshSpec, ReleasePin, RemovalPlan, RemovalStatus, RetentionInspection, RetentionPlan,
-        Retirement, RunSpec, SchemaSpec, SuccessionProof, UpdateSpec, VersionRef,
+        RefreshSpec, ReleasePin, RemovalPlan, RetentionInspection, RunSpec, SchemaSpec,
+        SuccessionProof, UpdateSpec, VersionRef,
     },
     restore::RestorePointRef,
 };
@@ -81,59 +81,6 @@ pub fn router(engine: Engine) -> Router {
         .route("/dependencies/corrections", post(correct_dependencies))
         .route("/retention/inspect", post(inspect_retention))
         .route("/retention/removal/plan", post(plan_removal))
-        .route(
-            "/retention/removal/export-stage/plan",
-            post(plan_export_stage_removal),
-        )
-        .route(
-            "/retention/removal/export-file/plan",
-            post(plan_export_file_removal),
-        )
-        .route("/retention/exports/plan", post(plan_export_retirement))
-        .route("/retention/exports/retire", post(retire_export))
-        .route("/retention/removal/execute", post(remove_objects))
-        .route(
-            "/datasets/{dataset}/removals/{removal}",
-            get(inspect_removal),
-        )
-        .route(
-            "/datasets/{dataset}/removals/{removal}/resume",
-            post(resume_removal),
-        )
-        .route("/retention/phases/plan", post(plan_phase_retirement))
-        .route("/retention/phases/retire", post(retire_phases))
-        .route("/retention/changes/plan", post(plan_change_retirement))
-        .route("/retention/changes/retire", post(retire_changes))
-        .route(
-            "/retention/restore-points/plan",
-            post(plan_restore_point_retirement),
-        )
-        .route(
-            "/retention/restore-points/retire",
-            post(retire_restore_points),
-        )
-        .route(
-            "/retention/generations/plan",
-            post(plan_generation_retirement),
-        )
-        .route("/retention/generations/retire", post(retire_generation))
-        .route("/retention/grants/plan", post(plan_grant_retirement))
-        .route("/retention/grants/retire", post(retire_grants))
-        .route(
-            "/retention/availability/plan",
-            post(plan_availability_retirement),
-        )
-        .route("/retention/availability/retire", post(retire_availability))
-        .route(
-            "/retention/operations/plan",
-            post(plan_operation_retirement),
-        )
-        .route("/retention/operations/retire", post(retire_operation))
-        .route(
-            "/retention/compactions/plan",
-            post(plan_compaction_retirement),
-        )
-        .route("/retention/compactions/retire", post(retire_compaction))
         .route("/datasets/{dataset}", get(inspect))
         .route(
             "/datasets/{dataset}/authority/fence",
@@ -177,16 +124,6 @@ pub fn router(engine: Engine) -> Router {
         .route(
             "/datasets/{dataset}/versions/{version}/occurrences",
             get(read_occurrences),
-        );
-    #[cfg(feature = "remote")]
-    let router = router
-        .route(
-            "/retention/removal/remote/prepare",
-            post(prepare_remote_removal),
-        )
-        .route(
-            "/retention/removal/remote/{dataset}/{removal}/resume",
-            post(resume_remote_removal),
         );
     #[cfg(feature = "remote")]
     let router = router.route("/restore-remote", post(restore_remote));

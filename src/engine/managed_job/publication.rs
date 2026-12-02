@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::catalog::{SnapshotRows, View, history_row_bytes};
-use crate::engine::retention::{publication::publication_plan_limits, retirement::record_retired};
+use crate::engine::retention::retirement::record_retired;
 
 pub mod remote;
 
@@ -707,7 +707,6 @@ impl Engine {
         drop(authority);
         drop(decoded);
         drop(rows);
-        publication_plan_limits(view.table.metadata_location_result()?, "")?;
 
         let Freeze {
             dataset,

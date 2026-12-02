@@ -4,13 +4,7 @@
 //! metadata-growth qualification must precede adopting it for large histories.
 // Rust guideline compliant 2026-02-21
 
-use crate::{
-    Error, Result,
-    budget::Budget,
-    engine::{job_publication, retention::publication},
-    model::{Id, RemovalIntent, RemovalProgress},
-    storage,
-};
+use crate::{Error, Result, budget::Budget, engine::job_publication, model::Id, storage};
 use arrow::{
     array::{Array, Int64Array, StringArray, builder::StringBuilder},
     datatypes::{DataType, Field, Schema},
@@ -81,7 +75,6 @@ pub(crate) struct SnapshotRows {
     cache_bytes: usize,
     history_rows: usize,
     history_bytes: usize,
-    reserved_future_bytes: usize,
     _reservation: Mutex<Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
@@ -450,7 +443,6 @@ impl Lifecycle {
                     cache_bytes,
                     history_rows: 0,
                     history_bytes: 0,
-                    reserved_future_bytes: 0,
                     _reservation: Mutex::new(reservation.clone()),
                 });
                 self.publish_cache_entry(cache_key, entry.clone(), reservation, rotated)?;
@@ -490,26 +482,10 @@ impl Lifecycle {
                     }
                 }
             }
-            let reserved_future_bytes = validate_and_sum_removal_reservations(&current)?
-                .checked_add(publication::future_bytes(
-                    &current,
-                    view,
-                    view.revision,
-                    &self.budget,
-                )?)
-                .ok_or_else(reservation_overflow)?;
-            let within_history_budget = check_history_reservation(
-                bytes,
-                reserved_future_bytes,
-                self.budget.limits.max_metadata_bytes,
-            )
-            .is_ok();
+            let within_history_budget =
+                check_history_size(bytes, self.budget.limits.max_metadata_bytes).is_ok();
             if enforce_history_budget && !within_history_budget {
-                check_history_reservation(
-                    bytes,
-                    reserved_future_bytes,
-                    self.budget.limits.max_metadata_bytes,
-                )?;
+                check_history_size(bytes, self.budget.limits.max_metadata_bytes)?;
             }
             check_cache_bytes(cache_bytes, self.budget.limits.max_metadata_bytes)?;
             let entry = Arc::new(SnapshotRows {
@@ -518,7 +494,6 @@ impl Lifecycle {
                 cache_bytes,
                 history_rows,
                 history_bytes: bytes,
-                reserved_future_bytes,
                 _reservation: Mutex::new(reservation.clone()),
             });
             if within_history_budget {
@@ -610,15 +585,6 @@ impl Lifecycle {
         let mut next_values = previous.values.clone();
         let mut cache_bytes = previous.cache_bytes;
         for ((key, _), value) in changes.iter().zip(values) {
-            if let Some(id) = key.strip_prefix("removal-intent/") {
-                validate_removal_id(id)?;
-                if previous.contains_key(key) {
-                    return Err(Error::refusal(
-                        "corrupt_metadata",
-                        "removal intents are immutable",
-                    ));
-                }
-            }
             if job_publication::is_record(key) && previous.contains_key(key) {
                 return Err(Error::refusal(
                     "corrupt_metadata",
@@ -633,47 +599,7 @@ impl Lifecycle {
             }
             cache_bytes = cache_bytes.saturating_add(row_bytes);
         }
-        let mut reserved_future_bytes = previous.reserved_future_bytes;
-        for (key, _) in &changes {
-            if key.starts_with("removal-intent/") {
-                check_removal_state_exists(&next_values, key)?;
-            }
-            if !key.starts_with("removal-state/") {
-                continue;
-            }
-            if let Some((old_revision, old_value)) = previous.values.get(key) {
-                reserved_future_bytes = reserved_future_bytes
-                    .checked_sub(removal_reservation(
-                        &previous.values,
-                        key,
-                        *old_revision,
-                        old_value,
-                    )?)
-                    .ok_or_else(reservation_overflow)?;
-            }
-            let (_, value) = &next_values[key];
-            reserved_future_bytes = reserved_future_bytes
-                .checked_add(removal_reservation(&next_values, key, revision, value)?)
-                .ok_or_else(reservation_overflow)?;
-        }
-        if changes
-            .iter()
-            .any(|(key, _)| job_publication::is_record(key) || key.starts_with("retired/"))
-        {
-            let prior =
-                publication::future_bytes(&previous.values, view, view.revision, &self.budget)?;
-            let next = publication::future_bytes(&next_values, view, revision, &self.budget)?;
-            reserved_future_bytes = reserved_future_bytes
-                .checked_sub(prior)
-                .and_then(|bytes| bytes.checked_add(next))
-                .ok_or_else(reservation_overflow)?;
-        }
-        // Outcomes consume reserved room in the same commit that retains their result.
-        check_history_reservation(
-            history_bytes,
-            reserved_future_bytes,
-            self.budget.limits.max_metadata_bytes,
-        )?;
+        check_history_size(history_bytes, self.budget.limits.max_metadata_bytes)?;
         check_cache_bytes(cache_bytes, self.budget.limits.max_metadata_bytes)?;
         let files = storage::write_catalog_batches(
             &view.table,
@@ -711,7 +637,6 @@ impl Lifecycle {
             cache_bytes,
             history_rows,
             history_bytes,
-            reserved_future_bytes,
             _reservation: Mutex::new(reservation.clone()),
         });
         self.publish_cache_entry(cache_key, entry, reservation, rotated)?;
@@ -804,21 +729,9 @@ impl Lifecycle {
                 "lifecycle baseline compaction must retain at least one record",
             ));
         }
-        let reserved_future_bytes = validate_and_sum_removal_reservations(&next_values)?
-            .checked_add(publication::future_bytes(
-                &next_values,
-                view,
-                next_revision,
-                &self.budget,
-            )?)
-            .ok_or_else(reservation_overflow)?;
         let history_rows = next_values.len();
         let history_bytes = cache_bytes;
-        check_history_reservation(
-            history_bytes,
-            reserved_future_bytes,
-            self.budget.limits.max_metadata_bytes,
-        )?;
+        check_history_size(history_bytes, self.budget.limits.max_metadata_bytes)?;
         check_cache_bytes(cache_bytes, self.budget.limits.max_metadata_bytes)?;
         let cache_key = view.logical_identifier.to_string();
         let (reservation, rotated) = self.prepare_cache_reservation(&cache_key, 0)?;
@@ -871,7 +784,6 @@ impl Lifecycle {
             cache_bytes,
             history_rows,
             history_bytes,
-            reserved_future_bytes,
             _reservation: Mutex::new(reservation.clone()),
         });
         self.publish_cache_entry(cache_key, entry, reservation, rotated)?;
@@ -1075,99 +987,10 @@ async fn replace_baseline_snapshot(
     Ok(tx.commit(&guard).await?)
 }
 
-fn validate_and_sum_removal_reservations(
-    rows: &BTreeMap<String, (i64, Arc<str>)>,
-) -> Result<usize> {
-    for (key, _) in rows
-        .range("removal-intent/".to_owned()..)
-        .take_while(|(key, _)| key.starts_with("removal-intent/"))
-    {
-        check_removal_state_exists(rows, key)?;
-    }
-    rows.range("removal-state/".to_owned()..)
-        .take_while(|(key, _)| key.starts_with("removal-state/"))
-        .try_fold(0_usize, |total, (key, (revision, value))| {
-            let reserved = removal_reservation(rows, key, *revision, value)?;
-            total.checked_add(reserved).ok_or_else(reservation_overflow)
-        })
-}
-
 /// Returns the lifecycle history charge for one serialized row.
 pub(crate) fn history_row_bytes(key: &str, value: &str) -> usize {
     // Conservative per-record overhead for map nodes, revisions and owned strings.
     key.len().saturating_add(value.len()).saturating_add(128)
-}
-
-fn check_removal_state_exists(rows: &BTreeMap<String, (i64, Arc<str>)>, key: &str) -> Result<()> {
-    let id = key
-        .strip_prefix("removal-intent/")
-        .ok_or_else(|| Error::refusal("corrupt_metadata", "invalid removal intent key"))?;
-    validate_removal_id(id)?;
-    if !rows.contains_key(&format!("removal-state/{id}")) {
-        return Err(Error::refusal(
-            "corrupt_metadata",
-            "removal intent has no reserved progress state",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_removal_id(id: &str) -> Result<()> {
-    Id::new(id)
-        .map(|_| ())
-        .map_err(|_| Error::refusal("corrupt_metadata", "invalid removal record identifier"))
-}
-
-fn removal_reservation(
-    rows: &BTreeMap<String, (i64, Arc<str>)>,
-    key: &str,
-    revision: i64,
-    json: &str,
-) -> Result<usize> {
-    let id = key
-        .strip_prefix("removal-state/")
-        .ok_or_else(|| Error::refusal("corrupt_metadata", "invalid removal state key"))?;
-    validate_removal_id(id)?;
-    let state: RemovalProgress = serde_json::from_str(json)
-        .map_err(|_| Error::refusal("corrupt_metadata", "invalid removal history reservation"))?;
-    let (intent_revision, intent_json) =
-        rows.get(&format!("removal-intent/{id}")).ok_or_else(|| {
-            Error::refusal("corrupt_metadata", "removal state has no original intent")
-        })?;
-    let intent: RemovalIntent = serde_json::from_str(intent_json)
-        .map_err(|_| Error::refusal("corrupt_metadata", "invalid removal intent"))?;
-    if state.intent_revision <= 0
-        || state.intent_revision > revision
-        || *intent_revision != state.intent_revision
-        || intent.revision != *intent_revision
-        || intent.plan.removal.as_str() != id
-    {
-        return Err(Error::refusal(
-            "corrupt_metadata",
-            "removal state does not reference its exact original intent",
-        ));
-    }
-    crate::engine::retention::removal::validate_progress(&intent, &state).map_err(|_| {
-        Error::refusal(
-            "corrupt_metadata",
-            "invalid removal outcomes or reserved completion capacity",
-        )
-    })?;
-    usize::try_from(state.reserved_future_bytes).map_err(|_| reservation_overflow())
-}
-
-fn reservation_overflow() -> Error {
-    Error::refusal(
-        "metadata_capacity",
-        "lifecycle history reservation overflow",
-    )
-}
-
-fn check_history_reservation(history: usize, reserved: usize, limit: usize) -> Result<()> {
-    let total = history
-        .checked_add(reserved)
-        .ok_or_else(reservation_overflow)?;
-    check_history_size(total, limit)
 }
 
 fn check_history_size(bytes: usize, limit: usize) -> Result<()> {

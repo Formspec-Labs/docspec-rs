@@ -10,15 +10,13 @@ mod tests;
 pub(in crate::engine) struct AcknowledgedFile {
     pub(in crate::engine) completion: FileCompletion,
     pub(in crate::engine) generation: RetainedGeneration,
-    pub(in crate::engine) protections: Option<Arc<ReferenceProtections>>,
 }
 
-/// Incremental accumulator of verified scalar data files, origins, and owner protections.
+/// Incremental accumulator of verified scalar data files and origins.
 struct FileAssembly {
     files: Vec<DataFile>,
     inherited: Vec<ObjectRef>,
     origins: Vec<FileOrigin>,
-    protections: Option<ReferenceProtections>,
     bytes: usize,
 }
 
@@ -52,7 +50,6 @@ impl FileAssembly {
             self.files.extend(files.iter().cloned());
             self.inherited
                 .extend(file.completion.outputs.iter().cloned());
-            ReferenceProtections::inherit(&mut self.protections, file.protections.as_deref())?;
             self.origins.push(FileOrigin {
                 generation: file.generation,
                 completion: file.completion,
@@ -72,7 +69,6 @@ impl Engine {
         request: &OperationRequest,
         operation: &Operation,
         source: &TablePin,
-        source_protections: Option<&ReferenceProtections>,
         definition: &GroupDefinition,
         input_fields: Option<&BTreeMap<String, i32>>,
         stop: Option<&str>,
@@ -105,7 +101,7 @@ impl Engine {
         let prepared_key = format!("backfill-prepared/{}/{digest}", operation.eligibility);
         let prepared: Option<PreparedCompletion> =
             self.active_completion(&view, &prepared_key).await?;
-        let (prepared, origins, mut protections) = if let Some(prepared) = prepared {
+        let (prepared, origins) = if let Some(prepared) = prepared {
             check_group_dependencies(
                 &prepared_key,
                 prepared.dependencies.as_ref(),
@@ -113,17 +109,12 @@ impl Engine {
                 &prepared.table,
             )?;
             storage::check_available(prepared.table.objects.clone(), &lifecycle.budget).await?;
-            (
-                prepared.table,
-                prepared.origins,
-                self.retained_protections(&view, &prepared_key).await?,
-            )
+            (prepared.table, prepared.origins)
         } else {
             self.assemble_prepared_group(
                 request,
                 operation,
                 source,
-                source_protections,
                 definition,
                 &native,
                 &expressions,
@@ -153,25 +144,14 @@ impl Engine {
         )
         .await?;
         stop_after(stop, "processing")?;
-        let validation_protections = self
-            .validate_scalar_group(
-                request,
-                operation,
-                binding,
-                source_protections,
-                origins.as_ref(),
-                protections.as_ref(),
-                checks,
-            )
+        self.validate_scalar_group(request, operation, binding, origins.as_ref(), checks)
             .await?;
-        ReferenceProtections::inherit(&mut protections, validation_protections.as_ref())?;
         stop_after(stop, "validation")?;
         Ok(PreparedGroup {
             origins,
             table: prepared,
             native_field_ids: expressions.native_field_ids.clone(),
             input_fields: expressions.input_fields.clone(),
-            protections,
         })
     }
 
@@ -184,14 +164,13 @@ impl Engine {
         request: &OperationRequest,
         operation: &Operation,
         source: &TablePin,
-        source_protections: Option<&ReferenceProtections>,
         definition: &GroupDefinition,
         native: &iceberg::table::Table,
         expressions: &Arc<Expressions>,
         prepared_key: &str,
         stop: Option<&str>,
         checks: &mut super::super::verification::Checks,
-    ) -> Result<(TablePin, Option<ObjectRef>, Option<ReferenceProtections>)> {
+    ) -> Result<(TablePin, Option<ObjectRef>)> {
         #[cfg(feature = "test-util")]
         work_started("backfill-assembly");
         let lifecycle = &self.inner.lifecycle;
@@ -207,9 +186,6 @@ impl Engine {
             files: Vec::new(),
             inherited: Vec::new(),
             origins: Vec::new(),
-            protections: source_protections
-                .map(ReferenceProtections::duplicate)
-                .transpose()?,
             bytes: 0,
         };
         let _assembly = lifecycle
@@ -252,10 +228,6 @@ impl Engine {
                             invalid_group("retained file completion revision is missing")
                         })?,
                     },
-                    protections: self
-                        .retained_protections(&completion_view, &key)
-                        .await?
-                        .map(Arc::new),
                 };
                 #[cfg(feature = "test-util")]
                 self.scalar_file_reused(request).await;
@@ -269,13 +241,8 @@ impl Engine {
                     )
                     .await
                 {
-                    self.acknowledge_files(
-                        request,
-                        operation,
-                        &mut completions,
-                        source_protections,
-                    )
-                    .await?;
+                    self.acknowledge_files(request, operation, &mut completions)
+                        .await?;
                     return Err(error);
                 }
                 continue;
@@ -288,7 +255,7 @@ impl Engine {
                 .await?
                 .is_some()
             {
-                self.acknowledge_files(request, operation, &mut completions, source_protections)
+                self.acknowledge_files(request, operation, &mut completions)
                     .await?;
                 return Err(super::super::corrections::mismatch());
             }
@@ -313,13 +280,8 @@ impl Engine {
                     completion
                 }
                 Err(error) => {
-                    self.acknowledge_files(
-                        request,
-                        operation,
-                        &mut completions,
-                        source_protections,
-                    )
-                    .await?;
+                    self.acknowledge_files(request, operation, &mut completions)
+                        .await?;
                     let _guard = lock.lock().await;
                     let view = lifecycle.open(request.dataset()).await?;
                     self.check_not_abandoned(&view, request.operation()).await?;
@@ -346,7 +308,7 @@ impl Engine {
                 || bytes >= lifecycle.budget.limits.max_metadata_bytes / 8
             {
                 let acknowledged = self
-                    .acknowledge_files(request, operation, &mut completions, source_protections)
+                    .acknowledge_files(request, operation, &mut completions)
                     .await?;
                 stop_after(stop, "files")?;
                 assembly
@@ -362,7 +324,7 @@ impl Engine {
             }
         }
         let acknowledged = self
-            .acknowledge_files(request, operation, &mut completions, source_protections)
+            .acknowledge_files(request, operation, &mut completions)
             .await?;
         stop_after(stop, "files")?;
         assembly
@@ -392,11 +354,7 @@ impl Engine {
                 source,
                 &existing.table,
             )?;
-            Ok((
-                existing.table,
-                existing.origins,
-                self.retained_protections(&view, prepared_key).await?,
-            ))
+            Ok((existing.table, existing.origins))
         } else {
             let origins = origins::write_at(
                 &self.inner.objects,
@@ -425,32 +383,20 @@ impl Engine {
                 }),
                 table: prepared,
             };
-            let records = completion_records(
-                request.dataset(),
-                &view,
-                prepared_key,
-                &completed,
-                assembly.protections.as_ref(),
-            )?;
+            let records = completion_records(prepared_key, &completed)?;
             lifecycle.commit(&view, records).await?;
-            Ok((completed.table, completed.origins, assembly.protections))
+            Ok((completed.table, completed.origins))
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Validates scalar group origin completion against source/output protections and shared check state"
-    )]
     pub(super) async fn validate_scalar_group(
         &self,
         request: &OperationRequest,
         operation: &Operation,
         binding: origins::ScalarOriginBinding<'_>,
-        source_protections: Option<&ReferenceProtections>,
         origins: Option<&ObjectRef>,
-        output_protections: Option<&ReferenceProtections>,
         checks: &mut super::super::verification::Checks,
-    ) -> Result<Option<ReferenceProtections>> {
+    ) -> Result<()> {
         let origins::ScalarOriginBinding {
             source,
             group: output,
@@ -464,14 +410,9 @@ impl Engine {
         let view = lifecycle.open(request.dataset()).await?;
         let validated: Option<ValidationCompletion> =
             self.active_completion(&view, &validation_key).await?;
-        let validation_protections = if let Some(validated) = validated {
+        if let Some(validated) = validated {
             check_validation(&validation_key, &validated, source, output, origins)?;
-            self.retained_protections(&view, &validation_key).await?
         } else {
-            let mut validation_protections = output_protections
-                .map(ReferenceProtections::duplicate)
-                .transpose()?;
-            ReferenceProtections::inherit(&mut validation_protections, source_protections)?;
             #[cfg(feature = "test-util")]
             work_started("backfill-validation");
             // Composition-only readback checked interpretation, not native files.
@@ -489,7 +430,6 @@ impl Engine {
                 self.active_completion(&view, &validation_key).await?;
             if let Some(existing) = existing {
                 check_validation(&validation_key, &existing, source, output, origins)?;
-                self.retained_protections(&view, &validation_key).await?
             } else {
                 let completed = ValidationCompletion {
                     validator: Some(VALIDATOR.into()),
@@ -501,18 +441,11 @@ impl Engine {
                         output: output.into(),
                     }),
                 };
-                let records = completion_records(
-                    request.dataset(),
-                    &view,
-                    &validation_key,
-                    &completed,
-                    validation_protections.as_ref(),
-                )?;
+                let records = completion_records(&validation_key, &completed)?;
                 lifecycle.commit(&view, records).await?;
-                validation_protections
             }
-        };
-        Ok(validation_protections)
+        }
+        Ok(())
     }
 
     pub(super) async fn reserve_group(
@@ -561,7 +494,6 @@ impl Engine {
         request: &OperationRequest,
         operation: &Operation,
         pending: &mut BTreeMap<String, FileCompletion>,
-        source_protections: Option<&ReferenceProtections>,
     ) -> Result<Vec<AcknowledgedFile>> {
         if pending.is_empty() {
             return Ok(Vec::new());
@@ -576,11 +508,10 @@ impl Engine {
         let mut changes = Vec::new();
         let mut acknowledged = Vec::new();
         let mut new_keys = BTreeSet::new();
-        let mut new_protections = None;
         let mut bytes = 0usize;
         let mut completion_bytes = 0usize;
         for (key, candidate) in pending.iter() {
-            let (completion, revision, protections) = if let Some(existing) =
+            let (completion, revision) = if let Some(existing) =
                 self.active_completion::<FileCompletion>(&view, key).await?
             {
                 if existing.source != candidate.source || existing.rows != candidate.rows {
@@ -593,25 +524,9 @@ impl Engine {
                     rows.revision(key).ok_or_else(|| {
                         invalid_group("active file completion revision is missing")
                     })?,
-                    self.retained_protections(&view, key).await?.map(Arc::new),
                 )
             } else {
-                // New files share one acquired scope; serialized bindings remain
-                // separate copies and count against the combined commit bound.
-                if new_keys.is_empty() {
-                    new_protections = source_protections
-                        .map(ReferenceProtections::duplicate)
-                        .transpose()?
-                        .map(Arc::new);
-                }
-                let protections = new_protections.clone();
-                let records = completion_records(
-                    request.dataset(),
-                    &view,
-                    key,
-                    candidate,
-                    protections.as_deref(),
-                )?;
+                let records = completion_records(key, candidate)?;
                 bytes = bytes.saturating_add(inputs::metadata_size(
                     &records,
                     lifecycle
@@ -622,7 +537,7 @@ impl Engine {
                 )?);
                 changes.extend(records);
                 new_keys.insert(key.clone());
-                (candidate.clone(), view.revision, protections)
+                (candidate.clone(), view.revision)
             };
             completion_bytes = completion_bytes.saturating_add(inputs::metadata_size(
                 &(key, &completion),
@@ -638,7 +553,6 @@ impl Engine {
                     key: key.clone(),
                     revision,
                 },
-                protections,
             });
         }
         if !changes.is_empty() {
@@ -898,12 +812,11 @@ impl Engine {
                 retained = Some((revision, key, completed));
             }
         }
-        if let Some((_, key, completed)) = retained {
+        if let Some((_, _, completed)) = retained {
             let current_validator = completed.scalar_validator.as_deref() == Some(VALIDATOR);
             Ok((
                 Some(Retained {
                     value: completed.release,
-                    protections: self.retained_protections(&view, key).await?,
                 }),
                 current_validator,
             ))

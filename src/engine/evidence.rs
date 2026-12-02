@@ -444,11 +444,6 @@ impl Engine {
                         },
                         changes: None,
                     },
-                    protections: processing
-                        .protections
-                        .as_ref()
-                        .map(ReferenceProtections::duplicate)
-                        .transpose()?,
                 }));
             }
             let dependencies = Some(PhaseDependencies {
@@ -553,13 +548,7 @@ impl Engine {
                         metrics,
                         ..processing.value.clone()
                     };
-                    let protections = processing
-                        .protections
-                        .as_ref()
-                        .map(ReferenceProtections::duplicate)
-                        .transpose()?;
-                    self.complete(request, operation, completion, protections)
-                        .await?
+                    self.complete(request, operation, completion).await?
                 };
             stop_after(stop, "receipts")?;
             Ok(Some(Retained {
@@ -573,7 +562,6 @@ impl Engine {
                     },
                     changes: retained.changes.clone(),
                 },
-                protections: retained.protections,
             }))
         })
     }

@@ -511,24 +511,6 @@ async fn killed_live_fence_owner_recovers_exact_source_and_retained_sibling_work
     );
     retained(&accepted_phases, &before);
     assert_eq!(engine.latest(&base.dataset.dataset).await.unwrap(), sibling);
-    let preserved_keys = saved
-        .keys()
-        .filter(|key| !key.starts_with("backfill-readback/"))
-        .chain(accepted_phases.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let generations = engine
-        .plan_phase_retirement(
-            &base.dataset.dataset,
-            &id("observe-before-recovery"),
-            &preserved_keys,
-            "observe exact retained native generations before recovery",
-        )
-        .await
-        .unwrap()
-        .records;
     drop(engine);
     std::fs::remove_file(root.path().join("input.parquet")).unwrap();
     std::fs::remove_file(root.path().join("replacement.parquet")).unwrap();
@@ -583,19 +565,6 @@ async fn killed_live_fence_owner_recovers_exact_source_and_retained_sibling_work
     let after = engine.inspect(&base.dataset.dataset).await.unwrap();
     retained(&saved, &after);
     retained(&accepted_phases, &after);
-    assert_eq!(
-        engine
-            .plan_phase_retirement(
-                &base.dataset.dataset,
-                &id("observe-after-recovery"),
-                &preserved_keys,
-                "observe unchanged retained native generations"
-            )
-            .await
-            .unwrap()
-            .records,
-        generations
-    );
     assert_eq!(
         engine.latest(&base.dataset.dataset).await.unwrap(),
         selected

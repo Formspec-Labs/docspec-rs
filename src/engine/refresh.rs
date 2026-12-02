@@ -124,12 +124,10 @@ impl Engine {
                     ..PhaseDependencies::default()
                 }),
             };
-            let protections = self.request_protections(&view, &spec.operation).await?;
             self.complete(
                 &OperationRequest::Refresh(Box::new(spec.clone())),
                 operation,
                 phase,
-                protections,
             )
             .await
         })
@@ -270,13 +268,7 @@ impl Engine {
                     dependencies,
                     ..processing.value.clone()
                 };
-                let protections = processing
-                    .protections
-                    .as_ref()
-                    .map(ReferenceProtections::duplicate)
-                    .transpose()?;
-                self.complete(&request, operation, phase, protections)
-                    .await?
+                self.complete(&request, operation, phase).await?
             };
             stop_after(stop, "evidence")?;
             Ok(Retained {
@@ -294,7 +286,6 @@ impl Engine {
                         invalid("completed refresh evidence phase is missing its table pin")
                     })?,
                 },
-                protections: evidence.protections,
             })
         })
     }

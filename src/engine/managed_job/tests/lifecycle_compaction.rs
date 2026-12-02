@@ -71,7 +71,7 @@ fn multi_step_request(root: &Path, operation: &str, step_count: usize) -> Manage
 }
 
 #[tokio::test]
-async fn auto_compacts_workspace_lifecycle_and_preserves_recovery_reuse_and_retirement() {
+async fn auto_compacts_workspace_lifecycle_and_preserves_recovery_and_reuse() {
     let root = tempfile::tempdir().unwrap();
     let raw_bytes = b"{\"id\":1,\"amount\":10}\n{\"id\":2,\"amount\":20}\n";
     let raw_path = root.path().join("input.jsonl");
@@ -83,45 +83,8 @@ async fn auto_compacts_workspace_lifecycle_and_preserves_recovery_reuse_and_reti
     let engine = Engine::open(&host, bounds).await.unwrap();
     let dataset = Id::new("native-job").unwrap();
 
-    // 1. Commit one complete retirement receipt before auto-compaction runs.
-    let early_cmd = request(
-        root.path(),
-        "retired-early",
-        "SELECT COUNT(*) - 2 AS invalid_rows FROM outputs.\"values\"",
-        None,
-    );
-    let ManagedJobCommand::Prepare(early_prepare) = early_cmd.clone() else {
-        unreachable!()
-    };
-    engine.managed_job(early_cmd).await.unwrap();
-    retire_producer_fixture_job(&engine, &early_prepare, true).await;
-
-    // 2. Capture one uncommitted retirement plan before auto-compaction expires its snapshot.
-    let prior_cmd = request(
-        root.path(),
-        "prior",
-        "SELECT COUNT(*) - 2 AS invalid_rows FROM outputs.\"values\"",
-        None,
-    );
-    let ManagedJobCommand::Prepare(prior_prepare) = prior_cmd.clone() else {
-        unreachable!()
-    };
-    engine.managed_job(prior_cmd).await.unwrap();
-    let stale_plan = engine
-        .plan_availability_retirement(
-            &dataset,
-            &Id::new("prior-stale").unwrap(),
-            &prior_prepare.operation,
-            "captured before baseline compaction",
-        )
-        .await
-        .unwrap();
-
-    // 3. Run a 110-step job (~229 lifecycle commits) with an injected crash at step 104.
+    // 1. Run a 110-step job (~229 lifecycle commits) with an injected crash at step 104.
     let multi_cmd = multi_step_request(root.path(), "multi-110", 110);
-    let ManagedJobCommand::Prepare(multi_prepare) = multi_cmd.clone() else {
-        unreachable!()
-    };
     *engine.inner.job_stop_after.lock().await = Some("job-phase/multi-110/step/104".into());
     assert_eq!(
         engine
@@ -161,7 +124,7 @@ async fn auto_compacts_workspace_lifecycle_and_preserves_recovery_reuse_and_reti
     let step0_ino = std::fs::metadata(&step0_obj.path).unwrap().ino();
     let step104_ino = std::fs::metadata(&step104_obj.path).unwrap().ino();
 
-    // 4. Resume without caller input file; sealed steps 0..=104 must not recompute.
+    // 2. Resume without caller input file; sealed steps 0..=104 must not recompute.
     std::fs::remove_file(&raw_path).unwrap();
     let completed = engine.managed_job(multi_cmd).await.unwrap();
     assert_eq!(completed.status, "completed");
@@ -194,23 +157,9 @@ async fn auto_compacts_workspace_lifecycle_and_preserves_recovery_reuse_and_reti
     assert!(post_view.table.metadata().snapshots().count() < COMPACT_SNAPSHOTS);
     assert!(count_lifecycle_metadata_files(&host.join("warehouse")) < COMPACT_SNAPSHOTS);
 
-    // 5. Uncommitted pre-baseline retirement plan is refused; a freshly captured plan succeeds.
-    assert_eq!(
-        engine
-            .retire_availability(&stale_plan)
-            .await
-            .unwrap_err()
-            .code(),
-        "invalid_retirement"
-    );
-    retire_producer_fixture_job(&engine, &prior_prepare, true).await;
-
-    // 6. Second job with identical SQL reuses all 110 `job-material/*` steps across compaction.
+    // 3. Second job with identical SQL reuses all 110 `job-material/*` steps across compaction.
     std::fs::write(&raw_path, raw_bytes).unwrap();
     let reuse_cmd = multi_step_request(root.path(), "multi-reuse", 110);
-    let ManagedJobCommand::Prepare(reuse_prepare) = reuse_cmd.clone() else {
-        unreachable!()
-    };
     let reused = engine.managed_job(reuse_cmd).await.unwrap();
     assert_eq!(reused.status, "completed");
     assert_eq!(
@@ -250,53 +199,6 @@ async fn auto_compacts_workspace_lifecycle_and_preserves_recovery_reuse_and_reti
     assert!(reuse_view.table.metadata().snapshots().count() < COMPACT_SNAPSHOTS);
     assert!(count_lifecycle_metadata_files(&host.join("warehouse")) < COMPACT_SNAPSHOTS);
 
-    // 7. Full retirement + compact_lifecycle succeeds across pre- and post-baseline receipts.
-    let records = engine.inspect(&dataset).await.unwrap();
-    let remaining_keys = records
-        .iter()
-        .filter(|(key, value)| {
-            crate::engine::retention::retirement::completion_key(key)
-                && !key.contains("/retired-early/")
-                && !key.contains("/prior/")
-                && value
-                    .get("operation")
-                    .and_then(serde_json::Value::as_str)
-                    .is_none_or(|op| op != "retired-early" && op != "prior")
-        })
-        .map(|(key, _)| key.clone())
-        .collect::<Vec<_>>();
-    let phases = engine
-        .plan_phase_retirement(
-            &dataset,
-            &Id::new("multi-all-phases").unwrap(),
-            &remaining_keys,
-            "retire remaining phases after auto-compaction",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&phases).await.unwrap();
-    for op_prepare in [&multi_prepare, &reuse_prepare] {
-        let availability = engine
-            .plan_availability_retirement(
-                &dataset,
-                &Id::new(format!("{}-availability", op_prepare.operation)).unwrap(),
-                &op_prepare.operation,
-                "retire multi availability",
-            )
-            .await
-            .unwrap();
-        engine.retire_availability(&availability).await.unwrap();
-        let recovery = engine
-            .plan_operation_retirement(
-                &dataset,
-                &Id::new(format!("{}-recovery", op_prepare.operation)).unwrap(),
-                &op_prepare.operation,
-                "retire multi operation recovery",
-            )
-            .await
-            .unwrap();
-        engine.retire_operation(&recovery).await.unwrap();
-    }
     engine.compact_lifecycle(&dataset).await.unwrap();
     assert!(
         engine
@@ -305,6 +207,6 @@ async fn auto_compacts_workspace_lifecycle_and_preserves_recovery_reuse_and_reti
             .unwrap()
             .objects
             .iter()
-            .all(|object| object.blocker.is_none())
+            .all(|object| object.blocker.is_some())
     );
 }

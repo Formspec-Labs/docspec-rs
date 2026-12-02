@@ -575,9 +575,14 @@ async fn compact_lifecycle_preserves_releases_exports_grants_incomplete_work_and
     assert_eq!(cold_rows.history_bytes(), stats.metadata_bytes_after);
     assert!(cold_rows.contains_key("operation/op-pending"));
     assert!(cold_rows.contains_key("export-result/exp-1"));
-    assert!(
-        cold_rows.prefix("owner-protection/").next().is_some(),
-        "active reader grant must remain preserved"
+    let consumer_referenced = r0.dataset.groups["source"].objects.clone();
+    let consumer_inspection = reopened
+        .inspect_retention(&consumer_referenced)
+        .await
+        .unwrap();
+    assert_eq!(
+        consumer_inspection.unmatched_bytes, 0,
+        "downstream dataset references must remain protected by mark-and-sweep inspection"
     );
 
     // Verify release, succession proof, export pin, and retention inspection after cold reopen.

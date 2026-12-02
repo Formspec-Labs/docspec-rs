@@ -855,18 +855,6 @@ async fn legacy_summary_processing_resumes_canonical_inputs_without_recomputatio
         );
         let exact_table = processing.table.clone().unwrap();
         processing.dependencies = None;
-        // Retire the protected generation before installing the old record shape,
-        // keeping its original admission older than this processing completion.
-        let retirement = engine
-            .plan_phase_retirement(
-                &spec.dataset,
-                &id("legacy-processing-shape"),
-                std::slice::from_ref(key),
-                "qualify older aggregate recovery records",
-            )
-            .await
-            .unwrap();
-        engine.retire_phases(&retirement).await.unwrap();
         let lifecycle = docspec::catalog::Lifecycle::new(
             storage::local_catalog(&root.path().join("workspace"))
                 .await
@@ -929,74 +917,59 @@ async fn subsequent_incremental_refresh_uses_old_and_new_captured_producer_layou
     use docspec::{engine::verify_release_at, model::VerificationLevel};
 
     for summary in [false, true] {
-        for retired_history in [false, true] {
-            let root = TempDir::new().unwrap();
-            let (engine, left, right) = fixture(root.path()).await;
-            let old_layout = compact(&engine, &left, "old-input-layout", vec![]).await;
-            let initial = if summary {
-                aggregation::summary(&left, false)
-            } else {
-                recipe(&left, &right)
-            };
-            let base = engine.refresh(&initial).await.unwrap();
-            assert_eq!(
-                base.dataset.related.as_ref().unwrap().input_sources[&left.dataset.dataset],
-                old_layout.replacement
-            );
-            // Moving a duplicate key group also changes a null-key group. The
-            // independent oracle checks departing, new and untouched contributors.
-            let moved = (Some(30), Some(30), Some("moved-duplicate".into()));
-            let null_neighbor = (None, Some(2), Some("changed-null".into()));
-            let updated = incremental::update(
-                &engine,
-                root.path(),
-                &left,
-                "move-input-key",
-                &[moved.clone(), moved, null_neighbor.clone(), null_neighbor],
-                &[(Some(1), Some(2), None)],
-            )
-            .await;
-            let new_layout = compact(&engine, &updated, "new-input-layout", vec![]).await;
-            if retired_history {
-                let retirement = engine
-                    .plan_change_retirement(
-                        &updated.dataset.dataset,
-                        &id("retire-input-delta"),
-                        std::slice::from_ref(&updated.id),
-                        "qualify captured-layout discovery without optional deltas",
-                    )
-                    .await
-                    .unwrap();
-                engine.retire_changes(&retirement).await.unwrap();
-            }
-            assert_eq!(
-                engine
-                    .change_certificate(&updated.version_ref())
-                    .await
-                    .unwrap()
-                    .is_none(),
-                retired_history
-            );
-            let spec = next(&base, &updated, &right, "captured-input-successor");
-            let successor = engine.refresh(&spec).await.unwrap();
-            assert_eq!(
-                successor.dataset.related.as_ref().unwrap().input_sources[&updated.dataset.dataset],
-                new_layout.replacement
-            );
-            assert_eq!(
-                successor.dataset.related.as_ref().unwrap().coverage.inputs,
-                spec.inputs()
-            );
-            check_related(&engine, &successor, &updated, &right).await;
-            let names: &[&str] = if summary {
-                &["a", "rows", "count", "sum", "min", "max"]
-            } else {
-                &["left_text", "right_text"]
-            };
-            forward_changes::check_forward(&engine, &base, &successor, names).await;
-            verify_release_at(&successor, limits(), VerificationLevel::Deep)
+        let root = TempDir::new().unwrap();
+        let (engine, left, right) = fixture(root.path()).await;
+        let old_layout = compact(&engine, &left, "old-input-layout", vec![]).await;
+        let initial = if summary {
+            aggregation::summary(&left, false)
+        } else {
+            recipe(&left, &right)
+        };
+        let base = engine.refresh(&initial).await.unwrap();
+        assert_eq!(
+            base.dataset.related.as_ref().unwrap().input_sources[&left.dataset.dataset],
+            old_layout.replacement
+        );
+        // Moving a duplicate key group also changes a null-key group. The
+        // independent oracle checks departing, new and untouched contributors.
+        let moved = (Some(30), Some(30), Some("moved-duplicate".into()));
+        let null_neighbor = (None, Some(2), Some("changed-null".into()));
+        let updated = incremental::update(
+            &engine,
+            root.path(),
+            &left,
+            "move-input-key",
+            &[moved.clone(), moved, null_neighbor.clone(), null_neighbor],
+            &[(Some(1), Some(2), None)],
+        )
+        .await;
+        let new_layout = compact(&engine, &updated, "new-input-layout", vec![]).await;
+        assert!(
+            engine
+                .change_certificate(&updated.version_ref())
                 .await
-                .unwrap();
-        }
+                .unwrap()
+                .is_some()
+        );
+        let spec = next(&base, &updated, &right, "captured-input-successor");
+        let successor = engine.refresh(&spec).await.unwrap();
+        assert_eq!(
+            successor.dataset.related.as_ref().unwrap().input_sources[&updated.dataset.dataset],
+            new_layout.replacement
+        );
+        assert_eq!(
+            successor.dataset.related.as_ref().unwrap().coverage.inputs,
+            spec.inputs()
+        );
+        check_related(&engine, &successor, &updated, &right).await;
+        let names: &[&str] = if summary {
+            &["a", "rows", "count", "sum", "min", "max"]
+        } else {
+            &["left_text", "right_text"]
+        };
+        forward_changes::check_forward(&engine, &base, &successor, names).await;
+        verify_release_at(&successor, limits(), VerificationLevel::Deep)
+            .await
+            .unwrap();
     }
 }

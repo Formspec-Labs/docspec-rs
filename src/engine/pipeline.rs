@@ -15,7 +15,6 @@ use super::{
     },
     refresh,
     release_check::{check_release_available, check_release_available_with_checks},
-    retention::owners::ReferenceProtections,
     sql_validation::validate_request,
     test_hooks::stop_after,
     verification,
@@ -345,8 +344,7 @@ impl Engine {
                 metrics: WriteMetrics::default(),
                 dependencies: Some(PhaseDependencies::default()),
             };
-            let protections = self.request_protections(&view, spec.operation()).await?;
-            self.complete(spec, operation, phase, protections).await
+            self.complete(spec, operation, phase).await
         })
         .await
     }
@@ -466,10 +464,7 @@ impl Engine {
                         .collect(),
                 }),
             };
-            let view = lifecycle.open(spec.dataset()).await?;
-            let mut protections = self.request_protections(&view, spec.operation()).await?;
-            ReferenceProtections::inherit(&mut protections, admission.protections.as_ref())?;
-            self.complete(spec, operation, phase, protections).await
+            self.complete(spec, operation, phase).await
         })
         .await?;
         Ok((phase, true))
@@ -558,17 +553,9 @@ impl Engine {
             } else if evidence_only {
                 base.as_ref()
                     .and_then(|base| base.dataset.related.as_ref())
-                    .map(|related| {
-                        Ok::<_, Error>(Retained {
-                            value: (**related).clone(),
-                            protections: processing
-                                .protections
-                                .as_ref()
-                                .map(ReferenceProtections::duplicate)
-                                .transpose()?,
-                        })
+                    .map(|related| Retained {
+                        value: (**related).clone(),
                     })
-                    .transpose()?
             } else {
                 None
             };
@@ -581,11 +568,6 @@ impl Engine {
                         },
                         changes: processing.changes.clone(),
                     },
-                    protections: processing
-                        .protections
-                        .as_ref()
-                        .map(ReferenceProtections::duplicate)
-                        .transpose()?,
                 })
             } else if let Some(base) = &base {
                 self.inherit_receipts(spec, &operation, &processing, base, stop)
@@ -594,7 +576,7 @@ impl Engine {
                 None
             };
             let mut checks = verification::Checks::routine(self.inner.objects.clone());
-            let validated = self
+            let _validated = self
                 .validate_source_and_dependents(
                     spec,
                     &operation,
@@ -626,30 +608,6 @@ impl Engine {
                 ),
             )
             .await?;
-            let protection_view = lifecycle.open(spec.dataset()).await?;
-            let mut readback_protections = self
-                .request_protections(&protection_view, spec.operation())
-                .await?;
-            ReferenceProtections::inherit(
-                &mut readback_protections,
-                processing.protections.as_ref(),
-            )?;
-            ReferenceProtections::inherit(
-                &mut readback_protections,
-                validated.protections.as_ref(),
-            )?;
-            if let Some(related) = &related {
-                ReferenceProtections::inherit(
-                    &mut readback_protections,
-                    related.protections.as_ref(),
-                )?;
-            }
-            if let Some(receipts) = &receipts {
-                ReferenceProtections::inherit(
-                    &mut readback_protections,
-                    receipts.protections.as_ref(),
-                )?;
-            }
 
             let inputs = self
                 .resolve_release_inputs(spec, base.as_ref(), admission.as_ref(), &processing)
@@ -662,7 +620,6 @@ impl Engine {
                     &table,
                     base.as_ref(),
                     evidence_only,
-                    &mut readback_protections,
                     &mut checks,
                     stop,
                 )
@@ -695,21 +652,13 @@ impl Engine {
                 &captured_request,
                 &operation,
                 &mut dataset,
-                &mut readback_protections,
                 &mut checks,
             ))
             .await?;
             backfill::verify_groups(&dataset, &lifecycle.budget, &mut checks).await?;
             evidence::verify(&dataset, &lifecycle.budget, &mut checks).await?;
             let release = self
-                .commit_or_reuse_readback(
-                    spec,
-                    &operation,
-                    dataset,
-                    readback_protections,
-                    &mut checks,
-                    stop,
-                )
+                .commit_or_reuse_readback(spec, &operation, dataset, &mut checks, stop)
                 .await?;
             stop_after(stop, "readback")?;
             if policy.is_some() {
@@ -960,9 +909,6 @@ impl Engine {
         };
         let current_validator = completed.current();
         let release = completed.release;
-        let protections = self
-            .retained_protections(&retained_view, &format!("readback/{}", spec.operation()))
-            .await?;
         if !release.verified
             || &release.id != spec.operation()
             || &release.dataset.dataset != spec.dataset()
@@ -979,20 +925,10 @@ impl Engine {
             ));
         }
         let retained = if current_validator {
-            Retained {
-                value: release,
-                protections,
-            }
+            Retained { value: release }
         } else {
-            self.revalidate_readback(
-                spec,
-                operation,
-                Retained {
-                    value: release,
-                    protections,
-                },
-            )
-            .await?
+            self.revalidate_readback(spec, operation, Retained { value: release })
+                .await?
         };
         // Refresh selection checks the complete dependency graph below.
         // Other selections check retained availability here, once.
@@ -1103,18 +1039,7 @@ impl Engine {
                 dependencies: validation_dependencies,
                 ..processing.value.clone()
             };
-            let mut protections = processing
-                .protections
-                .as_ref()
-                .map(ReferenceProtections::duplicate)
-                .transpose()?;
-            if let Some(related) = related {
-                ReferenceProtections::inherit(&mut protections, related.protections.as_ref())?;
-            }
-            if let Some(receipts) = receipts {
-                ReferenceProtections::inherit(&mut protections, receipts.protections.as_ref())?;
-            }
-            self.complete(spec, operation, phase, protections).await
+            self.complete(spec, operation, phase).await
         })
         .await
     }
@@ -1220,7 +1145,6 @@ impl Engine {
         table: &TablePin,
         base: Option<&ReleasePin>,
         evidence_only: bool,
-        readback_protections: &mut Option<ReferenceProtections>,
         checks: &mut verification::Checks,
         stop: Option<&str>,
     ) -> Result<(BTreeMap<String, TablePin>, BTreeMap<String, ComputedGroup>)> {
@@ -1254,14 +1178,12 @@ impl Engine {
                 captured_request,
                 operation,
                 table,
-                readback_protections.as_ref(),
                 &previous.definition,
                 Some(&input_fields),
                 None,
                 checks,
             ))
             .await?;
-            ReferenceProtections::inherit(readback_protections, prepared.protections.as_ref())?;
             groups.insert(name.clone(), prepared.table);
             computed.insert(
                 name.clone(),
@@ -1308,18 +1230,13 @@ impl Engine {
                         ),
                     ));
                 }
-                let protections = self.retained_protections(&view, &key).await?;
-                ReferenceProtections::inherit(readback_protections, protections.as_ref())?;
             } else {
                 let records = completion_records(
-                    spec.dataset(),
-                    &view,
                     &key,
                     &CompletedGroups::Captured {
                         outputs: completed,
                         source: table.into(),
                     },
-                    readback_protections.as_ref(),
                 )?;
                 lifecycle.commit(&view, records).await?;
             }

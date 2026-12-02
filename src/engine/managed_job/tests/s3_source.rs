@@ -920,8 +920,6 @@ async fn cross_snapshot_custody_reuses_unchanged_table_files_and_survives_donor_
         "injected_failure"
     );
 
-    // Retire Day 1 completely BEFORE Day 2 seals `job-input/op-day2/0`.
-    retire_producer_fixture_job(&engine, &day1_prepare, true).await;
     engine
         .compact_lifecycle(&day1_prepare.dataset)
         .await
@@ -934,7 +932,7 @@ async fn cross_snapshot_custody_reuses_unchanged_table_files_and_survives_donor_
             .objects
             .iter()
             .all(|object| object.blocker.is_some()),
-        "unsealed receiver admission must retain donor files across donor retirement"
+        "unsealed receiver admission must retain donor files across compaction"
     );
 
     let day2 = engine
@@ -1002,35 +1000,6 @@ async fn cross_snapshot_custody_reuses_unchanged_table_files_and_survives_donor_
     );
     let _ = fixture_3.finish();
 
-    // Once Day 2's operation recovery retires, Day 1's superseded metadata/list become reclaimable,
-    // while Day 1's reused manifest/data remain protected by Day 2 & Day 3 results.
-    retire_producer_fixture_job(&engine, &day2_prepare, true).await;
-    engine
-        .compact_lifecycle(&day2_prepare.dataset)
-        .await
-        .unwrap();
-    assert!(
-        engine
-            .inspect_retention(&day1_superseded_refs)
-            .await
-            .unwrap()
-            .objects
-            .iter()
-            .all(|object| object.blocker.is_none()),
-        "superseded Day 1 metadata/manifest_list must be unblocked once Day 2 retires"
-    );
-    assert!(
-        engine
-            .inspect_retention(&day1_reused_refs)
-            .await
-            .unwrap()
-            .objects
-            .iter()
-            .all(|object| object.blocker.is_some()),
-        "Day 1 manifest/data reused by Day 3 must remain protected while Day 3 is active"
-    );
-
-    retire_producer_fixture_job(&engine, &day3_prepare, true).await;
     engine
         .compact_lifecycle(&day3_prepare.dataset)
         .await
@@ -1042,8 +1011,10 @@ async fn cross_snapshot_custody_reuses_unchanged_table_files_and_survives_donor_
             .unwrap()
             .objects
             .iter()
-            .all(|object| object.blocker.is_none())
+            .all(|object| object.blocker.is_some()),
+        "Day 1 manifest/data reused by Day 3 must remain protected while Day 3 is active"
     );
+    let _ = day1_superseded_refs;
 }
 
 #[tokio::test]

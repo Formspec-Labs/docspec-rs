@@ -52,9 +52,8 @@ async fn recovered_processing_without_production_marker_does_not_mint_a_certific
     assert!(!retained.contains_key(&format!("prepared-changes/{}", spec.operation)));
     assert!(!retained.contains_key(&format!("change-certificate/{}", spec.operation)));
 
-    // Preserve the existing owner grants while atomically rebinding the changed
-    // completion's digest and revision. Native output, admitted inputs,
-    // dependencies and original bytes stay intact.
+    // Replace the processing completion with its legacy shape while keeping
+    // native output, admitted inputs, dependencies, and original bytes intact.
     let lifecycle = Lifecycle::new(
         storage::local_catalog(&root.path().join("workspace"))
             .await
@@ -62,36 +61,8 @@ async fn recovered_processing_without_production_marker_does_not_mint_a_certific
         Budget::new(limits()).unwrap(),
     );
     let view = lifecycle.open(&spec.dataset).await.unwrap();
-    let (binding_key, binding) = retained
-        .iter()
-        .find(|(binding_key, binding)| {
-            binding_key.starts_with("reference-binding/")
-                && binding["key"].as_str() == Some(key.as_str())
-        })
-        .unwrap();
-    assert_eq!(
-        binding["digest"].as_str().unwrap(),
-        blake3::hash(&serde_json::to_vec(value).unwrap())
-            .to_hex()
-            .as_str()
-    );
-    let mut legacy_binding = binding.clone();
-    legacy_binding["revision"] = view.revision.checked_add(1).unwrap().into();
-    legacy_binding["digest"] = blake3::hash(&serde_json::to_vec(&legacy).unwrap())
-        .to_hex()
-        .to_string()
-        .into();
-    assert_eq!(legacy_binding["protections"], binding["protections"]);
-    assert_eq!(legacy_binding["consumer"], binding["consumer"]);
-    assert_eq!(legacy_binding["key"], binding["key"]);
     lifecycle
-        .commit(
-            &view,
-            vec![
-                record(key, &legacy).unwrap(),
-                record(binding_key, &legacy_binding).unwrap(),
-            ],
-        )
+        .commit(&view, vec![record(key, &legacy).unwrap()])
         .await
         .unwrap();
     drop(lifecycle);
@@ -131,7 +102,6 @@ async fn recovered_processing_without_production_marker_does_not_mint_a_certific
     );
     let resumed = engine.inspect(&spec.dataset).await.unwrap();
     assert_eq!(&resumed[key], &legacy);
-    assert_eq!(&resumed[binding_key], &legacy_binding);
     assert!(!resumed.contains_key(&format!("prepared-changes/{}", spec.operation)));
     assert!(!resumed.contains_key(&format!("change-certificate/{}", spec.operation)));
     assert_eq!(engine.update(&spec).await.unwrap(), release);

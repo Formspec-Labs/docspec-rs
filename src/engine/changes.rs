@@ -5,12 +5,11 @@ use super::*;
 
 mod certificates;
 mod chain;
-pub(super) use chain::{Chain, Forward, MAX_LINKS};
-mod retirement;
 pub(super) use certificates::{
     PreparedChanges, WRITE_RULES, change_selection, check_applied, check_certificate,
     check_prepared, local_certificate,
 };
+pub(super) use chain::{Chain, Forward, MAX_LINKS};
 
 fn invalid(reason: impl Into<String>) -> Error {
     Error::refusal("invalid_changes", reason)

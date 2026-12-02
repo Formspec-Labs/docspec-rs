@@ -16,27 +16,6 @@ pub(super) struct CompactionCapture {
 pub(super) type Capture = CompactionCapture;
 
 impl Engine {
-    /// Acquires owner reference protections for a compaction table pin and optional release manifest.
-    pub(super) async fn protect_compaction_table(
-        &self,
-        dataset: &Id,
-        table: &TablePin,
-        manifest: Option<&ObjectRef>,
-    ) -> Result<retention::owners::ReferenceProtections> {
-        let budget = &self.inner.lifecycle.budget;
-        let bytes = inputs::metadata_size(
-            &(&table.objects, table.logical_metadata(), manifest),
-            budget.limits.max_metadata_bytes,
-        )?;
-        let _objects_memory = budget.reserve(bytes.saturating_mul(4).saturating_add(4096))?;
-        let mut objects = table.objects.clone();
-        // Logical metadata can belong to another owner after a full rewrite.
-        // It remains required even when none of that owner's data files survive.
-        objects.push(table.logical_metadata().clone());
-        objects.extend(manifest.cloned());
-        self.protect_objects(dataset, &objects).await
-    }
-
     /// Compacts exact live files without changing the logical dataset version.
     ///
     /// Rewrites and verifies under ordinary work admission. Old pins and completed
@@ -135,19 +114,17 @@ impl Engine {
             ));
         }
         let result_key = format!("compaction-result/{}", spec.operation);
-        let (capture, protections) = match self.admit_compaction_capture(spec, &result_key).await? {
+        let capture = match self.admit_compaction_capture(spec, &result_key).await? {
             Ok(admitted) => admitted,
             Err(done) => return Ok(done),
         };
-        let mut prepared = self
-            .prepare_compaction_rewrite(spec, &capture, &protections)
-            .await?;
+        let mut prepared = self.prepare_compaction_rewrite(spec, &capture).await?;
         stop_after(stop, "rewrite")?;
-        self.verify_compaction_rewrite(spec, &capture, &protections, &mut prepared)
+        self.verify_compaction_rewrite(spec, &capture, &mut prepared)
             .await?;
         stop_after(stop, "verification")?;
         if let Some(existing) = self
-            .select_compaction_representation(spec, &capture, &protections, &prepared, &result_key)
+            .select_compaction_representation(spec, &capture, &prepared, &result_key)
             .await?
         {
             return Ok(existing);
@@ -160,12 +137,7 @@ impl Engine {
         &self,
         spec: &CompactionSpec,
         result_key: &str,
-    ) -> Result<
-        std::result::Result<
-            (CompactionCapture, retention::owners::ReferenceProtections),
-            CompactionResult,
-        >,
-    > {
+    ) -> Result<std::result::Result<CompactionCapture, CompactionResult>> {
         let lifecycle = &self.inner.lifecycle;
         let lock = self.lock(&spec.dataset).await;
         let request_key = format!("compaction-request/{}", spec.operation);
@@ -204,13 +176,7 @@ impl Engine {
                         "compaction identity is already bound to another request",
                     ));
                 }
-                let protections = self
-                    .retained_protections(&view, &request_key)
-                    .await?
-                    .ok_or_else(|| {
-                        invalid("compaction admission lacks retained owner protection")
-                    })?;
-                Some((capture, protections))
+                Some(capture)
             } else {
                 None
             }
@@ -218,31 +184,6 @@ impl Engine {
         if let Some(captured) = captured {
             return Ok(Ok(captured));
         }
-        let capture = {
-            let _guard = lock.lock().await;
-            let view = lifecycle.open(&spec.dataset).await?;
-            self.check_operation_available(&view, &spec.version).await?;
-            let release = self
-                .resolve_release(&view, &spec.dataset, &spec.version)
-                .await?;
-            let canonical = release
-                .dataset
-                .groups
-                .get(&spec.group)
-                .ok_or_else(|| invalid("release lacks the requested field group"))?;
-            let source = self
-                .resolve_representation_pin(&view, &spec.group, canonical)
-                .await?;
-            CompactionCapture {
-                spec: spec.clone(),
-                source,
-                manifest: release.manifest,
-            }
-        };
-        // Owner grants are acquired outside consumer locking, before admission.
-        let protections = self
-            .protect_compaction_table(&spec.dataset, &capture.source, Some(&capture.manifest))
-            .await?;
         let _guard = lock.lock().await;
         let view = lifecycle.open(&spec.dataset).await?;
         if let Some(existing) = lifecycle
@@ -254,52 +195,35 @@ impl Engine {
                     "compaction identity is already bound to another request",
                 ));
             }
-            let retained = self
-                .retained_protections(&view, &request_key)
-                .await?
-                .ok_or_else(|| invalid("compaction admission lacks retained owner protection"))?;
-            Ok(Ok((existing, retained)))
-        } else {
-            let release = self
-                .resolve_release(&view, &spec.dataset, &spec.version)
-                .await?;
-            let canonical = release
-                .dataset
-                .groups
-                .get(&spec.group)
-                .ok_or_else(|| invalid("logical group disappeared"))?;
-            if release.manifest != capture.manifest
-                || self
-                    .resolve_representation_pin(&view, &spec.group, canonical)
-                    .await?
-                    != capture.source
-            {
-                return Err(Error::refusal(
-                    "stale_representation",
-                    "representation changed before compaction admission",
-                ));
-            }
-            lifecycle
-                .commit(
-                    &view,
-                    completion_records(
-                        &spec.dataset,
-                        &view,
-                        &request_key,
-                        &capture,
-                        Some(&protections),
-                    )?,
-                )
-                .await?;
-            Ok(Ok((capture, protections)))
+            return Ok(Ok(existing));
         }
+        self.check_operation_available(&view, &spec.version).await?;
+        let release = self
+            .resolve_release(&view, &spec.dataset, &spec.version)
+            .await?;
+        let canonical = release
+            .dataset
+            .groups
+            .get(&spec.group)
+            .ok_or_else(|| invalid("release lacks the requested field group"))?;
+        let source = self
+            .resolve_representation_pin(&view, &spec.group, canonical)
+            .await?;
+        let capture = CompactionCapture {
+            spec: spec.clone(),
+            source,
+            manifest: release.manifest,
+        };
+        lifecycle
+            .commit(&view, completion_records(&request_key, &capture)?)
+            .await?;
+        Ok(Ok(capture))
     }
 
     async fn prepare_compaction_rewrite(
         &self,
         spec: &CompactionSpec,
         capture: &CompactionCapture,
-        protections: &retention::owners::ReferenceProtections,
     ) -> Result<CompactionResult> {
         let lifecycle = &self.inner.lifecycle;
         let lock = self.lock(&spec.dataset).await;
@@ -354,16 +278,7 @@ impl Engine {
             Ok(existing)
         } else {
             lifecycle
-                .commit(
-                    &view,
-                    completion_records(
-                        &spec.dataset,
-                        &view,
-                        &prepared_key,
-                        &candidate,
-                        Some(protections),
-                    )?,
-                )
+                .commit(&view, completion_records(&prepared_key, &candidate)?)
                 .await?;
             Ok(candidate)
         }
@@ -373,7 +288,6 @@ impl Engine {
         &self,
         spec: &CompactionSpec,
         capture: &CompactionCapture,
-        protections: &retention::owners::ReferenceProtections,
         prepared: &mut CompactionResult,
     ) -> Result<()> {
         let lifecycle = &self.inner.lifecycle;
@@ -399,16 +313,7 @@ impl Engine {
             let _guard = lock.lock().await;
             let view = lifecycle.open(&spec.dataset).await?;
             lifecycle
-                .commit(
-                    &view,
-                    completion_records(
-                        &spec.dataset,
-                        &view,
-                        &verified_key,
-                        prepared,
-                        Some(protections),
-                    )?,
-                )
+                .commit(&view, completion_records(&verified_key, prepared)?)
                 .await?;
         }
         Ok(())
@@ -418,15 +323,9 @@ impl Engine {
         &self,
         spec: &CompactionSpec,
         capture: &CompactionCapture,
-        protections: &retention::owners::ReferenceProtections,
         prepared: &CompactionResult,
         result_key: &str,
     ) -> Result<Option<CompactionResult>> {
-        // Selection only needs the replacement, shared files and logical schema.
-        // Keep broader predecessor grants on recovery records, not this authority.
-        let selected_protections = self
-            .protect_compaction_table(&spec.dataset, &prepared.replacement, None)
-            .await?;
         let lifecycle = &self.inner.lifecycle;
         let lock = self.lock(&spec.dataset).await;
         let _guard = lock.lock().await;
@@ -462,20 +361,8 @@ impl Engine {
             capture.source.logical_metadata().digest,
             spec.group
         );
-        let mut records = completion_records(
-            &spec.dataset,
-            &view,
-            &representation_key,
-            prepared,
-            Some(&selected_protections),
-        )?;
-        records.extend(completion_records(
-            &spec.dataset,
-            &view,
-            result_key,
-            prepared,
-            Some(protections),
-        )?);
+        let mut records = completion_records(&representation_key, prepared)?;
+        records.extend(completion_records(result_key, prepared)?);
         lifecycle.commit(&view, records).await?;
         Ok(None)
     }

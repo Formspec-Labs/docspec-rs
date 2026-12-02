@@ -82,17 +82,7 @@ async fn prior_readback(
     completed.validator = version.map(str::to_owned);
     let view = engine.inner.lifecycle.open(&request.dataset).await.unwrap();
     let key = format!("readback/{}", request.operation);
-    let protections = engine.retained_protections(&view, &key).await.unwrap();
-    // A compatibility fixture changes only the typed check identity. The exact
-    // native bytes, public pin, and real protection binding remain unchanged.
-    let records = completion_records(
-        &request.dataset,
-        &view,
-        &key,
-        &completed,
-        protections.as_ref(),
-    )
-    .unwrap();
+    let records = completion_records(&key, &completed).unwrap();
     engine.inner.lifecycle.commit(&view, records).await.unwrap();
     readback(engine, request).await
 }
@@ -160,18 +150,7 @@ async fn new_routine_validator_reuses_exact_processing_and_retires_only_old_chec
         operation.schema_key.as_ref(),
     )
     .unwrap();
-    let protections = engine
-        .retained_protections(&view, &processing_key)
-        .await
-        .unwrap();
-    let records = completion_records(
-        &request.dataset,
-        &view,
-        &old_key,
-        &old,
-        protections.as_ref(),
-    )
-    .unwrap();
+    let records = completion_records(&old_key, &old).unwrap();
     engine.inner.lifecycle.commit(&view, records).await.unwrap();
     let plan = engine.plan(&request).await.unwrap();
     assert!(
@@ -247,23 +226,13 @@ async fn new_routine_validator_reuses_exact_processing_and_retires_only_old_chec
             .unwrap(),
         current
     );
-    let plan = engine
-        .plan_phase_retirement(
-            &request.dataset,
-            &id("old-check"),
-            &[old_key],
-            "end superseded routine check",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&plan).await.unwrap();
     let release = engine.run(&request).await.unwrap();
     assert_eq!(material(&engine, &request.dataset).await, before);
     exact_values(&engine, &release).await;
 }
 
 #[tokio::test]
-async fn older_readback_rechecks_once_after_phase_retirement_and_completed_result_stays_exact() {
+async fn older_readback_rechecks_once_and_completed_result_stays_exact() {
     for version in [None, Some("docspec.dataset-validation.v0")] {
         let (root, engine, request) = fixture().await;
         assert_eq!(
@@ -276,24 +245,6 @@ async fn older_readback_rechecks_once_after_phase_retirement_and_completed_resul
         );
         let before = material(&engine, &request.dataset).await;
         let (old_revision, old) = prior_readback(&engine, &request, version).await;
-        let keys = engine
-            .inspect(&request.dataset)
-            .await
-            .unwrap()
-            .keys()
-            .filter(|key| key.starts_with("phase/"))
-            .cloned()
-            .collect::<Vec<_>>();
-        let plan = engine
-            .plan_phase_retirement(
-                &request.dataset,
-                &id("old-phases"),
-                &keys,
-                "readback owns qualified result",
-            )
-            .await
-            .unwrap();
-        engine.retire_phases(&plan).await.unwrap();
         std::fs::remove_file(&request.input).unwrap();
         drop(engine);
         let engine = Engine::open(root.path().join("workspace"), limits())
@@ -438,9 +389,7 @@ async fn related_readback_requalifies_current_check_without_rewriting_values_or_
         .await
         .unwrap()
         .unwrap();
-    let protections = engine.retained_protections(&view, key).await.unwrap();
-    let records =
-        completion_records(&refresh.dataset, &view, key, &old, protections.as_ref()).unwrap();
+    let records = completion_records(key, &old).unwrap();
     engine.inner.lifecycle.commit(&view, records).await.unwrap();
     let before = material(&engine, &refresh.dataset).await;
     let evidence = engine
@@ -514,80 +463,4 @@ async fn inherited_files_skip_inspection_only_with_the_exact_current_base_acknow
         .unwrap();
     changed.table(source, budget).await.unwrap();
     assert_eq!(changed.report.data_files_checked, Some(1));
-}
-
-#[tokio::test]
-async fn current_readback_survives_upstream_retirement_without_revalidation_or_revival() {
-    let (root, engine, request) = fixture().await;
-    assert_eq!(
-        engine
-            .run_until(&request, "readback")
-            .await
-            .unwrap_err()
-            .code(),
-        "injected_failure"
-    );
-    let (revision, current) = readback(&engine, &request).await;
-    assert!(current.current());
-    let view = engine.inner.lifecycle.open(&request.dataset).await.unwrap();
-    let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
-    let phases = rows
-        .prefix("phase/")
-        .map(|(key, revision, json)| (key.to_owned(), (revision, json.to_owned())))
-        .collect::<BTreeMap<_, _>>();
-    assert!(!phases.is_empty());
-    let keys = phases.keys().cloned().collect::<Vec<_>>();
-    drop(rows);
-    drop(view);
-    let retirement = engine
-        .plan_phase_retirement(
-            &request.dataset,
-            &id("upstream"),
-            &keys,
-            "current readback retains the complete checked result",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&retirement).await.unwrap();
-    std::fs::remove_file(&request.input).unwrap();
-    drop(engine);
-    let engine = Engine::open(root.path().join("workspace"), limits())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine.plan(&request).await.unwrap().required_phases,
-        ["selection"]
-    );
-    assert_eq!(
-        engine
-            .run_until(&request, "readback")
-            .await
-            .unwrap_err()
-            .code(),
-        "injected_failure"
-    );
-    assert_eq!(readback(&engine, &request).await.0, revision);
-    assert_eq!(engine.run(&request).await.unwrap(), current.release);
-    assert_eq!(readback(&engine, &request).await.0, revision);
-    assert_eq!(
-        engine
-            .inner
-            .routine_checks
-            .load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
-    assert_eq!(
-        engine
-            .inner
-            .initial_build_queries
-            .load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
-    let view = engine.inner.lifecycle.open(&request.dataset).await.unwrap();
-    let rows = engine.inner.lifecycle.rows(&view).await.unwrap();
-    let retained = rows
-        .prefix("phase/")
-        .map(|(key, revision, json)| (key.to_owned(), (revision, json.to_owned())))
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(retained, phases);
 }

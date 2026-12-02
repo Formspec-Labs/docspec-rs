@@ -314,10 +314,6 @@ async fn remote_selection_refuses_second_prepared_initial_but_reuses_completed_f
         .await
         .unwrap()
         .unwrap();
-    let protections = local
-        .retained_protections(&view, "readback/second")
-        .await
-        .unwrap();
     let selected = local.run(&first).await.unwrap();
     assert!(second_release.dataset.boundary > selected.dataset.boundary);
     assert_ne!(
@@ -358,7 +354,6 @@ async fn remote_selection_refuses_second_prepared_initial_but_reuses_completed_f
             &operation,
             Retained {
                 value: second_release.clone(),
-                protections,
             },
             None,
         )

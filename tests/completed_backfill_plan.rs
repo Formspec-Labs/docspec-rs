@@ -2,8 +2,8 @@
 
 use super::scalar;
 
-use docspec::{Engine, model::RunSpec};
-use scalar::{fixture, id, input, limits, spec};
+use docspec::Engine;
+use scalar::{fixture, limits, spec};
 
 #[tokio::test]
 async fn completed_retries_skip_unavailable_recovery_inputs_and_preserve_identity() {
@@ -89,64 +89,4 @@ async fn completed_retries_skip_unavailable_recovery_inputs_and_preserve_identit
             object.digest
         );
     }
-}
-
-#[tokio::test]
-async fn completed_plan_honors_own_availability_independently_of_base_availability() {
-    let root = tempfile::tempdir().unwrap();
-    let (engine, base, _) = fixture(root.path(), false).await;
-    let request = spec(&base, "derived", "length", "text_length", "length(text)");
-    let completed = engine.backfill(&request).await.unwrap();
-    let replacement = input(&root.path().join("replacement.parquet"), &[(Some(9), None)]);
-    engine
-        .run(&RunSpec {
-            dataset: request.dataset.clone(),
-            operation: id("replacement"),
-            base: Some(completed.id.clone()),
-            relationship: None,
-            input: replacement.path,
-            expected_digest: replacement.digest,
-            sql: "SELECT * FROM input".into(),
-            definition: "v1".into(),
-            partition_by: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let retirement = engine
-        .plan_availability_retirement(
-            &request.dataset,
-            &id("retire-base"),
-            &base.id,
-            "end independent base availability",
-        )
-        .await
-        .unwrap();
-    engine.retire_availability(&retirement).await.unwrap();
-    assert!(engine.plan_backfill(&request).await.unwrap().completed);
-    assert_eq!(engine.backfill(&request).await.unwrap(), completed);
-
-    let retirement = engine
-        .plan_availability_retirement(
-            &request.dataset,
-            &id("retire-derived"),
-            &request.operation,
-            "end completed Backfill availability",
-        )
-        .await
-        .unwrap();
-    engine.retire_availability(&retirement).await.unwrap();
-    let before = engine.inspect(&request.dataset).await.unwrap();
-    drop(engine);
-    let engine = Engine::open(root.path().join("workspace"), limits())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine.plan_backfill(&request).await.unwrap_err().code(),
-        "availability_retired"
-    );
-    assert_eq!(
-        engine.backfill(&request).await.unwrap_err().code(),
-        "availability_retired"
-    );
-    assert_eq!(engine.inspect(&request.dataset).await.unwrap(), before);
 }

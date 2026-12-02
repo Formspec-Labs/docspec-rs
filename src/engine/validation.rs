@@ -176,13 +176,8 @@ impl Engine {
                 ));
             }
             if !current.current() {
-                let records = completion_records(
-                    spec.dataset(),
-                    &view,
-                    &key,
-                    &ValidatedReadback::stamp(&current.release),
-                    retained.protections.as_ref(),
-                )?;
+                let records =
+                    completion_records(&key, &ValidatedReadback::stamp(&current.release))?;
                 lifecycle.commit(&view, records).await?;
             }
             Ok(retained)

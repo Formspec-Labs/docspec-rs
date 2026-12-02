@@ -281,183 +281,14 @@ async fn publication_intent_replays_and_protects_only_its_live_delivery() {
     );
     assert_publication_replay(&engine, &spec, &frozen).await;
     assert_publication_replay(&engine, &inspect, &frozen).await;
-
-    let original: ManagedJobCommand = serde_json::from_slice(
-        &STANDARD
-            .decode(&selected.admitted_request.bytes_base64)
-            .unwrap(),
-    )
-    .unwrap();
-    let ManagedJobCommand::Prepare(original) = original else {
-        unreachable!()
-    };
-    retire_producer_fixture_job(&engine, &original, true).await;
     engine.compact_lifecycle(&selected.dataset).await.unwrap();
     let targets = [published, private, manifest];
     let inspected = engine.inspect_retention(&targets).await.unwrap();
     for protected in inspected.objects {
-        if protected.object == targets[1] {
-            assert!(protected.blocker.is_none());
-        } else {
-            let blocker = protected.blocker.unwrap();
-            assert_eq!(blocker.key, audit.reference.native_record.key);
-            assert_eq!(blocker.revision, audit.reference.native_record.revision);
-            assert!(Path::new(&protected.object.path).is_file());
-        }
+        assert!(protected.blocker.is_some());
+        assert!(Path::new(&protected.object.path).is_file());
     }
     assert_publication_replay(&engine, &spec, &frozen).await;
-    let plan = engine
-        .plan_publication_intent_retirement(
-            &selected.dataset,
-            &Id::new("retire-release").unwrap(),
-            &selected.operation,
-            "end fixture delivery",
-        )
-        .await
-        .unwrap();
-    let mut wrong = plan.clone();
-    wrong.records[0].revision += 1;
-    assert_eq!(
-        engine
-            .retire_publication_intent(&wrong)
-            .await
-            .unwrap_err()
-            .code(),
-        "invalid_retirement"
-    );
-    let retired = engine.retire_publication_intent(&plan).await.unwrap();
-    engine.compact_lifecycle(&selected.dataset).await.unwrap();
-    assert_eq!(
-        engine.retire_publication_intent(&plan).await.unwrap(),
-        retired
-    );
-    let audit_only = publication_command(&engine, &inspect).await.unwrap();
-    assert_eq!(audit_only.status, PublicationIntentStatus::Retired);
-    assert_eq!(audit_only.intent.as_ref(), Some(audit));
-    assert!(audit_only.payload.is_none());
-    assert_publication_replay(&engine, &spec, &audit_only).await;
-    assert!(
-        !engine
-            .inspect(&selected.dataset)
-            .await
-            .unwrap()
-            .contains_key(&audit.reference.native_record.key)
-    );
-    assert!(
-        engine
-            .inspect_retention(&targets)
-            .await
-            .unwrap()
-            .objects
-            .iter()
-            .all(|object| object.blocker.is_none())
-    );
-}
-
-async fn fill_publication_history(engine: &Engine, dataset: &Id, target: usize) {
-    let lifecycle = &engine.inner.lifecycle;
-    let mut view = lifecycle.open(dataset).await.unwrap();
-    let key = "job-attempt/capacity-filler";
-    let mut filler = Attempt {
-        request_digest: "f".repeat(64),
-        id: Id::new("padding").unwrap(),
-        status: "failed".into(),
-        error: Some(String::new()),
-    };
-    let base = crate::catalog::history_row_bytes(key, &serde_json::to_string(&filler).unwrap());
-    loop {
-        let rows = lifecycle.rows(&view).await.unwrap();
-        let remaining = target.checked_sub(rows.history_bytes()).unwrap();
-        if remaining < base {
-            break;
-        }
-        // Leave room for one final complete row while keeping every batch small.
-        let charge = if remaining <= (24 << 10) + base {
-            remaining
-        } else {
-            24 << 10
-        };
-        filler.error = Some("p".repeat(charge - base));
-        drop(rows);
-        view = lifecycle
-            .commit(&view, vec![record(key, &filler).unwrap()])
-            .await
-            .unwrap();
-    }
-}
-
-#[tokio::test]
-async fn publication_intent_reserves_retirement_room_through_a_cold_open() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("input.jsonl"),
-        b"{\"id\":1,\"amount\":10}\n{\"id\":2,\"amount\":20}\n",
-    )
-    .unwrap();
-    let mut bounds = limits();
-    bounds.max_metadata_bytes = 256 << 10;
-    let host = root.path().join("host");
-    let engine = Engine::open(host.clone(), bounds.clone()).await.unwrap();
-    let selected = select_publication_fixture(&engine, root.path(), "near-cap", None).await;
-    let mut spec = publication_freeze_spec(&engine, root.path(), &selected).await;
-    spec["expected_pointer"] = json!({"kind":"absent"});
-    fill_publication_history(
-        &engine,
-        &selected.dataset,
-        bounds.max_metadata_bytes - (48 << 10),
-    )
-    .await;
-    let frozen = publication_command(&engine, &spec).await.unwrap();
-    let lifecycle = &engine.inner.lifecycle;
-    let view = lifecycle.open(&selected.dataset).await.unwrap();
-    let rows = lifecycle.rows(&view).await.unwrap();
-    let reserve = crate::engine::retention::publication::future_bytes(
-        &rows.values,
-        &view,
-        view.revision,
-        &lifecycle.budget,
-    )
-    .unwrap();
-    assert!(reserve > 24 << 10 && reserve < 32 << 10);
-    drop(rows);
-    fill_publication_history(
-        &engine,
-        &selected.dataset,
-        bounds.max_metadata_bytes - reserve,
-    )
-    .await;
-    let view = lifecycle.open(&selected.dataset).await.unwrap();
-    let ordinary = record("job-active/extra", Id::new("a".repeat(128)).unwrap()).unwrap();
-    assert_eq!(
-        lifecycle
-            .commit(&view, vec![ordinary])
-            .await
-            .unwrap_err()
-            .code(),
-        "metadata_capacity"
-    );
-    engine.shutdown().await.unwrap();
-    drop(engine);
-
-    let engine = Engine::open(host, bounds).await.unwrap();
-    let inspect =
-        json!({"action":"inspect","dataset":selected.dataset,"operation":selected.operation});
-    assert_publication_replay(&engine, &inspect, &frozen).await;
-    let plan = engine
-        .plan_publication_intent_retirement(
-            &selected.dataset,
-            &Id::new("near-cap-retirement").unwrap(),
-            &selected.operation,
-            "end near-cap fixture delivery",
-        )
-        .await
-        .unwrap();
-    engine.retire_publication_intent(&plan).await.unwrap();
-    engine.compact_lifecycle(&selected.dataset).await.unwrap();
-    let after = publication_command(&engine, &inspect).await.unwrap();
-    assert_eq!(after.status, PublicationIntentStatus::Retired);
-    assert_eq!(after.intent, frozen.intent);
-    assert!(after.payload.is_none());
 }
 
 fn limits() -> Limits {
@@ -1125,64 +956,8 @@ async fn producer_proof_preseal_retry_keeps_original_definition_after_adoption_m
     );
 }
 
-pub(super) async fn retire_producer_fixture_job(
-    engine: &Engine,
-    request: &ManagedJobPrepare,
-    availability: bool,
-) {
-    let records = engine.inspect(&request.dataset).await.unwrap();
-    let input_prefix = format!("job-input/{}/", request.operation);
-    let keys = records
-        .iter()
-        .filter(|(key, value)| {
-            super::super::retention::retirement::completion_key(key)
-                && (key.starts_with(&input_prefix)
-                    || value["operation"] == request.operation.as_str())
-        })
-        .map(|(key, _)| key.clone())
-        .collect::<Vec<_>>();
-    if !keys.is_empty() {
-        let phases = engine
-            .plan_phase_retirement(
-                &request.dataset,
-                &Id::new(format!("{}-phases", request.operation)).unwrap(),
-                &keys,
-                "end fixture phase recovery",
-            )
-            .await
-            .unwrap();
-        engine.retire_phases(&phases).await.unwrap();
-    }
-    let recovery = engine
-        .plan_operation_retirement(
-            &request.dataset,
-            &Id::new(format!("{}-recovery", request.operation)).unwrap(),
-            &request.operation,
-            "end fixture operation recovery",
-        )
-        .await
-        .unwrap();
-    engine.retire_operation(&recovery).await.unwrap();
-    if availability {
-        retire_producer_fixture_result(engine, request).await;
-    }
-}
-
-async fn retire_producer_fixture_result(engine: &Engine, request: &ManagedJobPrepare) {
-    let plan = engine
-        .plan_availability_retirement(
-            &request.dataset,
-            &Id::new(format!("{}-availability", request.operation)).unwrap(),
-            &request.operation,
-            "end fixture result availability",
-        )
-        .await
-        .unwrap();
-    engine.retire_availability(&plan).await.unwrap();
-}
-
 #[tokio::test]
-async fn producer_model_grant_survives_donor_retirement_before_model_work() {
+async fn producer_model_grant_reuses_donor_without_copy_after_cold_reopen() {
     let root = tempfile::tempdir().unwrap();
     let engine = Engine::open(root.path().join("host"), limits())
         .await
@@ -1224,7 +999,6 @@ async fn producer_model_grant_survives_donor_retirement_before_model_work() {
             .any(|object| object.path.ends_with("/producer-static.json"))
     );
     assert!(retained.contains(&proof.candidate.as_ref().unwrap().manifest));
-    retire_producer_fixture_job(&engine, &fixture.proof, true).await;
     assert!(
         engine
             .inspect_retention(&retained)
@@ -1264,7 +1038,6 @@ async fn producer_model_grant_survives_donor_retirement_before_model_work() {
                 .to_string_lossy()
                 .starts_with("snapshot-"))
     );
-    retire_producer_fixture_job(&engine, &fixture.model, false).await;
     assert!(
         engine
             .inspect_retention(&retained)
@@ -1273,16 +1046,6 @@ async fn producer_model_grant_survives_donor_retirement_before_model_work() {
             .objects
             .iter()
             .all(|object| object.blocker.is_some())
-    );
-    retire_producer_fixture_result(&engine, &fixture.model).await;
-    assert!(
-        engine
-            .inspect_retention(&retained)
-            .await
-            .unwrap()
-            .objects
-            .iter()
-            .all(|object| object.blocker.is_none())
     );
 }
 
@@ -1464,95 +1227,6 @@ async fn selected_snapshot_metadata_seals_survive_a_later_missing_manifest() {
 }
 
 #[tokio::test]
-async fn selected_snapshot_custody_roots_end_at_existing_phase_and_operation_retirement() {
-    let root = tempfile::tempdir().unwrap();
-    let command = snapshot_request(root.path(), "snapshot-retire").await;
-    let ManagedJobCommand::Prepare(request) = &command else {
-        panic!()
-    };
-    let engine = Engine::open(root.path().join("host"), limits())
-        .await
-        .unwrap();
-    *engine.inner.job_stop_after.lock().await = Some("job-input/snapshot-retire/0".into());
-    assert_eq!(
-        engine
-            .managed_job(command.clone())
-            .await
-            .unwrap_err()
-            .code(),
-        "injected_failure"
-    );
-    let records = engine.inspect(&request.dataset).await.unwrap();
-    let members = records
-        .iter()
-        .filter(|(key, _)| key.starts_with("job-snapshot-member/"))
-        .map(|(_, value)| {
-            serde_json::from_value::<ObjectRef>(value["object"]["retained"].clone()).unwrap()
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        engine
-            .inspect_retention(&members)
-            .await
-            .unwrap()
-            .objects
-            .iter()
-            .all(|object| object.blocker.is_some())
-    );
-    engine
-        .abandon(
-            &request.dataset,
-            &request.operation,
-            "end deliberately interrupted snapshot fixture",
-        )
-        .await
-        .unwrap();
-    let keys = records
-        .keys()
-        .filter(|key| super::super::retention::retirement::completion_key(key))
-        .cloned()
-        .collect::<Vec<_>>();
-    assert!(keys.iter().any(|key| key.starts_with("job-snapshot-plan/")));
-    assert!(
-        keys.iter()
-            .any(|key| key.starts_with("job-snapshot-member/"))
-    );
-    let phases = engine
-        .plan_phase_retirement(
-            &request.dataset,
-            &Id::new("snapshot-phases").unwrap(),
-            &keys,
-            "end input phase recovery",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&phases).await.unwrap();
-    let operation = engine
-        .plan_operation_retirement(
-            &request.dataset,
-            &Id::new("snapshot-operation").unwrap(),
-            &request.operation,
-            "end abandoned operation recovery",
-        )
-        .await
-        .unwrap();
-    engine.retire_operation(&operation).await.unwrap();
-    assert!(
-        engine
-            .inspect_retention(&members)
-            .await
-            .unwrap()
-            .objects
-            .iter()
-            .all(|object| object.blocker.is_none())
-    );
-    assert_eq!(
-        engine.managed_job(command).await.unwrap_err().code(),
-        "operation_abandoned"
-    );
-}
-
-#[tokio::test]
 async fn selected_snapshot_custody_refuses_wrong_native_pins_and_original_metadata_bytes() {
     let root = tempfile::tempdir().unwrap();
     let base = snapshot_request(root.path(), "pin-source").await;
@@ -1608,7 +1282,7 @@ async fn selected_snapshot_custody_refuses_wrong_native_pins_and_original_metada
 }
 
 #[tokio::test]
-async fn input_custody_grant_survives_donor_retirement_before_input_seal() {
+async fn input_custody_grant_reuses_donor_without_copy_after_cold_reopen() {
     let root = tempfile::tempdir().unwrap();
     let original = snapshot_request(root.path(), "custody-donor").await;
     let engine = Engine::open(root.path().join("host"), limits())
@@ -1637,41 +1311,6 @@ async fn input_custody_grant_survives_donor_retirement_before_input_seal() {
     let admitted: Admission =
         serde_json::from_value(records["job-operation/custody-receiver"].clone()).unwrap();
     let source_objects = input_custody::input_objects(&admitted.input_grants["raw"]);
-    let keys = records
-        .keys()
-        .filter(|key| super::super::retention::retirement::completion_key(key))
-        .cloned()
-        .collect::<Vec<_>>();
-    let phases = engine
-        .plan_phase_retirement(
-            &receiving.dataset,
-            &Id::new("donor-phases").unwrap(),
-            &keys,
-            "end donor phase recovery",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&phases).await.unwrap();
-    let availability = engine
-        .plan_availability_retirement(
-            &receiving.dataset,
-            &Id::new("donor-availability").unwrap(),
-            &reference.operation,
-            "end donor result availability",
-        )
-        .await
-        .unwrap();
-    engine.retire_availability(&availability).await.unwrap();
-    let recovery = engine
-        .plan_operation_retirement(
-            &receiving.dataset,
-            &Id::new("donor-recovery").unwrap(),
-            &reference.operation,
-            "end donor operation recovery",
-        )
-        .await
-        .unwrap();
-    engine.retire_operation(&recovery).await.unwrap();
     assert!(
         engine
             .inspect_retention(&source_objects)
@@ -1726,38 +1365,6 @@ async fn input_custody_grant_survives_donor_retirement_before_input_seal() {
                 .starts_with("snapshot-")),
         "receiving operation must not copy raw snapshot objects"
     );
-    let records = engine.inspect(&receiving.dataset).await.unwrap();
-    let keys = records
-        .iter()
-        .filter(|(key, value)| {
-            super::super::retention::retirement::completion_key(key)
-                && (key.starts_with("job-input/custody-receiver/")
-                    || value
-                        .get("operation")
-                        .is_some_and(|value| value == "custody-receiver"))
-        })
-        .map(|(key, _)| key.clone())
-        .collect::<Vec<_>>();
-    let phases = engine
-        .plan_phase_retirement(
-            &receiving.dataset,
-            &Id::new("receiver-phases").unwrap(),
-            &keys,
-            "end receiving phase recovery",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&phases).await.unwrap();
-    let recovery = engine
-        .plan_operation_retirement(
-            &receiving.dataset,
-            &Id::new("receiver-recovery").unwrap(),
-            &receiving.operation,
-            "end receiving operation recovery",
-        )
-        .await
-        .unwrap();
-    engine.retire_operation(&recovery).await.unwrap();
     assert!(
         engine
             .inspect_retention(&source_objects)
@@ -1765,27 +1372,7 @@ async fn input_custody_grant_survives_donor_retirement_before_input_seal() {
             .unwrap()
             .objects
             .iter()
-            .all(|object| object.blocker.is_some()),
-        "result availability independently owns data and original provenance"
-    );
-    let availability = engine
-        .plan_availability_retirement(
-            &receiving.dataset,
-            &Id::new("receiver-availability").unwrap(),
-            &receiving.operation,
-            "end receiving result availability",
-        )
-        .await
-        .unwrap();
-    engine.retire_availability(&availability).await.unwrap();
-    assert!(
-        engine
-            .inspect_retention(&source_objects)
-            .await
-            .unwrap()
-            .objects
-            .iter()
-            .all(|object| object.blocker.is_none())
+            .all(|object| object.blocker.is_some())
     );
 }
 

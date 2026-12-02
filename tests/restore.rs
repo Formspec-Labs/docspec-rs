@@ -235,16 +235,6 @@ async fn repeated_points_reuse_source_backups_and_do_not_clone_backup_trees() {
         sizes[5] <= sizes[0] * 11,
         "checkpoint closure grew recursively: {sizes:?}"
     );
-    let retirement = engine
-        .plan_restore_point_retirement(
-            &id("comments"),
-            &id("retire-first"),
-            &[id("point0")],
-            "later points retain shared backup bytes",
-        )
-        .await
-        .unwrap();
-    engine.retire_restore_points(&retirement).await.unwrap();
     let first_backup = first_backup.unwrap();
     let inspection = engine
         .inspect_retention(std::slice::from_ref(&first_backup))
@@ -252,112 +242,6 @@ async fn repeated_points_reuse_source_backups_and_do_not_clone_backup_trees() {
         .unwrap();
     assert!(inspection.objects[0].blocker.is_some());
     storage::verify_object(&first_backup).unwrap();
-}
-
-#[cfg(feature = "test-util")]
-#[tokio::test]
-async fn interrupted_shared_capture_protects_reuse_after_older_point_retires() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("workspace");
-    let engine = Engine::open(&workspace, limits()).await.unwrap();
-    engine
-        .run(&spec(root.path(), "original", &[(Some(1), None)]))
-        .await
-        .unwrap();
-    let first = engine
-        .create_restore_point(&id("comments"), &id("first"))
-        .await
-        .unwrap();
-    let shared = point(&first).objects[0].backup.clone();
-    assert_eq!(
-        engine
-            .create_restore_point_until(&id("checkpoints"), &id("second"), "restore-manifest")
-            .await
-            .unwrap_err()
-            .code(),
-        "injected_failure"
-    );
-    let plan = engine
-        .plan_restore_point_retirement(
-            &id("comments"),
-            &id("retire-first"),
-            &[id("first")],
-            "temporary capture root preserves reused bytes",
-        )
-        .await
-        .unwrap();
-    engine.retire_restore_points(&plan).await.unwrap();
-    let protected = engine
-        .inspect_retention(std::slice::from_ref(&shared))
-        .await
-        .unwrap();
-    assert!(protected.objects[0].blocker.is_some());
-    let second = engine
-        .create_restore_point(&id("checkpoints"), &id("second"))
-        .await
-        .unwrap();
-    assert!(
-        point(&second)
-            .objects
-            .iter()
-            .any(|object| object.backup == shared)
-    );
-    let records = engine.inspect(&id("checkpoints")).await.unwrap();
-    let reuse: docspec::restore::RestoreReuse =
-        serde_json::from_value(records["restore-reuse/second"].clone()).unwrap();
-    assert!(reuse.objects.is_empty());
-}
-
-#[cfg(feature = "test-util")]
-#[tokio::test]
-async fn explicitly_retired_shared_preparation_refuses_same_point_retry() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("workspace");
-    let engine = Engine::open(&workspace, limits()).await.unwrap();
-    engine
-        .run(&spec(root.path(), "original", &[(Some(1), None)]))
-        .await
-        .unwrap();
-    engine
-        .create_restore_point(&id("comments"), &id("first"))
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .create_restore_point_until(&id("checkpoints"), &id("second"), "restore-manifest")
-            .await
-            .unwrap_err()
-            .code(),
-        "injected_failure"
-    );
-    let before = engine.inspect(&id("checkpoints")).await.unwrap();
-    let reuse: docspec::restore::RestoreReuse =
-        serde_json::from_value(before["restore-reuse/second"].clone()).unwrap();
-    assert!(!reuse.objects.is_empty());
-    let plan = engine
-        .plan_phase_retirement(
-            &id("checkpoints"),
-            &id("abandon-second"),
-            &["restore-reuse/second".into()],
-            "explicitly end shared preparation recovery",
-        )
-        .await
-        .unwrap();
-    let receipt = engine.retire_phases(&plan).await.unwrap();
-    assert_eq!(engine.retire_phases(&plan).await.unwrap(), receipt);
-    let retired = engine.inspect(&id("checkpoints")).await.unwrap();
-    for _ in 0..2 {
-        assert_eq!(
-            engine
-                .create_restore_point(&id("checkpoints"), &id("second"))
-                .await
-                .unwrap_err()
-                .code(),
-            "restore_attempt_retired"
-        );
-        assert_eq!(engine.inspect(&id("checkpoints")).await.unwrap(), retired);
-    }
-    assert!(!retired.contains_key("restore-point/second"));
 }
 
 fn limits() -> Limits {
@@ -563,21 +447,6 @@ async fn scalar_origins_restore_after_file_prepared_and_validation_retirement() 
     for prefix in prefixes {
         assert!(records.keys().any(|key| key.starts_with(prefix)));
     }
-    let keys = records
-        .keys()
-        .filter(|key| prefixes.iter().any(|prefix| key.starts_with(prefix)))
-        .cloned()
-        .collect::<Vec<_>>();
-    let retirement = engine
-        .plan_phase_retirement(
-            &request.dataset,
-            &id("retire-scalar-recovery"),
-            &keys,
-            "selected scalar result retains its original execution metadata",
-        )
-        .await
-        .unwrap();
-    engine.retire_phases(&retirement).await.unwrap();
     let reference = engine
         .create_restore_point(&request.dataset, &id("scalar-point"))
         .await
@@ -765,84 +634,6 @@ fn delayed_writer_child() {
                 .unwrap();
         engine.run(&request).await.unwrap();
     });
-}
-
-#[tokio::test]
-async fn explicit_retirement_ends_restore_admission_and_preserves_creation_evidence() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("workspace");
-    let engine = Engine::open(&workspace, limits()).await.unwrap();
-    engine
-        .run(&spec(root.path(), "original", &[(Some(1), None)]))
-        .await
-        .unwrap();
-    let reference = engine
-        .create_restore_point(&id("comments"), &id("point"))
-        .await
-        .unwrap();
-    let captured = point(&reference);
-    let backups = std::iter::once(reference.manifest.clone())
-        .chain(std::iter::once(captured.catalog))
-        .chain(captured.objects.into_iter().map(|object| object.backup))
-        .collect::<Vec<_>>();
-    assert!(
-        engine
-            .inspect_retention(&backups)
-            .await
-            .unwrap()
-            .objects
-            .iter()
-            .all(|object| object.blocker.is_some())
-    );
-    let plan = engine
-        .plan_restore_point_retirement(
-            &id("comments"),
-            &id("end-recovery"),
-            &[id("point")],
-            "end fixture recovery promise",
-        )
-        .await
-        .unwrap();
-    let retired = engine.retire_restore_points(&plan).await.unwrap();
-    assert_eq!(engine.retire_restore_points(&plan).await.unwrap(), retired);
-    assert!(
-        engine
-            .inspect_retention(&backups)
-            .await
-            .unwrap()
-            .objects
-            .iter()
-            .all(|object| object.blocker.is_none())
-    );
-    assert!(
-        engine
-            .inspect(&id("comments"))
-            .await
-            .unwrap()
-            .contains_key("restore-materialized/point")
-    );
-    assert_eq!(
-        engine
-            .create_restore_point(&id("comments"), &id("point"))
-            .await
-            .unwrap_err()
-            .code(),
-        "restore_point_retired"
-    );
-    drop(engine);
-    for import in [false, true] {
-        assert_eq!(
-            Engine::restore_local(&workspace, &reference, limits(), import)
-                .await
-                .unwrap_err()
-                .code(),
-            "restore_point_retired"
-        );
-    }
-    assert!(!workspace.join("catalog-current.json").exists());
-    for backup in backups {
-        storage::verify_object(&backup).unwrap();
-    }
 }
 
 #[tokio::test]

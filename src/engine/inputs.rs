@@ -56,10 +56,9 @@ impl Engine {
                 ));
             }
         }
-        let mut release_memory = lifecycle
+        let release_memory = lifecycle
             .budget
             .reserve(lifecycle.budget.limits.max_metadata_bytes.saturating_mul(8))?;
-        let mut releases = Vec::with_capacity(seal.members.len());
         let mut release_bytes = 0usize;
         let expected = SourceRelationship::Coupled {
             family: seal.family.clone(),
@@ -77,17 +76,8 @@ impl Engine {
                 lifecycle.budget.limits.max_metadata_bytes,
             )?);
             check_size(release_bytes, lifecycle.budget.limits.max_metadata_bytes)?;
-            releases.push(release);
         }
-        // Decoding is finished. Retain a size-based allowance for these pins
-        // while the collector separately admits its metadata traversal.
-        let retained_memory = release_memory
-            .split(release_bytes.saturating_mul(4))
-            .ok_or_else(capacity)?;
         drop(release_memory);
-        let protections = self.protect_releases(&seal.family, &releases).await?;
-        drop(releases);
-        drop(retained_memory);
         let mut datasets: BTreeSet<_> = seal.members.keys().cloned().collect();
         datasets.insert(seal.family.clone());
         let _guards = self.lock_inputs(datasets).await;
@@ -117,9 +107,7 @@ impl Engine {
                 return Err(invalid_relationship());
             }
         }
-        let claim = record(&key, seal)?;
-        let binding = protections.binding(&seal.family, &view, &key, &claim.1)?;
-        let mut records = vec![claim, binding];
+        let mut records = vec![record(&key, seal)?];
         if family.is_none() {
             records.push(record("family-members", members)?);
         }
@@ -147,7 +135,6 @@ impl Engine {
         }
         self.check_generation_available(view, &seal.generation)
             .await?;
-        self.check_reference_binding(view, &key).await?;
         Ok(Some(previous))
     }
 

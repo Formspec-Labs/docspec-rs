@@ -280,101 +280,8 @@ async fn summary_history_preserves_untouched_groups_and_recomputes_same_group_me
     assert_eq!(aggregation::values(&engine, &rebuilt, false).await, values);
 }
 
-#[cfg(feature = "test-util")]
 #[tokio::test]
-async fn completed_processing_resumes_after_optional_input_history_retirement() {
-    let root = TempDir::new().unwrap();
-    let (engine, left, right) = fixture(root.path()).await;
-    let first = engine.refresh(&recipe(&left, &right)).await.unwrap();
-    let right = incremental::update(
-        &engine,
-        root.path(),
-        &right,
-        "new-match",
-        &[row(Some(9), Some(9), "new-partner")],
-        &[],
-    )
-    .await;
-    let certified = engine
-        .change_certificate(&right.version_ref())
-        .await
-        .unwrap()
-        .unwrap();
-    let spec = next_join(&first, &left, &right, "interrupted");
-    assert_eq!(
-        engine
-            .refresh_until(&spec, "processing")
-            .await
-            .unwrap_err()
-            .code(),
-        "injected_failure"
-    );
-    let completed = engine.inspect(&spec.dataset).await.unwrap();
-    let processing = completed
-        .iter()
-        .filter(|(key, _)| key.starts_with("phase/refresh/") && key.ends_with("/processing"))
-        .filter(|(_, value)| {
-            let phase: docspec::model::PhaseResult =
-                serde_json::from_value((*value).clone()).unwrap();
-            phase.operation == spec.operation && phase.phase == "processing"
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        processing.len(),
-        1,
-        "retain the interrupted operation's exact processing record"
-    );
-    let retirement = engine
-        .plan_change_retirement(
-            &right.dataset.dataset,
-            &id("retire-optional"),
-            std::slice::from_ref(&right.id),
-            "end optional history after consumer processing completes",
-        )
-        .await
-        .unwrap();
-    engine.retire_changes(&retirement).await.unwrap();
-    assert!(
-        engine
-            .change_certificate(&right.version_ref())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    // Only the retired optional descriptor is damaged; captured endpoints remain intact.
-    std::fs::write(
-        &certified.certificate.descriptor.path,
-        b"retired optional history",
-    )
-    .unwrap();
-    let plan = engine.plan_refresh(&spec).await.unwrap();
-    assert!(
-        plan.reusable_phases
-            .iter()
-            .any(|phase| phase == "processing")
-    );
-    assert!(
-        !plan
-            .required_phases
-            .iter()
-            .any(|phase| phase == "processing")
-    );
-    let refreshed = engine.refresh(&spec).await.unwrap();
-    let resumed = engine.inspect(&spec.dataset).await.unwrap();
-    for (key, value) in processing {
-        assert_eq!(resumed.get(key), Some(value));
-    }
-    check(
-        &engine,
-        &refreshed,
-        &oracle(&left, &right, &join(&spec).join).await,
-    )
-    .await;
-    assert_eq!(engine.refresh(&spec).await.unwrap(), refreshed);
-}
-
-#[tokio::test]
-async fn invalid_active_history_refuses_but_retired_history_falls_back_on_same_operation() {
+async fn invalid_active_history_refuses_without_creating_processing_completion() {
     let root = TempDir::new().unwrap();
     let (engine, left, right) = fixture(root.path()).await;
     let first = engine.refresh(&recipe(&left, &right)).await.unwrap();
@@ -413,37 +320,8 @@ async fn invalid_active_history_refuses_but_retired_history_falls_back_on_same_o
             }),
         "invalid history must not create a reusable processing completion"
     );
-    // Restore the test-owned object before ending its optional history lifetime.
+    // Restoring the valid history descriptor allows the same operation to complete.
     std::fs::write(descriptor, &retained).unwrap();
-    let retirement = engine
-        .plan_change_retirement(
-            &right.dataset.dataset,
-            &id("retire-before-processing"),
-            std::slice::from_ref(&right.id),
-            "end optional history before retrying captured processing",
-        )
-        .await
-        .unwrap();
-    engine.retire_changes(&retirement).await.unwrap();
-    assert!(
-        engine
-            .change_certificate(&right.version_ref())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let plan = engine.plan_refresh(&spec).await.unwrap();
-    assert!(
-        plan.required_phases
-            .iter()
-            .any(|phase| phase == "processing")
-    );
-    assert!(
-        !plan
-            .reusable_phases
-            .iter()
-            .any(|phase| phase == "processing")
-    );
     let refreshed = engine.refresh(&spec).await.unwrap();
     check(
         &engine,
