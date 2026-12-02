@@ -2,12 +2,14 @@
 // Rust guideline compliant 2026-02-21
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::evidence::{sha256_hex, valid_sha256_hex};
 use crate::json_admission::{parse_json_slice, parse_json_str};
@@ -15,6 +17,9 @@ use crate::{Error, Result};
 
 /// Canonical schema version for derived sub-frontier leaf anchors.
 pub const LEAF_ANCHOR_SCHEMA_VERSION: &str = "leaf-anchor/1";
+
+/// Maximum cumulative UTF-8 byte length permitted in one Arrow `Utf8` column (`i32::MAX`).
+pub const MAX_ARROW_STRING_COLUMN_BYTES: usize = i32::MAX as usize;
 
 /// Provenance confidence level of a derived sub-frontier leaf anchor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -58,8 +63,10 @@ impl LeafAnchorConfidence {
 /// Primary documents stay unchanged at publisher-asserted boundaries; sub-frontier
 /// typographical subdivisions live only in this rebuildable collection keyed by
 /// `(parent_id, sub_path)` / `anchor_path` (never surrogate UUIDs).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Deserialization accepts strictly JSON object mappings (refusing positional JSON arrays,
+/// missing fields, duplicate fields, and unknown fields) in exact parity with `spicy-docs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LeafAnchor {
     /// Must equal [`LEAF_ANCHOR_SCHEMA_VERSION`] (`"leaf-anchor/1"`).
     pub schema_version: String,
@@ -67,7 +74,7 @@ pub struct LeafAnchor {
     pub anchor_path: String,
     /// Canonical identifier of the unchanged parent document or provision record.
     pub parent_id: String,
-    /// Typographical subdivision path beneath `parent_id` (e.g., `"(d)(6)(iii)"` or `"d/6/iii"`).
+    /// Chained parenthesized typographical subdivision path beneath `parent_id` (e.g., `"(d)(6)(iii)"`).
     pub sub_path: String,
     /// Inclusive 0-based Unicode code-point start offset in `parent_body`.
     pub char_start: usize,
@@ -83,11 +90,144 @@ pub struct LeafAnchor {
     pub parent_body_sha256: String,
 }
 
+impl<'de> Deserialize<'de> for LeafAnchor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        const FIELDS: &[&str] = &[
+            "schema_version",
+            "anchor_path",
+            "parent_id",
+            "sub_path",
+            "char_start",
+            "char_end",
+            "anchor_text",
+            "confidence",
+            "extractor_version",
+            "parent_body_sha256",
+        ];
+
+        struct LeafAnchorVisitor;
+
+        impl<'de> Visitor<'de> for LeafAnchorVisitor {
+            type Value = LeafAnchor;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a leaf-anchor/1 JSON object mapping")
+            }
+
+            // Intentionally omit `visit_seq` so positional JSON arrays `[...]` are refused.
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut schema_version: Option<String> = None;
+                let mut anchor_path: Option<String> = None;
+                let mut parent_id: Option<String> = None;
+                let mut sub_path: Option<String> = None;
+                let mut char_start: Option<usize> = None;
+                let mut char_end: Option<usize> = None;
+                let mut anchor_text: Option<String> = None;
+                let mut confidence: Option<LeafAnchorConfidence> = None;
+                let mut extractor_version: Option<String> = None;
+                let mut parent_body_sha256: Option<String> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schema_version" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schema_version"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "anchor_path" => {
+                            if anchor_path.is_some() {
+                                return Err(de::Error::duplicate_field("anchor_path"));
+                            }
+                            anchor_path = Some(map.next_value()?);
+                        }
+                        "parent_id" => {
+                            if parent_id.is_some() {
+                                return Err(de::Error::duplicate_field("parent_id"));
+                            }
+                            parent_id = Some(map.next_value()?);
+                        }
+                        "sub_path" => {
+                            if sub_path.is_some() {
+                                return Err(de::Error::duplicate_field("sub_path"));
+                            }
+                            sub_path = Some(map.next_value()?);
+                        }
+                        "char_start" => {
+                            if char_start.is_some() {
+                                return Err(de::Error::duplicate_field("char_start"));
+                            }
+                            char_start = Some(map.next_value()?);
+                        }
+                        "char_end" => {
+                            if char_end.is_some() {
+                                return Err(de::Error::duplicate_field("char_end"));
+                            }
+                            char_end = Some(map.next_value()?);
+                        }
+                        "anchor_text" => {
+                            if anchor_text.is_some() {
+                                return Err(de::Error::duplicate_field("anchor_text"));
+                            }
+                            anchor_text = Some(map.next_value()?);
+                        }
+                        "confidence" => {
+                            if confidence.is_some() {
+                                return Err(de::Error::duplicate_field("confidence"));
+                            }
+                            confidence = Some(map.next_value()?);
+                        }
+                        "extractor_version" => {
+                            if extractor_version.is_some() {
+                                return Err(de::Error::duplicate_field("extractor_version"));
+                            }
+                            extractor_version = Some(map.next_value()?);
+                        }
+                        "parent_body_sha256" => {
+                            if parent_body_sha256.is_some() {
+                                return Err(de::Error::duplicate_field("parent_body_sha256"));
+                            }
+                            parent_body_sha256 = Some(map.next_value()?);
+                        }
+                        unknown => return Err(de::Error::unknown_field(unknown, FIELDS)),
+                    }
+                }
+
+                Ok(LeafAnchor {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schema_version"))?,
+                    anchor_path: anchor_path
+                        .ok_or_else(|| de::Error::missing_field("anchor_path"))?,
+                    parent_id: parent_id.ok_or_else(|| de::Error::missing_field("parent_id"))?,
+                    sub_path: sub_path.ok_or_else(|| de::Error::missing_field("sub_path"))?,
+                    char_start: char_start.ok_or_else(|| de::Error::missing_field("char_start"))?,
+                    char_end: char_end.ok_or_else(|| de::Error::missing_field("char_end"))?,
+                    anchor_text: anchor_text
+                        .ok_or_else(|| de::Error::missing_field("anchor_text"))?,
+                    confidence: confidence.ok_or_else(|| de::Error::missing_field("confidence"))?,
+                    extractor_version: extractor_version
+                        .ok_or_else(|| de::Error::missing_field("extractor_version"))?,
+                    parent_body_sha256: parent_body_sha256
+                        .ok_or_else(|| de::Error::missing_field("parent_body_sha256"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(LeafAnchorVisitor)
+    }
+}
+
 impl LeafAnchor {
     /// Constructs a canonical verified [`LeafAnchor`] from a parent body and Unicode code-point span.
     ///
+    /// Computes the parent body index and SHA-256 digest once per call.
+    ///
     /// # Errors
-    /// Refuses invalid identifiers, out-of-range offsets, or spans whose head lacks the terminal label.
+    /// Refuses invalid identifiers, malformed `sub_path`, out-of-range offsets, or spans whose
+    /// trimmed head lacks the parenthesized terminal label token.
     pub fn build(
         parent_id: impl Into<String>,
         sub_path: impl Into<String>,
@@ -100,7 +240,8 @@ impl LeafAnchor {
         let parent_id = parent_id.into();
         let sub_path = sub_path.into();
         let extractor_version = extractor_version.into();
-        let slice = slice_by_char_offsets(parent_body, char_start, char_end).ok_or_else(|| {
+        let index = CharOffsetIndex::new(parent_body);
+        let slice = index.slice(char_start, char_end).ok_or_else(|| {
             Error::refusal(
                 "invalid_leaf_anchor",
                 format!(
@@ -108,6 +249,7 @@ impl LeafAnchor {
                 ),
             )
         })?;
+        let digest = parent_body_sha256(parent_body);
         let anchor = Self {
             schema_version: LEAF_ANCHOR_SCHEMA_VERSION.to_string(),
             anchor_path: canonical_anchor_path(&parent_id, &sub_path),
@@ -118,28 +260,28 @@ impl LeafAnchor {
             anchor_text: slice.to_string(),
             confidence,
             extractor_version,
-            parent_body_sha256: parent_body_sha256(parent_body),
+            parent_body_sha256: digest.clone(),
         };
-        verify_leaf_anchor(&anchor, parent_body)?;
+        verify_anchor_with_index(&anchor, &index, &digest)?;
         Ok(anchor)
     }
 
-    /// Parses and structurally validates one [`LeafAnchor`] from strict JSON text.
+    /// Parses and structurally validates one [`LeafAnchor`] from strict JSON object text.
     ///
     /// Call [`verify_leaf_anchor`] against the exact parent body before trusting offsets or freshness.
     ///
     /// # Errors
-    /// Refuses duplicate JSON keys, deep nesting, unknown fields, or schema violations.
+    /// Refuses non-object JSON, duplicate JSON keys, deep nesting, unknown fields, or schema violations.
     pub fn from_json_str(raw: &str) -> Result<Self> {
         let anchor: Self = parse_json_str(raw)?;
         anchor.validate_structure()?;
         Ok(anchor)
     }
 
-    /// Parses and structurally validates one [`LeafAnchor`] from strict JSON UTF-8 bytes.
+    /// Parses and structurally validates one [`LeafAnchor`] from strict JSON object UTF-8 bytes.
     ///
     /// # Errors
-    /// Refuses invalid UTF-8, duplicate keys, deep nesting, unknown fields, or schema violations.
+    /// Refuses invalid UTF-8, non-object JSON, duplicate keys, deep nesting, unknown fields, or schema violations.
     pub fn from_json_slice(raw: &[u8]) -> Result<Self> {
         let anchor: Self = parse_json_slice(raw)?;
         anchor.validate_structure()?;
@@ -150,7 +292,7 @@ impl LeafAnchor {
     ///
     /// # Errors
     /// Refuses wrong schema version, malformed IDs, non-canonical `anchor_path`, bad `sub_path`,
-    /// empty/reversed bounds, malformed `parent_body_sha256`, or missing terminal label at head.
+    /// empty/reversed bounds, malformed `parent_body_sha256`, or missing parenthesized terminal label.
     pub fn validate_structure(&self) -> Result<()> {
         if self.schema_version != LEAF_ANCHOR_SCHEMA_VERSION {
             return Err(Error::refusal(
@@ -162,7 +304,7 @@ impl LeafAnchor {
             ));
         }
         validate_parent_id(&self.parent_id)?;
-        let parsed = parse_sub_path(&self.sub_path)?;
+        let segments = parse_sub_path_segments(&self.sub_path)?;
         let expected_path = canonical_anchor_path(&self.parent_id, &self.sub_path);
         if self.anchor_path != expected_path {
             return Err(Error::refusal(
@@ -202,7 +344,7 @@ impl LeafAnchor {
                 ),
             ));
         }
-        validate_label_at_head(&self.anchor_path, &parsed, &self.anchor_text)?;
+        validate_label_at_head(&self.anchor_path, &segments, &self.anchor_text)?;
         if self.extractor_version.trim().is_empty()
             || self.extractor_version != self.extractor_version.trim()
         {
@@ -240,6 +382,7 @@ pub fn canonical_anchor_path(parent_id: &str, sub_path: &str) -> String {
 fn validate_parent_id(parent_id: &str) -> Result<()> {
     if parent_id.is_empty()
         || parent_id.trim() != parent_id
+        || parent_id.ends_with('/')
         || parent_id
             .chars()
             .any(|ch| ch.is_control() || ch.is_whitespace())
@@ -247,132 +390,69 @@ fn validate_parent_id(parent_id: &str) -> Result<()> {
         return Err(Error::refusal(
             "invalid_leaf_anchor",
             format!(
-                "invalid parent_id `{parent_id}`: must be non-empty without whitespace or control chars"
+                "invalid parent_id `{parent_id}`: must be non-empty, not end with `/`, and contain no whitespace or control chars"
             ),
         ));
     }
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ParsedSubPath {
-    segments: Vec<String>,
-    parenthesized_terminal: bool,
-}
-
 fn valid_label_segment(segment: &str) -> bool {
-    if segment.is_empty() || segment == "." || segment == ".." {
-        return false;
-    }
-    let bytes = segment.as_bytes();
-    let first_ok = bytes[0].is_ascii_alphanumeric();
-    let last_ok = bytes[bytes.len() - 1].is_ascii_alphanumeric();
-    first_ok
-        && last_ok
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    !segment.is_empty()
+        && segment
+            .chars()
+            .all(|ch| !ch.is_whitespace() && !ch.is_control() && !matches!(ch, '(' | ')' | '/'))
 }
 
-fn parse_sub_path(sub_path: &str) -> Result<ParsedSubPath> {
-    if sub_path.is_empty()
-        || sub_path.trim() != sub_path
-        || sub_path
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+/// Parses a canonical wire `sub_path` matching `(?:\([^()\s/]+\))+` into bare label segments.
+///
+/// Exact cross-lane parity with `spicy-docs/src/spicy_docs/extraction/leaf_anchors.py`:
+/// accepts chained parenthesized tokens including Unicode labels (e.g., `"(d)(6)(iii)"`,
+/// `"(α)(1)"`), and refuses slash-separated or unparenthesized paths on the wire.
+///
+/// # Errors
+/// Refuses empty, slash-separated, unparenthesized, unclosed, nested, or whitespace-containing paths.
+pub fn parse_sub_path_segments(sub_path: &str) -> Result<Vec<String>> {
+    if sub_path.is_empty() || !sub_path.starts_with('(') {
         return Err(Error::refusal(
             "invalid_leaf_anchor",
             format!(
-                "invalid sub_path `{sub_path}`: must be non-empty without whitespace or control chars"
+                "invalid sub_path `{sub_path}`: wire sub_path must be chained parenthesized tokens like `(d)(6)(iii)`"
             ),
         ));
     }
-
-    // Contiguous parenthesized path: e.g. `(d)(6)(iii)`.
-    if sub_path.starts_with('(') && !sub_path.contains('/') {
-        let mut segments = Vec::new();
-        let mut rest = sub_path;
-        while !rest.is_empty() {
-            let Some(after_open) = rest.strip_prefix('(') else {
-                return Err(Error::refusal(
-                    "invalid_leaf_anchor",
-                    format!("malformed parenthesized sub_path `{sub_path}`"),
-                ));
-            };
-            let Some(close_idx) = after_open.find(')') else {
-                return Err(Error::refusal(
-                    "invalid_leaf_anchor",
-                    format!("unclosed parenthesis in sub_path `{sub_path}`"),
-                ));
-            };
-            let inner = &after_open[..close_idx];
-            if inner.contains('(') || !valid_label_segment(inner) {
-                return Err(Error::refusal(
-                    "invalid_leaf_anchor",
-                    format!("invalid subdivision label `({inner})` in sub_path `{sub_path}`"),
-                ));
-            }
-            segments.push(inner.to_string());
-            rest = &after_open[close_idx + 1..];
-        }
-        if segments.is_empty() {
+    let mut segments = Vec::new();
+    let mut rest = sub_path;
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix('(') else {
             return Err(Error::refusal(
                 "invalid_leaf_anchor",
-                format!("sub_path `{sub_path}` produced no segments"),
+                format!("malformed parenthesized sub_path `{sub_path}`"),
+            ));
+        };
+        let Some(close_idx) = after_open.find(')') else {
+            return Err(Error::refusal(
+                "invalid_leaf_anchor",
+                format!("unclosed parenthesis in sub_path `{sub_path}`"),
+            ));
+        };
+        let inner = &after_open[..close_idx];
+        if !valid_label_segment(inner) {
+            return Err(Error::refusal(
+                "invalid_leaf_anchor",
+                format!("invalid subdivision label `({inner})` in sub_path `{sub_path}`"),
             ));
         }
-        return Ok(ParsedSubPath {
-            segments,
-            parenthesized_terminal: true,
-        });
+        segments.push(inner.to_string());
+        rest = &after_open[close_idx + 1..];
     }
-
-    // Slash-separated path or single bare segment: e.g. `d/6/iii` or `(d)/(6)/(iii)`.
-    if sub_path.starts_with('/') || sub_path.ends_with('/') {
+    if segments.is_empty() {
         return Err(Error::refusal(
             "invalid_leaf_anchor",
-            format!("sub_path `{sub_path}` must not start or end with `/`"),
+            format!("sub_path `{sub_path}` produced no segments"),
         ));
     }
-    let mut segments = Vec::new();
-    let mut last_parenthesized = false;
-    for raw_seg in sub_path.split('/') {
-        let (label, is_paren) =
-            if let Some(inner) = raw_seg.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-                (inner, true)
-            } else {
-                if raw_seg.contains('(') || raw_seg.contains(')') {
-                    return Err(Error::refusal(
-                        "invalid_leaf_anchor",
-                        format!("malformed segment `{raw_seg}` in sub_path `{sub_path}`"),
-                    ));
-                }
-                (raw_seg, false)
-            };
-        if !valid_label_segment(label) {
-            return Err(Error::refusal(
-                "invalid_leaf_anchor",
-                format!("invalid segment `{raw_seg}` in sub_path `{sub_path}`"),
-            ));
-        }
-        segments.push(label.to_string());
-        last_parenthesized = is_paren;
-    }
-    Ok(ParsedSubPath {
-        segments,
-        parenthesized_terminal: last_parenthesized,
-    })
-}
-
-/// Parses a typographical `sub_path` into normalized bare subdivision segments.
-///
-/// Both `"(d)(6)(iii)"` and `"d/6/iii"` normalize to `["d", "6", "iii"]`.
-///
-/// # Errors
-/// Refuses empty, whitespace-padded, traversal, or syntactically malformed sub-paths.
-pub fn parse_sub_path_segments(sub_path: &str) -> Result<Vec<String>> {
-    Ok(parse_sub_path(sub_path)?.segments)
+    Ok(segments)
 }
 
 /// Returns the terminal parenthesized label token for `sub_path` (e.g., `"(iii)"` for `"(d)(6)(iii)"`).
@@ -380,39 +460,20 @@ pub fn parse_sub_path_segments(sub_path: &str) -> Result<Vec<String>> {
 /// # Errors
 /// Refuses malformed sub-paths.
 pub fn terminal_label_token(sub_path: &str) -> Result<String> {
-    let parsed = parse_sub_path(sub_path)?;
-    let last = parsed
-        .segments
+    let segments = parse_sub_path_segments(sub_path)?;
+    let last = segments
         .last()
         .expect("validated sub_path has at least one segment");
     Ok(format!("({last})"))
 }
 
-fn validate_label_at_head(
-    anchor_path: &str,
-    parsed: &ParsedSubPath,
-    anchor_text: &str,
-) -> Result<()> {
-    let terminal = parsed
-        .segments
+fn validate_label_at_head(anchor_path: &str, segments: &[String], anchor_text: &str) -> Result<()> {
+    let terminal = segments
         .last()
         .expect("validated sub_path has at least one segment");
     let head = anchor_text.trim_start();
     let paren_token = format!("({terminal})");
-    let matched = if head.starts_with(&paren_token) {
-        true
-    } else if !parsed.parenthesized_terminal {
-        // For slash-separated bare paths (e.g. `1/2`), accept bare `2.` / `2)` / `2 `
-        // while still preventing `1` from matching `10`.
-        head.strip_prefix(terminal.as_str()).is_some_and(|tail| {
-            tail.chars()
-                .next()
-                .is_some_and(|ch| matches!(ch, '.' | ')' | ':' | ' ' | '\t' | '\n' | '\r'))
-        })
-    } else {
-        false
-    };
-    if !matched {
+    if !head.starts_with(&paren_token) {
         return Err(Error::refusal(
             "invalid_leaf_anchor",
             format!(
@@ -534,7 +595,7 @@ fn verify_anchor_with_index(
 /// Verifies every `leaf-anchor/1` invariant against the exact `parent_body` string.
 ///
 /// Checks schema version, canonical `anchor_path`, `parent_body_sha256` staleness,
-/// Unicode code-point bounds, exact slice equality, and terminal label-at-head.
+/// Unicode code-point bounds, exact slice equality, and parenthesized terminal label-at-head.
 ///
 /// # Errors
 /// Returns `"stale_leaf_anchor"` on parent SHA-256 mismatch or `"invalid_leaf_anchor"`
@@ -572,8 +633,8 @@ fn check_collection_uniqueness(anchors: &[LeafAnchor]) -> Result<()> {
 
 /// Verifies a full derived anchor collection against parent bodies with O(N + M) indexing.
 ///
-/// Enforces zero collision on `(parent_id, sub_path)` / normalized segments / `anchor_path`
-/// and fails closed if any parent body is missing, stale, or slice-mismatched.
+/// Enforces zero collision on `(parent_id, sub_path)` / `anchor_path` and fails closed if any
+/// parent body is missing, stale, or slice-mismatched.
 ///
 /// # Errors
 /// Returns `"leaf_anchor_collision"`, `"missing_leaf_anchor"`, `"stale_leaf_anchor"`, or
@@ -582,6 +643,14 @@ pub fn verify_leaf_anchor_collection(
     anchors: &[LeafAnchor],
     parent_bodies: &BTreeMap<String, String>,
 ) -> Result<()> {
+    let _ = verify_collection_returning_shas(anchors, parent_bodies)?;
+    Ok(())
+}
+
+fn verify_collection_returning_shas(
+    anchors: &[LeafAnchor],
+    parent_bodies: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, (String, String)>> {
     check_collection_uniqueness(anchors)?;
     let mut cached_parents: BTreeMap<&str, (CharOffsetIndex<'_>, String)> = BTreeMap::new();
     for anchor in anchors {
@@ -606,7 +675,14 @@ pub fn verify_leaf_anchor_collection(
         };
         verify_anchor_with_index(anchor, &entry.0, &entry.1)?;
     }
-    Ok(())
+    let mut verified_bodies = BTreeMap::new();
+    for (parent_id, (_, sha)) in cached_parents {
+        let body = parent_bodies
+            .get(parent_id)
+            .expect("verified parent exists in map");
+        verified_bodies.insert(parent_id.to_string(), (sha, body.clone()));
+    }
+    Ok(verified_bodies)
 }
 
 /// Resolution status returned by [`LeafAnchorResolver`].
@@ -651,7 +727,7 @@ pub struct LeafAnchorResolution {
     /// Resolved exclusive Unicode code-point end (`None` when stale or not found).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub char_end: Option<usize>,
-    /// Resolved fresh text slice (`None` when stale, not found, or multi-descendant without parent body).
+    /// Resolved fresh text slice (`None` when stale or not found).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_text: Option<String>,
     /// Full matched [`LeafAnchor`] for fresh `Exact` or `AncestorFallback` matches.
@@ -671,35 +747,38 @@ struct IndexedAnchor {
 }
 
 /// Collision-free `exact | descendant | ancestor` leaf-anchor resolver with fail-closed staleness checks.
+///
+/// Resolvers built via [`LeafAnchorResolver::from_anchors`] validate wire structure and uniqueness
+/// only and therefore require the live parent body ([`LeafAnchorResolver::resolve_against_body`]).
+/// Fast digest-only lookup ([`LeafAnchorResolver::resolve_with_sha256`]) is permitted exclusively
+/// on resolvers verified against exact parent bodies via [`LeafAnchorResolver::from_verified`].
 #[derive(Clone, Debug, Default)]
 pub struct LeafAnchorResolver {
     by_parent: BTreeMap<String, Vec<IndexedAnchor>>,
+    /// Present only when constructed via [`Self::from_verified`]: maps `parent_id -> (sha256, body)`.
+    verified_bodies: Option<BTreeMap<String, (String, String)>>,
 }
 
 impl LeafAnchorResolver {
-    /// Builds a resolver after enforcing structural validation and zero-collision across `anchors`.
+    /// Builds an unverified resolver after enforcing structural validation and zero-collision.
     ///
-    /// Every resolution call still checks live `parent_body` or `parent_body_sha256` freshness.
+    /// Callers must pass the live parent body to [`Self::resolve_against_body`]; digest-only
+    /// calls via [`Self::resolve_with_sha256`] fail closed on an unverified resolver.
     ///
     /// # Errors
     /// Returns `"leaf_anchor_collision"` or `"invalid_leaf_anchor"`.
     pub fn from_anchors(anchors: Vec<LeafAnchor>) -> Result<Self> {
         check_collection_uniqueness(&anchors)?;
-        let mut by_parent: BTreeMap<String, Vec<IndexedAnchor>> = BTreeMap::new();
-        for anchor in anchors {
-            let segments = parse_sub_path_segments(&anchor.sub_path)?;
-            by_parent
-                .entry(anchor.parent_id.clone())
-                .or_default()
-                .push(IndexedAnchor { segments, anchor });
-        }
-        for list in by_parent.values_mut() {
-            list.sort_by(|a, b| a.anchor.anchor_path.cmp(&b.anchor.anchor_path));
-        }
-        Ok(Self { by_parent })
+        Ok(Self {
+            by_parent: index_anchors(anchors)?,
+            verified_bodies: None,
+        })
     }
 
-    /// Builds a resolver after verifying every anchor against its exact parent body.
+    /// Builds a body-verified resolver after checking every anchor against its exact parent body.
+    ///
+    /// Enables fast digest-only resolution via [`Self::resolve_with_sha256`] in addition to
+    /// [`Self::resolve_against_body`].
     ///
     /// # Errors
     /// Returns `"leaf_anchor_collision"`, `"missing_leaf_anchor"`, `"stale_leaf_anchor"`, or
@@ -708,16 +787,25 @@ impl LeafAnchorResolver {
         anchors: Vec<LeafAnchor>,
         parent_bodies: &BTreeMap<String, String>,
     ) -> Result<Self> {
-        verify_leaf_anchor_collection(&anchors, parent_bodies)?;
-        Self::from_anchors(anchors)
+        let verified_bodies = verify_collection_returning_shas(&anchors, parent_bodies)?;
+        Ok(Self {
+            by_parent: index_anchors(anchors)?,
+            verified_bodies: Some(verified_bodies),
+        })
+    }
+
+    /// Returns `true` if every stored anchor has been verified against its exact parent body.
+    pub fn is_body_verified(&self) -> bool {
+        self.verified_bodies.is_some()
     }
 
     /// Resolves `(parent_id, requested_sub_path)` against the live `current_parent_body`.
     ///
-    /// Precedence: `exact` -> `descendant_fallback` -> `ancestor_fallback` -> `not_found`.
+    /// Hashes `current_parent_body` once. Precedence:
+    /// `exact` -> `descendant_fallback` -> `ancestor_fallback` -> `not_found`.
     /// Any matching anchor whose `parent_body_sha256` differs from `current_parent_body` yields
     /// [`ResolutionStatus::Stale`] with `None` spans and `None` text. Matched fresh anchors are
-    /// also checked against `current_parent_body` for exact slice integrity.
+    /// verified against `current_parent_body` for exact slice integrity before returning.
     ///
     /// # Errors
     /// Refuses invalid `parent_id`, malformed `requested_sub_path`, or corrupted fresh spans.
@@ -733,34 +821,44 @@ impl LeafAnchorResolver {
             requested_sub_path,
             &current_sha,
             Some(current_parent_body),
+            false,
         )
     }
 
-    /// Resolves `(parent_id, requested_sub_path)` against a caller-verified 64-hex parent SHA-256.
+    /// Resolves `(parent_id, requested_sub_path)` against a verified 64-hex parent SHA-256.
     ///
-    /// Precedence: `exact` -> `descendant_fallback` -> `ancestor_fallback` -> `not_found`.
-    /// Any matching anchor whose `parent_body_sha256` mismatches `current_parent_body_sha256`
-    /// yields [`ResolutionStatus::Stale`] with `None` spans and `None` text.
+    /// Requires a resolver constructed via [`Self::from_verified`] so forged offsets or text can
+    /// never be returned from unverified wire records. Precedence:
+    /// `exact` -> `descendant_fallback` -> `ancestor_fallback` -> `not_found`.
     ///
     /// # Errors
-    /// Refuses invalid `parent_id`, malformed `requested_sub_path`, or malformed 64-hex SHA-256.
+    /// Returns `"invalid_leaf_anchor"` when called on an unverified resolver (built via
+    /// [`Self::from_anchors`]), or on invalid `parent_id`, `requested_sub_path`, or SHA-256.
     pub fn resolve_with_sha256(
         &self,
         parent_id: &str,
         requested_sub_path: &str,
         current_parent_body_sha256: &str,
     ) -> Result<LeafAnchorResolution> {
+        let Some(verified) = &self.verified_bodies else {
+            return Err(Error::refusal(
+                "invalid_leaf_anchor",
+                "digest-only resolution requires a body-verified resolver built via LeafAnchorResolver::from_verified; pass current_parent_body to resolve_against_body instead",
+            ));
+        };
         if !valid_sha256_hex(current_parent_body_sha256) {
             return Err(Error::refusal(
                 "invalid_leaf_anchor",
                 "current_parent_body_sha256 must be a 64-char lowercase hex SHA-256",
             ));
         }
+        let cached_body = verified.get(parent_id).map(|(_, body)| body.as_str());
         self.resolve_inner(
             parent_id,
             requested_sub_path,
             current_parent_body_sha256,
-            None,
+            cached_body,
+            true,
         )
     }
 
@@ -799,7 +897,8 @@ impl LeafAnchorResolver {
         parent_id: &str,
         requested_sub_path: &str,
         current_sha: &str,
-        current_body: Option<&str>,
+        body_for_slice: Option<&str>,
+        already_verified: bool,
     ) -> Result<LeafAnchorResolution> {
         validate_parent_id(parent_id)?;
         let requested_segments = parse_sub_path_segments(requested_sub_path)?;
@@ -825,8 +924,9 @@ impl LeafAnchorResolver {
                     vec![exact.anchor.anchor_path.clone()],
                 ));
             }
-            if let Some(body) = current_body {
-                verify_leaf_anchor(&exact.anchor, body)?;
+            if !already_verified && let Some(body) = body_for_slice {
+                let index = CharOffsetIndex::new(body);
+                verify_anchor_with_index(&exact.anchor, &index, current_sha)?;
             }
             return Ok(LeafAnchorResolution {
                 status: ResolutionStatus::Exact,
@@ -869,45 +969,31 @@ impl LeafAnchorResolver {
             let mut min_start = usize::MAX;
             let mut max_end = 0usize;
             let mut matched_paths = Vec::with_capacity(descendants.len());
-            if let Some(body) = current_body {
-                let index = CharOffsetIndex::new(body);
-                for item in &descendants {
-                    verify_anchor_with_index(&item.anchor, &index, current_sha)?;
-                    min_start = min_start.min(item.anchor.char_start);
-                    max_end = max_end.max(item.anchor.char_end);
-                    matched_paths.push(item.anchor.anchor_path.clone());
-                }
-                let covering_text = index.slice(min_start, max_end).ok_or_else(|| {
-                    Error::refusal(
-                        "invalid_leaf_anchor",
-                        format!(
-                            "descendant covering span [{min_start}..{max_end}) exceeds parent `{parent_id}`"
-                        ),
-                    )
-                })?;
-                return Ok(LeafAnchorResolution {
-                    status: ResolutionStatus::DescendantFallback,
-                    parent_id: parent_id.to_string(),
-                    requested_sub_path: requested_sub_path.to_string(),
-                    matched_anchor_path: (matched_paths.len() == 1)
-                        .then(|| matched_paths[0].clone()),
-                    matched_anchor_paths: matched_paths,
-                    char_start: Some(min_start),
-                    char_end: Some(max_end),
-                    anchor_text: Some(covering_text.to_string()),
-                    anchor: None,
-                    expected_parent_body_sha256: current_sha.to_string(),
-                    stale_anchor_paths: Vec::new(),
-                });
-            }
-
+            let body = body_for_slice.ok_or_else(|| {
+                Error::refusal(
+                    "invalid_leaf_anchor",
+                    format!(
+                        "missing verified parent body for `{parent_id}` during descendant lookup"
+                    ),
+                )
+            })?;
+            let index = CharOffsetIndex::new(body);
             for item in &descendants {
+                if !already_verified {
+                    verify_anchor_with_index(&item.anchor, &index, current_sha)?;
+                }
                 min_start = min_start.min(item.anchor.char_start);
                 max_end = max_end.max(item.anchor.char_end);
                 matched_paths.push(item.anchor.anchor_path.clone());
             }
-            let anchor_text =
-                (descendants.len() == 1).then(|| descendants[0].anchor.anchor_text.clone());
+            let covering_text = index.slice(min_start, max_end).ok_or_else(|| {
+                Error::refusal(
+                    "invalid_leaf_anchor",
+                    format!(
+                        "descendant covering span [{min_start}..{max_end}) exceeds parent `{parent_id}`"
+                    ),
+                )
+            })?;
             return Ok(LeafAnchorResolution {
                 status: ResolutionStatus::DescendantFallback,
                 parent_id: parent_id.to_string(),
@@ -916,7 +1002,7 @@ impl LeafAnchorResolver {
                 matched_anchor_paths: matched_paths,
                 char_start: Some(min_start),
                 char_end: Some(max_end),
-                anchor_text,
+                anchor_text: Some(covering_text.to_string()),
                 anchor: None,
                 expected_parent_body_sha256: current_sha.to_string(),
                 stale_anchor_paths: Vec::new(),
@@ -941,8 +1027,9 @@ impl LeafAnchorResolver {
                     vec![ancestor.anchor.anchor_path.clone()],
                 ));
             }
-            if let Some(body) = current_body {
-                verify_leaf_anchor(&ancestor.anchor, body)?;
+            if !already_verified && let Some(body) = body_for_slice {
+                let index = CharOffsetIndex::new(body);
+                verify_anchor_with_index(&ancestor.anchor, &index, current_sha)?;
             }
             return Ok(LeafAnchorResolution {
                 status: ResolutionStatus::AncestorFallback,
@@ -965,6 +1052,21 @@ impl LeafAnchorResolver {
             current_sha,
         ))
     }
+}
+
+fn index_anchors(anchors: Vec<LeafAnchor>) -> Result<BTreeMap<String, Vec<IndexedAnchor>>> {
+    let mut by_parent: BTreeMap<String, Vec<IndexedAnchor>> = BTreeMap::new();
+    for anchor in anchors {
+        let segments = parse_sub_path_segments(&anchor.sub_path)?;
+        by_parent
+            .entry(anchor.parent_id.clone())
+            .or_default()
+            .push(IndexedAnchor { segments, anchor });
+    }
+    for list in by_parent.values_mut() {
+        list.sort_by(|a, b| a.anchor.anchor_path.cmp(&b.anchor.anchor_path));
+    }
+    Ok(by_parent)
 }
 
 fn stale_resolution(
@@ -1010,15 +1112,39 @@ fn not_found_resolution(
 
 /// Parses strict JSONL leaf-anchor records split strictly on `\n` (preserving `U+2028`/`U+2029`).
 ///
-/// Enforces strict JSON admission (duplicate keys, nesting depth, unknown fields), structural
-/// validation, and zero logical-key collision across the entire stream.
+/// Enforces strict JSON admission (object mapping only, duplicate keys, nesting depth, unknown
+/// fields), structural validation, and zero logical-key collision across the entire stream.
 ///
 /// # Errors
-/// Refuses invalid JSON, duplicate keys, schema errors, or logical key collisions.
+/// Refuses invalid JSON, non-object records, duplicate keys, schema errors, or key collisions.
 pub fn parse_anchors_jsonl(raw: &str) -> Result<Vec<LeafAnchor>> {
     let mut anchors = Vec::new();
-    for (idx, line) in raw.split('\n').enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    let segments: Vec<&str> = raw.split('\n').collect();
+    let last_idx = segments.len().saturating_sub(1);
+    for (idx, segment) in segments.into_iter().enumerate() {
+        let line = if idx < last_idx {
+            segment.strip_suffix('\r').unwrap_or(segment)
+        } else {
+            if segment.ends_with('\r') {
+                return Err(Error::refusal(
+                    "invalid_leaf_anchor",
+                    format!(
+                        "leaf anchor JSONL line {} ends with a bare carriage return",
+                        idx + 1
+                    ),
+                ));
+            }
+            segment
+        };
+        if line.contains('\r') {
+            return Err(Error::refusal(
+                "invalid_leaf_anchor",
+                format!(
+                    "leaf anchor JSONL line {} contains an unescaped bare carriage return",
+                    idx + 1
+                ),
+            ));
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -1066,12 +1192,96 @@ pub fn leaf_anchor_arrow_schema() -> Schema {
     ])
 }
 
+fn check_string_column_budget<'a>(
+    column_name: &str,
+    values: impl Iterator<Item = &'a str>,
+    limit: usize,
+) -> Result<()> {
+    let mut total = 0usize;
+    for value in values {
+        total = total.checked_add(value.len()).ok_or_else(|| {
+            Error::refusal(
+                "invalid_leaf_anchor",
+                format!("leaf anchor Arrow column `{column_name}` byte length overflow"),
+            )
+        })?;
+        if total > limit {
+            return Err(Error::refusal(
+                "invalid_leaf_anchor",
+                format!(
+                    "leaf anchor Arrow column `{column_name}` cumulative UTF-8 bytes ({total}) exceeds limit {limit}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Encodes validated collision-free leaf anchors into an Iceberg-compatible Arrow [`RecordBatch`].
 ///
+/// Bounds cumulative UTF-8 bytes per `Utf8` column at [`MAX_ARROW_STRING_COLUMN_BYTES`] (`i32::MAX`)
+/// before allocating Arrow buffers so oversized batches return an error instead of panicking.
+///
 /// # Errors
-/// Refuses invalid anchors, logical-key collisions, or offsets exceeding `i64::MAX`.
+/// Refuses invalid anchors, logical-key collisions, offsets exceeding `i64::MAX`, or any
+/// string column exceeding [`MAX_ARROW_STRING_COLUMN_BYTES`].
 pub fn anchors_to_record_batch(anchors: &[LeafAnchor]) -> Result<RecordBatch> {
+    anchors_to_record_batch_with_string_limit(anchors, MAX_ARROW_STRING_COLUMN_BYTES)
+}
+
+/// Encodes validated leaf anchors into an Arrow [`RecordBatch`] enforcing an explicit per-column
+/// UTF-8 byte ceiling (capped at [`MAX_ARROW_STRING_COLUMN_BYTES`]).
+///
+/// # Errors
+/// Refuses invalid anchors, logical-key collisions, offsets exceeding `i64::MAX`, or any
+/// string column exceeding `max_string_column_bytes.min(MAX_ARROW_STRING_COLUMN_BYTES)`.
+pub fn anchors_to_record_batch_with_string_limit(
+    anchors: &[LeafAnchor],
+    max_string_column_bytes: usize,
+) -> Result<RecordBatch> {
     check_collection_uniqueness(anchors)?;
+    let limit = max_string_column_bytes.min(MAX_ARROW_STRING_COLUMN_BYTES);
+    check_string_column_budget(
+        "schema_version",
+        anchors.iter().map(|a| a.schema_version.as_str()),
+        limit,
+    )?;
+    check_string_column_budget(
+        "anchor_path",
+        anchors.iter().map(|a| a.anchor_path.as_str()),
+        limit,
+    )?;
+    check_string_column_budget(
+        "parent_id",
+        anchors.iter().map(|a| a.parent_id.as_str()),
+        limit,
+    )?;
+    check_string_column_budget(
+        "sub_path",
+        anchors.iter().map(|a| a.sub_path.as_str()),
+        limit,
+    )?;
+    check_string_column_budget(
+        "anchor_text",
+        anchors.iter().map(|a| a.anchor_text.as_str()),
+        limit,
+    )?;
+    check_string_column_budget(
+        "confidence",
+        anchors.iter().map(|a| a.confidence.as_str()),
+        limit,
+    )?;
+    check_string_column_budget(
+        "extractor_version",
+        anchors.iter().map(|a| a.extractor_version.as_str()),
+        limit,
+    )?;
+    check_string_column_budget(
+        "parent_body_sha256",
+        anchors.iter().map(|a| a.parent_body_sha256.as_str()),
+        limit,
+    )?;
+
     let mut char_starts = Vec::with_capacity(anchors.len());
     let mut char_ends = Vec::with_capacity(anchors.len());
     for anchor in anchors {
@@ -1240,7 +1450,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unicode_code_point_offsets_and_label_at_head_are_enforced() {
+    fn unicode_code_point_offsets_unicode_labels_and_label_at_head_are_enforced() {
         // Multi-byte UTF-8 characters (§ is 2 bytes, — is 3 bytes) precede the subdivision.
         let body = "§ 273.9 — Deductions.\n(d) Income deductions.\n(6) Excess shelter.\n(iii) Utility allowance — standard.";
         let target = "(iii) Utility allowance — standard.";
@@ -1263,6 +1473,20 @@ mod tests {
         assert_eq!(anchor.anchor_text, target);
         verify_leaf_anchor(&anchor, body).unwrap();
 
+        // Unicode label tokens matching spicy-docs `(?:\([^()\s/]+\))+` grammar are accepted.
+        let unicode_body = "(α) Greek subdivision text.";
+        let unicode_anchor = LeafAnchor::build(
+            "manual:1",
+            "(α)",
+            unicode_body,
+            0,
+            unicode_body.chars().count(),
+            LeafAnchorConfidence::LabelInferred,
+            "spicy-docs-leaf-anchor/1",
+        )
+        .unwrap();
+        verify_leaf_anchor(&unicode_anchor, unicode_body).unwrap();
+
         // Using raw UTF-8 byte offsets instead of Unicode code-point offsets fails verification.
         let mut wrong_offsets = anchor.clone();
         wrong_offsets.char_start = byte_start;
@@ -1272,23 +1496,99 @@ mod tests {
             "invalid_leaf_anchor"
         );
 
-        // Label-at-head rejects `(1)` against `(10)` and rejects non-label text.
+        // Label-at-head rejects `(1)` against `(10)` and rejects non-parenthesized bare labels.
         let body_ten = "(10) Ten items.";
-        let err = LeafAnchor::build(
-            "cfr:7:273.9",
-            "(d)(1)",
-            body_ten,
-            0,
-            body_ten.chars().count(),
-            LeafAnchorConfidence::LabelInferred,
-            "v1",
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), "invalid_leaf_anchor");
+        assert_eq!(
+            LeafAnchor::build(
+                "cfr:7:273.9",
+                "(d)(1)",
+                body_ten,
+                0,
+                body_ten.chars().count(),
+                LeafAnchorConfidence::LabelInferred,
+                "v1",
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_leaf_anchor"
+        );
+        let bare_body = "iii. Bare label without parens.";
+        assert_eq!(
+            LeafAnchor::build(
+                "cfr:7:273.9",
+                "(d)(6)(iii)",
+                bare_body,
+                0,
+                bare_body.chars().count(),
+                LeafAnchorConfidence::LabelInferred,
+                "v1",
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_leaf_anchor"
+        );
     }
 
     #[test]
-    fn zero_collision_refuses_exact_and_normalized_aliases() {
+    fn wire_grammar_rejects_slash_paths_trailing_parent_slash_and_json_arrays() {
+        let body = "(iii) Utility allowance.";
+        let sha = parent_body_sha256(body);
+
+        // Slash-separated wire sub_path is rejected to match spicy-docs wire grammar.
+        assert_eq!(
+            LeafAnchor::build(
+                "cfr:7:273.9",
+                "d/6/iii",
+                body,
+                0,
+                body.chars().count(),
+                LeafAnchorConfidence::MachineAsserted,
+                "v1",
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_leaf_anchor"
+        );
+
+        // Trailing slash in parent_id is rejected.
+        assert_eq!(
+            LeafAnchor::build(
+                "cfr:7:273.9/",
+                "(iii)",
+                body,
+                0,
+                body.chars().count(),
+                LeafAnchorConfidence::LabelInferred,
+                "v1",
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_leaf_anchor"
+        );
+
+        // Positional JSON array tuple deserialization MUST be rejected.
+        let tuple_json = serde_json::json!([
+            LEAF_ANCHOR_SCHEMA_VERSION,
+            "cfr:7:273.9/(iii)",
+            "cfr:7:273.9",
+            "(iii)",
+            0,
+            body.chars().count(),
+            body,
+            "label_inferred",
+            "spicy-docs-leaf-anchor/1",
+            sha
+        ])
+        .to_string();
+        assert_eq!(
+            LeafAnchor::from_json_str(&tuple_json).unwrap_err().code(),
+            "invalid_json"
+        );
+        assert!(serde_json::from_str::<LeafAnchor>(&tuple_json).is_err());
+    }
+
+    #[test]
+    fn zero_collision_refuses_duplicate_anchors_within_parent() {
         let body = "(iii) Utility allowance.";
         let a1 = LeafAnchor::build(
             "cfr:7:273.9",
@@ -1300,26 +1600,9 @@ mod tests {
             "v1",
         )
         .unwrap();
-        let a2 = LeafAnchor::build(
-            "cfr:7:273.9",
-            "d/6/iii",
-            body,
-            0,
-            body.chars().count(),
-            LeafAnchorConfidence::MachineAsserted,
-            "v1",
-        )
-        .unwrap();
-
         let bodies = BTreeMap::from([("cfr:7:273.9".to_string(), body.to_string())]);
         assert_eq!(
-            verify_leaf_anchor_collection(&[a1.clone(), a1.clone()], &bodies)
-                .unwrap_err()
-                .code(),
-            "leaf_anchor_collision"
-        );
-        assert_eq!(
-            verify_leaf_anchor_collection(&[a1, a2], &bodies)
+            verify_leaf_anchor_collection(&[a1.clone(), a1], &bodies)
                 .unwrap_err()
                 .code(),
             "leaf_anchor_collision"
@@ -1327,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn resolver_handles_exact_descendant_ancestor_stale_and_not_found() {
+    fn resolver_enforces_body_verification_for_digest_lookup_and_handles_all_statuses() {
         let body =
             "§ 273.9\n(d) Deductions.\n(6) Shelter.\n(i) Rent.\n(ii) Mortgage.\n(iii) Utilities.";
         let span = |needle: &str| {
@@ -1382,22 +1665,42 @@ mod tests {
         )
         .unwrap();
 
+        let body_sha = parent_body_sha256(body);
+
+        // Unverified resolver MUST refuse digest-only lookup (closes forged-span bypass).
+        let unverified = LeafAnchorResolver::from_anchors(vec![a_iii.clone()]).unwrap();
+        assert!(!unverified.is_body_verified());
+        assert_eq!(
+            unverified
+                .resolve_with_sha256("cfr:7:273.9", "(d)(6)(iii)", &body_sha)
+                .unwrap_err()
+                .code(),
+            "invalid_leaf_anchor"
+        );
+
         let resolver = LeafAnchorResolver::from_verified(
             vec![a_d, a_i, a_ii, a_iii],
             &BTreeMap::from([("cfr:7:273.9".to_string(), body.to_string())]),
         )
         .unwrap();
+        assert!(resolver.is_body_verified());
 
-        // Exact lookup (also works with slash alias `d/6/iii`).
+        // Exact lookup via both body and digest-only verified APIs.
         let exact = resolver
-            .resolve_against_body("cfr:7:273.9", "d/6/iii", body)
+            .resolve_against_body("cfr:7:273.9", "(d)(6)(iii)", body)
             .unwrap();
         assert_eq!(exact.status, ResolutionStatus::Exact);
         assert_eq!(exact.anchor_text.as_deref(), Some("(iii) Utilities."));
         assert_eq!(exact.char_start, Some(iii_s));
         assert_eq!(exact.char_end, Some(iii_e));
+        assert_eq!(
+            resolver
+                .resolve_with_sha256("cfr:7:273.9", "(d)(6)(iii)", &body_sha)
+                .unwrap(),
+            exact
+        );
 
-        // Descendant fallback for `(d)(6)` covers `(i)` through `(iii)`.
+        // Descendant fallback for `(d)(6)` covers `(i)` through `(iii)` in both modes.
         let desc = resolver
             .resolve_against_body("cfr:7:273.9", "(d)(6)", body)
             .unwrap();
@@ -1409,6 +1712,12 @@ mod tests {
             Some("(i) Rent.\n(ii) Mortgage.\n(iii) Utilities.")
         );
         assert_eq!(desc.matched_anchor_paths.len(), 3);
+        assert_eq!(
+            resolver
+                .resolve_with_sha256("cfr:7:273.9", "(d)(6)", &body_sha)
+                .unwrap(),
+            desc
+        );
 
         // Ancestor fallback for `(d)(6)(iii)(A)` falls back to deepest prefix `(d)(6)(iii)`.
         let anc = resolver
@@ -1421,7 +1730,7 @@ mod tests {
         );
         assert_eq!(anc.anchor_text.as_deref(), Some("(iii) Utilities."));
 
-        // Staleness guard: mutating a single character in parent_body yields Stale with None spans/text!
+        // Staleness guard: mutating a single character yields Stale with None spans/text.
         let edited_body = body.replace("Utilities.", "Utilities!");
         let stale = resolver
             .resolve_against_body("cfr:7:273.9", "(d)(6)(iii)", &edited_body)
@@ -1454,7 +1763,7 @@ mod tests {
     }
 
     #[test]
-    fn jsonl_preserves_u2028_and_arrow_round_trips_and_maps_to_iceberg() {
+    fn jsonl_preserves_u2028_and_arrow_bounds_string_bytes_and_maps_to_iceberg() {
         let body = "(i) Line\u{2028}separator kept intact.";
         let anchor = LeafAnchor::build(
             "usc:7:2014",
@@ -1472,6 +1781,18 @@ mod tests {
         let parsed = parse_anchors_jsonl(&jsonl).unwrap();
         assert_eq!(parsed, vec![anchor.clone()]);
 
+        // CRLF and unterminated final LF-free lines pass; bare CR-terminated records fail closed.
+        let crlf = jsonl.replace('\n', "\r\n");
+        assert_eq!(parse_anchors_jsonl(&crlf).unwrap(), vec![anchor.clone()]);
+        let trimmed = jsonl.trim_end_matches('\n');
+        assert_eq!(parse_anchors_jsonl(trimmed).unwrap(), vec![anchor.clone()]);
+        assert_eq!(
+            parse_anchors_jsonl(&format!("{trimmed}\r"))
+                .unwrap_err()
+                .code(),
+            "invalid_leaf_anchor"
+        );
+
         // Duplicate JSON key in JSONL is refused.
         let dup_line = jsonl.replace(
             r#""confidence":"machine_asserted""#,
@@ -1488,6 +1809,26 @@ mod tests {
             parse_anchors_jsonl(&doubled).unwrap_err().code(),
             "leaf_anchor_collision"
         );
+
+        // Arrow string-column byte ceiling returns Err cleanly instead of panicking.
+        let max_col_bytes = [
+            anchor.schema_version.len(),
+            anchor.anchor_path.len(),
+            anchor.parent_id.len(),
+            anchor.sub_path.len(),
+            anchor.anchor_text.len(),
+            anchor.confidence.as_str().len(),
+            anchor.extractor_version.len(),
+            anchor.parent_body_sha256.len(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap();
+        anchors_to_record_batch_with_string_limit(&parsed, max_col_bytes).unwrap();
+        let over_err =
+            anchors_to_record_batch_with_string_limit(&parsed, max_col_bytes - 1).unwrap_err();
+        assert_eq!(over_err.code(), "invalid_leaf_anchor");
+        assert!(over_err.message().contains("exceeds limit"));
 
         // Arrow RecordBatch round-trip + Iceberg schema conversion check.
         let batch = anchors_to_record_batch(&parsed).unwrap();
