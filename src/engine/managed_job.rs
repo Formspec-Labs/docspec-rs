@@ -231,6 +231,16 @@ pub struct ManagedJobReceipt {
     _memory: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
+impl ManagedJobReceipt {
+    /// Projects this receipt into a unified single-SHA-256 [`ManagedManifest`].
+    ///
+    /// # Errors
+    /// Returns an error if any completed output or report lacks a valid SHA-256 digest.
+    pub fn to_sha256_manifest(&self) -> Result<super::managed_manifest::ManagedManifest> {
+        super::managed_manifest::ManagedManifest::from_managed_job(self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Admission {
@@ -1224,22 +1234,17 @@ fn read_artifact_sized(
     expected_size: Option<u64>,
     budget: &Budget,
 ) -> Result<Held<Vec<u8>>> {
-    let file = File::open(&artifact.path)?;
-    let size = file.metadata()?.len();
-    if expected_size.is_some_and(|expected| size != expected) {
-        return Err(mismatch());
-    }
-    if size > budget.limits.max_metadata_bytes as u64 {
-        return Err(capacity());
-    }
-    let memory = budget.reserve((size as usize).saturating_mul(32))?;
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.take(size.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != size || sha256(&bytes) != artifact.sha256 {
-        return Err(mismatch());
-    }
+    let (value, memory) = super::managed_manifest::read_sha256_artifact(
+        &artifact.path,
+        &artifact.sha256,
+        expected_size,
+        32,
+        budget,
+        mismatch,
+        capacity,
+    )?;
     Ok(Held {
-        value: bytes,
+        value,
         _memory: memory,
     })
 }
@@ -1256,7 +1261,8 @@ pub(crate) fn witness_bytes(
         } = execution::read_retained(&witness.reference, budget)?;
         if bytes.len() != size
             || sha256(&bytes) != witness.sha256
-            || blake3::hash(&bytes).to_hex().as_str() != witness.reference.digest
+            || (!witness.reference.digest.is_empty()
+                && blake3::hash(&bytes).to_hex().as_str() != witness.reference.digest)
         {
             return Err(mismatch());
         }
@@ -1280,7 +1286,8 @@ pub(crate) fn witness_bytes(
         .map_err(|_| mismatch())?;
     if bytes.len() != size
         || sha256(&bytes) != witness.sha256
-        || blake3::hash(&bytes).to_hex().as_str() != witness.reference.digest
+        || (!witness.reference.digest.is_empty()
+            && blake3::hash(&bytes).to_hex().as_str() != witness.reference.digest)
     {
         return Err(mismatch());
     }
@@ -1312,12 +1319,12 @@ pub(crate) fn verify_witness_local(witness: &JobArtifactWitness, budget: &Budget
         file,
         witness.reference.bytes,
         &witness.sha256,
-        &witness.reference.digest,
+        (!witness.reference.digest.is_empty()).then_some(witness.reference.digest.as_str()),
     )
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::evidence::sha256_hex(bytes)
 }
 fn planned_witness(
     owner: &Id,
@@ -1343,10 +1350,7 @@ fn planned_witness(
     }
 }
 fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crate::evidence::valid_sha256_hex(value)
 }
 fn mismatch() -> Error {
     Error::refusal(

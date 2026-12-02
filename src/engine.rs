@@ -49,9 +49,12 @@ mod key_pruning;
 pub(crate) mod locations;
 mod managed_build;
 mod managed_job;
+mod managed_manifest;
 pub use crate::model::{JobInputRecordRef, JobProducerAdoptionRef};
 #[doc(inline)]
-pub use managed_build::{ManagedBuildCommand, NativeReadReceipt, NativeVersionRead};
+pub use managed_build::{
+    ManagedBuildCommand, ManagedBuildReceipt, NativeReadReceipt, NativeVersionRead,
+};
 pub use managed_job::producer::{
     JobProducerAdoption, JobProducerRecord, JobProducerRecordLocation,
 };
@@ -61,6 +64,8 @@ pub use managed_job::{
     JobArtifactWitness, JobFileInput, JobFileMember, JobInputAdmissionDigest, JobInputCustodyRef,
     JobPrerequisite, JobSnapshotInput, ManagedJobCommand, ManagedJobPrepare, ManagedJobReceipt,
 };
+#[doc(inline)]
+pub use managed_manifest::{MANAGED_MANIFEST_FORMAT, ManagedManifest, ManagedManifestEntry};
 mod pipeline;
 mod planner;
 #[cfg(test)]

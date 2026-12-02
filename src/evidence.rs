@@ -12,18 +12,28 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Returns `true` when `value` is a 64-character lowercase hexadecimal digest.
+pub(crate) fn valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Streams a reader in fixed [`WITNESS_STREAM_CHUNK_BYTES`] chunks while verifying exact byte
-/// count, SHA-256, and BLAKE3 digests, optionally mirroring verified chunks to a writer.
+/// count, SHA-256, and optional BLAKE3 digests, optionally mirroring verified chunks to a writer.
+///
+/// When `expected_blake3` is `None`, BLAKE3 hashing is skipped completely.
 pub(crate) fn stream_digests(
     mut reader: impl std::io::Read,
     mut writer: Option<&mut dyn std::io::Write>,
     expected_bytes: u64,
     expected_sha256: &str,
-    expected_blake3: &str,
+    expected_blake3: Option<&str>,
 ) -> crate::Result<()> {
     let mut chunk = vec![0u8; WITNESS_STREAM_CHUNK_BYTES];
     let mut sha = Sha256::new();
-    let mut blake = blake3::Hasher::new();
+    let mut blake = expected_blake3.map(|_| blake3::Hasher::new());
     let mut total = 0u64;
     loop {
         let read = reader.read(&mut chunk)?;
@@ -41,7 +51,9 @@ pub(crate) fn stream_digests(
         }
         let slice = &chunk[..read];
         sha.update(slice);
-        blake.update(slice);
+        if let Some(hasher) = blake.as_mut() {
+            hasher.update(slice);
+        }
         if let Some(target) = writer.as_deref_mut() {
             target.write_all(slice)?;
         }
@@ -49,9 +61,13 @@ pub(crate) fn stream_digests(
     if let Some(target) = writer {
         target.flush()?;
     }
+    let blake3_mismatch = match (blake, expected_blake3) {
+        (Some(hasher), Some(expected)) => hasher.finalize().to_hex().as_str() != expected,
+        _ => false,
+    };
     if total != expected_bytes
         || format!("{:x}", sha.finalize()) != expected_sha256
-        || blake.finalize().to_hex().as_str() != expected_blake3
+        || blake3_mismatch
     {
         return Err(crate::Error::refusal(
             "managed_job_identity",
@@ -61,12 +77,12 @@ pub(crate) fn stream_digests(
     Ok(())
 }
 
-/// Verifies byte length, SHA-256, and BLAKE3 of a reader in bounded streaming memory.
+/// Verifies byte length, SHA-256, and optional BLAKE3 of a reader in bounded streaming memory.
 pub(crate) fn verify_reader_digests(
     reader: impl std::io::Read,
     expected_bytes: u64,
     expected_sha256: &str,
-    expected_blake3: &str,
+    expected_blake3: Option<&str>,
 ) -> crate::Result<()> {
     stream_digests(
         reader,
