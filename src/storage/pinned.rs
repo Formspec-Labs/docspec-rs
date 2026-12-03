@@ -476,6 +476,40 @@ pub(crate) async fn pin_bound_with_files(
     shared: &[ObjectRef],
     known_files: Option<&[DataFile]>,
 ) -> Result<TablePin> {
+    pin_bound_with_files_inner(owner, binding, rows, budget, shared, known_files, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn pin_bound_with_files_with_hook(
+    owner: &Id,
+    binding: &super::PinTable,
+    rows: u64,
+    budget: &Budget,
+    shared: &[ObjectRef],
+    known_files: Option<&[DataFile]>,
+    after_root_open: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<TablePin> {
+    pin_bound_with_files_inner(
+        owner,
+        binding,
+        rows,
+        budget,
+        shared,
+        known_files,
+        after_root_open,
+    )
+    .await
+}
+
+async fn pin_bound_with_files_inner(
+    owner: &Id,
+    binding: &super::PinTable,
+    rows: u64,
+    budget: &Budget,
+    shared: &[ObjectRef],
+    known_files: Option<&[DataFile]>,
+    after_root_open: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<TablePin> {
     let table = &binding.table;
     // Admit the complete inventory before copying captured shared identities.
     let memory = budget.reserve(budget.limits.max_metadata_bytes.saturating_mul(2))?;
@@ -492,20 +526,19 @@ pub(crate) async fn pin_bound_with_files(
             ));
         }
     }
-    let remote_root = if object_io.is_remote() {
-        Some(object_io.pin_root(table.metadata().location())?)
-    } else {
-        None
-    };
-    let guard = remote_root.as_ref().map(|root| super::object_io::PinPaths {
+    let pin_root = object_io.pin_root(table.metadata().location())?;
+    if let Some(hook) = after_root_open {
+        hook();
+    }
+    let guard = super::object_io::PinPaths {
         objects: &object_io,
-        root,
+        root: &pin_root,
         inherited: &inherited,
-    });
+    };
     let inventory = super::snapshot_files_guarded_with_scope_and_files(
         table,
         budget,
-        guard.as_ref(),
+        Some(&guard),
         memory,
         true,
         known_files,
@@ -528,7 +561,6 @@ pub(crate) async fn pin_bound_with_files(
         ));
     }
     let owner = owner.clone();
-    let location = table.metadata().location().to_owned();
     let metadata_path = table.metadata_location_result()?.to_owned();
     let name = table.identifier().name().to_owned();
     let snapshot = table.metadata().current_snapshot_id();
@@ -539,10 +571,7 @@ pub(crate) async fn pin_bound_with_files(
         .blocking_admitted(move || {
             let _memory = memory;
             let inventory = inventory;
-            let root = match remote_root {
-                Some(root) => root,
-                None => object_io.pin_root(&location)?,
-            };
+            let root = pin_root;
             let objects = match &object_io {
                 #[cfg(feature = "remote")]
                 super::Objects::Remote(remote) => {
@@ -598,8 +627,17 @@ pub(crate) async fn pin_bound_with_files(
                     let mut objects = Vec::new();
                     for path in &inventory.paths {
                         if let Some(shared) = inherited.get(path) {
-                            object_io.check_available_admitted(shared, &handle)?;
+                            if !inventory.verified_inherited.contains(path) {
+                                object_io.check_available_admitted(shared, &handle)?;
+                            }
                             objects.push(shared.clone());
+                        } else if let Some((digest, bytes)) = inventory.admitted_local.get(path) {
+                            objects.push(ObjectRef {
+                                owner: owner.clone(),
+                                path: path.clone(),
+                                digest: digest.clone(),
+                                bytes: *bytes,
+                            });
                         } else {
                             objects.push(root.admit_new_object(&owner, path, &object_io, &handle)?);
                         }

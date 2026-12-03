@@ -10,6 +10,28 @@ use crate::restore::{
 };
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+
+#[cfg(test)]
+type AfterVerifyHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+fn after_verify_hook_slot() -> &'static std::sync::Mutex<Option<AfterVerifyHook>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<AfterVerifyHook>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+fn run_after_verify_hook() {
+    let hook = after_verify_hook_slot()
+        .lock()
+        .expect("after-verify hook lock poisoned")
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
 
 fn point_key(id: &Id) -> String {
     format!("restore-point/{id}")
@@ -364,39 +386,90 @@ impl Engine {
         check_current_authority(&root, &reference, &budget, allow_unregistered_import).await?;
         let worker_root = root.clone();
         let worker_point = point.clone();
-        let (restored_bytes, reused_bytes) = budget
+        let generation = Id::new(uuid::Uuid::new_v4().simple().to_string())?;
+        let catalogs = root.join("catalogs");
+        let private_source_name = format!(".{generation}.source.sqlite");
+        let worker_catalogs = catalogs.clone();
+        let worker_source_name = private_source_name.clone();
+        let (restored_bytes, reused_bytes, catalogs_dir) = budget
             .blocking(move || {
                 // Hash each Unix inode once even when backup and original names
                 // refer to the same immutable bytes. Conflicting identities refuse.
-                verify_point_files(&worker_root, &worker_point, true)?;
+                // Hold the verified File descriptors open through materialization and
+                // private catalog staging so no later step reopens backup pathnames.
+                let verified = verify_point_files(&worker_root, &worker_point, true)?;
+                #[cfg(test)]
+                run_after_verify_hook();
                 let mut restored_bytes = 0u64;
                 let mut reused_bytes = 0u64;
-                for object in &worker_point.objects {
+                for (object, verified_object) in worker_point.objects.iter().zip(verified.objects) {
                     let target = Path::new(&object.original.path);
-                    let total = if target.try_exists()? {
+                    let total = if verified_object.original_present {
                         &mut reused_bytes
                     } else {
                         let parent = target
                             .parent()
                             .ok_or_else(|| restore::invalid("restore target has no parent"))?;
+                        let target_name = target
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .ok_or_else(|| {
+                                restore::invalid("restore target filename is invalid")
+                            })?;
                         create_owned_directories(&worker_root, parent)?;
-                        retain_file(&object.backup, target)?;
+                        let dest_dir = storage::custody_fs::OwnedDir::open(&worker_root, parent)
+                            .map_err(|error| {
+                                if error.code() == "invalid_path" {
+                                    restore::invalid(
+                                        "restore path traverses a symlink or non-directory",
+                                    )
+                                } else {
+                                    error
+                                }
+                            })?;
+                        materialize_verified_file_into_dir(
+                            &dest_dir,
+                            parent,
+                            target_name,
+                            &object.backup,
+                            verified_object.backup,
+                        )?;
                         &mut restored_bytes
                     };
                     *total = total
                         .checked_add(object.original.bytes)
                         .ok_or_else(|| restore::invalid("restore byte accounting overflow"))?;
                 }
-                Ok((restored_bytes, reused_bytes))
+                create_owned_directories(&worker_root, &worker_catalogs)?;
+                let catalogs_dir = storage::custody_fs::OwnedDir::open(
+                    &worker_root,
+                    &worker_catalogs,
+                )
+                .map_err(|error| {
+                    if error.code() == "invalid_path" {
+                        restore::invalid("restore path traverses a symlink or non-directory")
+                    } else {
+                        error
+                    }
+                })?;
+                materialize_verified_file_into_dir(
+                    &catalogs_dir,
+                    &worker_catalogs,
+                    &worker_source_name,
+                    &worker_point.catalog,
+                    verified.catalog,
+                )?;
+                Ok((restored_bytes, reused_bytes, catalogs_dir))
             })
             .await?;
         #[cfg(feature = "test-util")]
         work_started_async("restore-local-objects").await;
-        let generation = Id::new(uuid::Uuid::new_v4().simple().to_string())?;
-        let catalogs = root.join("catalogs");
-        create_owned_directories(&root, &catalogs)?;
+        let private_source_path = catalogs.join(&private_source_name);
         let fresh_path = catalogs.join(format!("{generation}.sqlite"));
-        vacuum_catalog(Path::new(&point.catalog.path), &fresh_path).await?;
+        let vacuum_result = vacuum_catalog(&private_source_path, &fresh_path).await;
+        let _ = catalogs_dir.unlink_entry(&private_source_name);
+        let _ = catalogs_dir.sync();
+        vacuum_result?;
         let catalog = storage::local_catalog_at(&root, &fresh_path).await?;
         let fresh = Lifecycle::new(catalog, budget.clone());
         // Opening exact boundaries proves the maintained reader sees the saved
@@ -643,12 +716,31 @@ async fn publish_point(
     Ok(())
 }
 
-fn verify_point_files(root: &Path, point: &RestorePoint, originals: bool) -> Result<usize> {
+#[derive(Debug)]
+struct VerifiedRestoreObject {
+    backup: File,
+    original_present: bool,
+}
+
+#[derive(Debug)]
+struct VerifiedRestorePoint {
+    #[cfg(test)]
+    verified_count: usize,
+    catalog: File,
+    objects: Vec<VerifiedRestoreObject>,
+}
+
+fn verify_point_files(
+    root: &Path,
+    point: &RestorePoint,
+    originals: bool,
+) -> Result<VerifiedRestorePoint> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let mut verified = BTreeMap::new();
+    #[cfg(test)]
     let mut count = 0usize;
-    let mut verify_opened = |object: &ObjectRef, file: File| -> Result<()> {
+    let mut verify_opened = |object: &ObjectRef, file: &mut File| -> Result<()> {
         let metadata = file.metadata()?;
         if metadata.len() != object.bytes {
             return Err(restore::invalid(
@@ -668,24 +760,98 @@ fn verify_point_files(root: &Path, point: &RestorePoint, originals: bool) -> Res
             }
             return Ok(());
         }
-        storage::verify_object_file(object, file)?;
+        storage::verify_object_file_ref(object, file)?;
+        file.seek(SeekFrom::Start(0))?;
         verified.insert(physical, (identity.0.clone(), identity.1));
-        count += 1;
+        #[cfg(test)]
+        {
+            count += 1;
+        }
         Ok(())
     };
-    let catalog_file = restore::open_regular_owned_file(root, Path::new(&point.catalog.path))?;
-    verify_opened(&point.catalog, catalog_file)?;
+    let mut catalog = restore::open_regular_owned_file(root, Path::new(&point.catalog.path))?;
+    verify_opened(&point.catalog, &mut catalog)?;
+    let mut objects = Vec::with_capacity(point.objects.len());
     for object in &point.objects {
-        let backup_file = restore::open_regular_owned_file(root, Path::new(&object.backup.path))?;
-        verify_opened(&object.backup, backup_file)?;
-        if originals
-            && let Some(original_file) =
+        let mut backup = restore::open_regular_owned_file(root, Path::new(&object.backup.path))?;
+        verify_opened(&object.backup, &mut backup)?;
+        let original_present = if originals
+            && let Some(mut original_file) =
                 restore::open_regular_owned_file_if_present(root, Path::new(&object.original.path))?
         {
-            verify_opened(&object.original, original_file)?;
-        }
+            verify_opened(&object.original, &mut original_file)?;
+            true
+        } else {
+            false
+        };
+        objects.push(VerifiedRestoreObject {
+            backup,
+            original_present,
+        });
     }
-    Ok(count)
+    Ok(VerifiedRestorePoint {
+        #[cfg(test)]
+        verified_count: count,
+        catalog,
+        objects,
+    })
+}
+
+fn materialize_verified_file_into_dir(
+    dest_dir: &storage::custody_fs::OwnedDir,
+    dest_dir_path: &Path,
+    target_name: &str,
+    expected: &ObjectRef,
+    mut verified_source: File,
+) -> Result<()> {
+    if fs2::available_space(dest_dir_path)? < expected.bytes {
+        return Err(Error::refusal(
+            "restore_space",
+            "insufficient space for immutable restore copy",
+        ));
+    }
+    verified_source.seek(SeekFrom::Start(0))?;
+    let temp_name = format!(".{}.restore", uuid::Uuid::new_v4().simple());
+    let mut output = dest_dir.create_new_file(&temp_name)?;
+    let write_result: Result<()> = (|| {
+        let mut hash = blake3::Hasher::new();
+        let mut written = 0u64;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let n = verified_source.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            written = written
+                .checked_add(n as u64)
+                .ok_or_else(|| restore::invalid("restore byte count overflow"))?;
+            if written > expected.bytes {
+                return Err(restore::invalid(
+                    "verified restore handle exceeded expected byte count",
+                ));
+            }
+            hash.update(&buffer[..n]);
+            output.write_all(&buffer[..n])?;
+        }
+        output.sync_all()?;
+        if written != expected.bytes || hash.finalize().to_hex().as_str() != expected.digest {
+            return Err(Error::refusal(
+                "corrupt_object",
+                format!("object identity differs for owner {}", expected.owner),
+            ));
+        }
+        Ok(())
+    })();
+    drop(output);
+    if let Err(err) = write_result {
+        let _ = dest_dir.unlink_entry(&temp_name);
+        return Err(err);
+    }
+    let publish_result = dest_dir.link_new_entry(&temp_name, target_name);
+    let _ = dest_dir.unlink_entry(&temp_name);
+    publish_result?;
+    dest_dir.sync()?;
+    Ok(())
 }
 
 fn clear_incomplete_attempt(root: &Path, directory: &Path, limit: usize) -> Result<()> {
@@ -701,47 +867,51 @@ fn clear_incomplete_attempt(root: &Path, directory: &Path, limit: usize) -> Resu
             "completed restore artifact cannot be rebuilt",
         ));
     }
-    let mut names = Vec::new();
     let mut bytes = 0usize;
-    // Validate the complete flat attempt on the anchored directory descriptor before the
-    // first unlinkat. Unknown files, directories, and symlinks refuse.
-    for name in dir.regular_entry_names().map_err(|error| {
-        if error.code() == "invalid_path" {
-            restore::invalid("restore object is not a regular owned file")
-        } else {
-            error
-        }
-    })? {
-        let supported = matches!(
-            name.as_str(),
-            "catalog.sqlite"
-                | "catalog.sqlite-journal"
-                | "catalog.sqlite-wal"
-                | "catalog.sqlite-shm"
-        ) || name.strip_prefix("object-").is_some_and(|index| {
-            !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
-        }) || name.strip_prefix('.').is_some_and(|tail| {
-            tail.strip_suffix(".pending")
-                .or_else(|| tail.strip_suffix(".restore"))
-                .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        });
-        if !supported {
-            return Err(restore::invalid(
-                "restore attempt contains an unrecognized file",
-            ));
-        }
-        bytes = bytes
-            .saturating_add(directory.as_os_str().len())
-            .saturating_add(name.len())
-            .saturating_add(129);
-        if bytes > limit {
-            return Err(Error::refusal(
-                "metadata_capacity",
-                "restore attempt cleanup exceeds its allowance",
-            ));
-        }
-        names.push(name);
-    }
+    let dir_len = directory.as_os_str().len();
+    // Validate each entry name and charge the cleanup allowance incrementally during
+    // descriptor-relative enumeration before allocating an unbounded list or unlinking.
+    let names = dir
+        .collect_regular_entries_bounded(|name| {
+            let supported = matches!(
+                name,
+                "catalog.sqlite"
+                    | "catalog.sqlite-journal"
+                    | "catalog.sqlite-wal"
+                    | "catalog.sqlite-shm"
+            ) || name.strip_prefix("object-").is_some_and(|index| {
+                !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+            }) || name.strip_prefix('.').is_some_and(|tail| {
+                tail.strip_suffix(".pending")
+                    .or_else(|| tail.strip_suffix(".restore"))
+                    .is_some_and(|id| {
+                        id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+            });
+            if !supported {
+                return Err(restore::invalid(
+                    "restore attempt contains an unrecognized file",
+                ));
+            }
+            bytes = bytes
+                .saturating_add(dir_len)
+                .saturating_add(name.len())
+                .saturating_add(129);
+            if bytes > limit {
+                return Err(Error::refusal(
+                    "metadata_capacity",
+                    "restore attempt cleanup exceeds its allowance",
+                ));
+            }
+            Ok(())
+        })
+        .map_err(|error| {
+            if error.code() == "invalid_path" {
+                restore::invalid("restore object is not a regular owned file")
+            } else {
+                error
+            }
+        })?;
     for name in &names {
         dir.unlink_entry(name)?;
     }
@@ -964,7 +1134,12 @@ mod tests {
                 backup: saved,
             }],
         };
-        assert_eq!(verify_point_files(&root, &point, true).unwrap(), 2);
+        assert_eq!(
+            verify_point_files(&root, &point, true)
+                .unwrap()
+                .verified_count,
+            2
+        );
         point.objects[0].original.digest = "0".repeat(64);
         assert_eq!(
             verify_point_files(&root, &point, true).unwrap_err().code(),
@@ -991,5 +1166,104 @@ mod tests {
         fs::write(directory.join("point.json"), b"completed marker").unwrap();
         assert!(clear_incomplete_attempt(&root, &directory, 4096).is_err());
         assert!(regular.exists());
+        fs::remove_file(directory.join("point.json")).unwrap();
+
+        // Exceeding cleanup allowance during incremental enumeration must refuse and leave files intact.
+        let second = directory.join("object-1");
+        fs::write(&second, b"partial-2").unwrap();
+        let err = clear_incomplete_attempt(&root, &directory, 64).unwrap_err();
+        assert_eq!(err.code(), "metadata_capacity");
+        assert!(regular.exists());
+        assert!(second.exists());
+    }
+
+    #[tokio::test]
+    async fn restore_local_materializes_verified_handles_across_backup_and_catalog_replacement() {
+        use arrow::{
+            array::{Int64Array, StringArray},
+            datatypes::{DataType, Field, Schema},
+            record_batch::RecordBatch,
+        };
+        use parquet::arrow::ArrowWriter;
+
+        let root = tempfile::tempdir().unwrap();
+        let canonical_root = fs::canonicalize(root.path()).unwrap();
+        let workspace = canonical_root.join("workspace");
+        let input_path = canonical_root.join("in.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["alpha", "beta"])),
+            ],
+        )
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&input_path).unwrap(), schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let (input_digest, _) = storage::digest(&input_path).unwrap();
+
+        let limits = Limits::default();
+        let engine = Engine::open(&workspace, limits.clone()).await.unwrap();
+        let dataset = Id::new("comments").unwrap();
+        let release = engine
+            .run(&RunSpec {
+                dataset: dataset.clone(),
+                operation: Id::new("init").unwrap(),
+                base: None,
+                relationship: Default::default(),
+                input: input_path.to_string_lossy().into_owned(),
+                expected_digest: input_digest,
+                sql: "SELECT id, text FROM input".into(),
+                definition: "v1".into(),
+                partition_by: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let reference = engine
+            .create_restore_point(&dataset, &Id::new("pt1").unwrap())
+            .await
+            .unwrap();
+        let point = restore::read_point(&workspace, &reference, limits.max_metadata_bytes).unwrap();
+        let target_obj = point
+            .objects
+            .iter()
+            .find(|obj| {
+                release.dataset.groups["source"]
+                    .objects
+                    .iter()
+                    .any(|v| v == &obj.original)
+                    && obj.original.path.ends_with(".parquet")
+            })
+            .unwrap()
+            .clone();
+        drop(engine);
+
+        // Remove the live original object and catalog so restore_local must materialize from backup
+        // handles and rebuild the catalog from the verified catalog descriptor.
+        fs::remove_file(&target_obj.original.path).unwrap();
+        fs::remove_file(restore::catalog_path(&workspace).unwrap()).unwrap();
+
+        // Install a deterministic hook right between `verify_point_files` and materialization that
+        // replaces BOTH the backup object pathname and backup catalog pathname with corrupt bytes.
+        let backup_path = PathBuf::from(&target_obj.backup.path);
+        let catalog_backup_path = PathBuf::from(&point.catalog.path);
+        *after_verify_hook_slot().lock().unwrap() = Some(Box::new(move || {
+            fs::remove_file(&backup_path).unwrap();
+            fs::write(&backup_path, b"corrupt-backup-after-verify").unwrap();
+            fs::remove_file(&catalog_backup_path).unwrap();
+            fs::write(&catalog_backup_path, b"corrupt-catalog-after-verify").unwrap();
+        }));
+
+        let restored = Engine::restore_local(&workspace, &reference, limits, true)
+            .await
+            .unwrap();
+        assert!(restored.restored_bytes >= target_obj.original.bytes);
+        storage::verify_object(&target_obj.original).unwrap();
     }
 }

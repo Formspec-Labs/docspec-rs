@@ -190,8 +190,13 @@ async fn http_routes_refuse_unknown_fields_with_422() {
     .unwrap();
     assert_eq!(syntax_body["code"], "invalid_json");
 
-    // Malformed media types refuse with 415 Unsupported Media Type.
-    for bad_ct in ["text/plain", "application/+json", "application/a/b+json"] {
+    // Malformed media types AND malformed parameters refuse with 415 Unsupported Media Type.
+    for bad_ct in [
+        "text/plain",
+        "application/+json",
+        "application/a/b+json",
+        "application/json; charset",
+    ] {
         let bad_media = Request::post("/datasets/comments/operations/op-1/abandon")
             .header("content-type", bad_ct)
             .body(Body::from(r#"{"reason":"ok"}"#))
@@ -202,6 +207,24 @@ async fn http_routes_refuse_unknown_fields_with_422() {
             "media type `{bad_ct}` must be refused with 415"
         );
     }
+
+    // Legal RFC 9110 token characters (such as `~`) in structured `+json` suffixes are accepted.
+    let valid_structured_media = Request::post("/datasets/comments/lifecycle/compact")
+        .header(
+            "content-type",
+            "application/vnd.docspec~v1+json; charset=utf-8",
+        )
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(valid_structured_media)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
 
     // Duplicate JSON keys inside X-Docspec-Spec on IPC /run must refuse before staging any file.
     use base64::{Engine as _, engine::general_purpose::STANDARD};

@@ -1112,8 +1112,12 @@ pub(crate) fn object_from_file(owner: &Id, path: &Path, file: File) -> Result<Ob
     })
 }
 
-pub(crate) fn verify_object_file(object: &ObjectRef, file: File) -> Result<()> {
-    let (digest, bytes) = digest_file(file)?;
+pub(crate) fn verify_object_file(object: &ObjectRef, mut file: File) -> Result<()> {
+    verify_object_file_ref(object, &mut file)
+}
+
+pub(crate) fn verify_object_file_ref(object: &ObjectRef, file: &mut File) -> Result<()> {
+    let (digest, bytes) = digest_reader(file)?;
     if digest != object.digest || bytes != object.bytes {
         return Err(Error::refusal(
             "corrupt_object",
@@ -1228,6 +1232,8 @@ pub(crate) fn copy_verified(
 pub(crate) struct SnapshotFiles {
     pub paths: BTreeSet<String>,
     pub data: Vec<DataFile>,
+    pub admitted_local: BTreeMap<String, (String, u64)>,
+    pub verified_inherited: BTreeSet<String>,
     #[cfg(all(feature = "remote", not(test), not(feature = "test-util")))]
     pub known_sizes: BTreeMap<String, u64>,
     _reservation: tokio::sync::OwnedSemaphorePermit,
@@ -1327,6 +1333,8 @@ async fn snapshot_files_guarded_with_scope_and_files(
     };
     check(table.metadata_location_result()?)?;
     let mut paths = BTreeSet::from([table.metadata_location_result()?.to_owned()]);
+    let mut admitted_local = BTreeMap::new();
+    let mut verified_inherited = BTreeSet::new();
     let mut current_data = BTreeMap::new();
     let mut metadata_bytes = 0u64;
     let mut visited_manifests = BTreeSet::new();
@@ -1342,9 +1350,40 @@ async fn snapshot_files_guarded_with_scope_and_files(
         && let Some(snapshot) = table.metadata().current_snapshot()
     {
         let list_path = snapshot.manifest_list();
-        check(list_path)?;
-        paths.insert(list_path.to_owned());
-        let list = table.manifest_list_reader(snapshot).load().await?;
+        let list = if snapshot.encryption_key_id().is_none()
+            && let Some(guard) = guard
+        {
+            match guard.read_local_admitted_file(list_path, budget.limits.max_metadata_bytes)? {
+                Some(object_io::LocalAdmittedFile::New {
+                    bytes,
+                    digest,
+                    size,
+                }) => {
+                    paths.insert(list_path.to_owned());
+                    admitted_local.insert(list_path.to_owned(), (digest, size));
+                    iceberg::spec::ManifestList::parse_with_version(
+                        &bytes,
+                        table.metadata().format_version(),
+                    )?
+                }
+                Some(object_io::LocalAdmittedFile::Inherited { bytes }) => {
+                    paths.insert(list_path.to_owned());
+                    verified_inherited.insert(list_path.to_owned());
+                    iceberg::spec::ManifestList::parse_with_version(
+                        &bytes,
+                        table.metadata().format_version(),
+                    )?
+                }
+                None => {
+                    paths.insert(list_path.to_owned());
+                    table.manifest_list_reader(snapshot).load().await?
+                }
+            }
+        } else {
+            check(list_path)?;
+            paths.insert(list_path.to_owned());
+            table.manifest_list_reader(snapshot).load().await?
+        };
         #[cfg(all(feature = "remote", not(test), not(feature = "test-util")))]
         let mut known_sizes = BTreeMap::new();
         for entry in list.entries() {
@@ -1383,6 +1422,8 @@ async fn snapshot_files_guarded_with_scope_and_files(
         return Ok(SnapshotFiles {
             paths,
             data: current_data.into_values().collect(),
+            admitted_local,
+            verified_inherited,
             #[cfg(all(feature = "remote", not(test), not(feature = "test-util")))]
             known_sizes,
             _reservation: reservation,
@@ -1411,12 +1452,55 @@ async fn snapshot_files_guarded_with_scope_and_files(
     for snapshot in snapshots {
         let is_current = Some(snapshot.snapshot_id()) == table.metadata().current_snapshot_id();
         let list_path = snapshot.manifest_list();
-        check(list_path)?;
-        metadata_bytes = metadata_bytes
-            .saturating_add(table.file_io().new_input(list_path)?.metadata().await?.size);
-        check_inventory_size(&paths, metadata_bytes, budget)?;
-        paths.insert(list_path.to_owned());
-        let list = table.manifest_list_reader(snapshot).load().await?;
+        let remaining = budget
+            .limits
+            .max_metadata_bytes
+            .saturating_sub(usize::try_from(metadata_bytes).unwrap_or(usize::MAX));
+        let list = if snapshot.encryption_key_id().is_none()
+            && let Some(guard) = guard
+        {
+            match guard.read_local_admitted_file(list_path, remaining)? {
+                Some(object_io::LocalAdmittedFile::New {
+                    bytes,
+                    digest,
+                    size,
+                }) => {
+                    metadata_bytes = metadata_bytes.saturating_add(size);
+                    check_inventory_size(&paths, metadata_bytes, budget)?;
+                    paths.insert(list_path.to_owned());
+                    admitted_local.insert(list_path.to_owned(), (digest, size));
+                    iceberg::spec::ManifestList::parse_with_version(
+                        &bytes,
+                        table.metadata().format_version(),
+                    )?
+                }
+                Some(object_io::LocalAdmittedFile::Inherited { bytes }) => {
+                    metadata_bytes = metadata_bytes.saturating_add(bytes.len() as u64);
+                    check_inventory_size(&paths, metadata_bytes, budget)?;
+                    paths.insert(list_path.to_owned());
+                    verified_inherited.insert(list_path.to_owned());
+                    iceberg::spec::ManifestList::parse_with_version(
+                        &bytes,
+                        table.metadata().format_version(),
+                    )?
+                }
+                None => {
+                    metadata_bytes = metadata_bytes.saturating_add(
+                        table.file_io().new_input(list_path)?.metadata().await?.size,
+                    );
+                    check_inventory_size(&paths, metadata_bytes, budget)?;
+                    paths.insert(list_path.to_owned());
+                    table.manifest_list_reader(snapshot).load().await?
+                }
+            }
+        } else {
+            check(list_path)?;
+            metadata_bytes = metadata_bytes
+                .saturating_add(table.file_io().new_input(list_path)?.metadata().await?.size);
+            check_inventory_size(&paths, metadata_bytes, budget)?;
+            paths.insert(list_path.to_owned());
+            table.manifest_list_reader(snapshot).load().await?
+        };
         #[cfg(test)]
         {
             manifest_decode_tracker()
@@ -1427,7 +1511,6 @@ async fn snapshot_files_guarded_with_scope_and_files(
                 .manifest_lists += 1;
         }
         for entry in list.entries() {
-            check(&entry.manifest_path)?;
             if !visited_manifests.insert(entry.manifest_path.clone()) {
                 if is_current {
                     return Err(Error::refusal(
@@ -1437,17 +1520,60 @@ async fn snapshot_files_guarded_with_scope_and_files(
                 }
                 continue;
             }
-            metadata_bytes = metadata_bytes.saturating_add(
-                table
-                    .file_io()
-                    .new_input(&entry.manifest_path)?
-                    .metadata()
-                    .await?
-                    .size,
-            );
-            check_inventory_size(&paths, metadata_bytes, budget)?;
-            paths.insert(entry.manifest_path.clone());
-            let manifest = table.manifest_reader().read(entry).await?;
+            let remaining = budget
+                .limits
+                .max_metadata_bytes
+                .saturating_sub(usize::try_from(metadata_bytes).unwrap_or(usize::MAX));
+            let manifest = if entry.key_metadata.is_none()
+                && let Some(guard) = guard
+            {
+                match guard.read_local_admitted_file(&entry.manifest_path, remaining)? {
+                    Some(object_io::LocalAdmittedFile::New {
+                        bytes,
+                        digest,
+                        size,
+                    }) => {
+                        metadata_bytes = metadata_bytes.saturating_add(size);
+                        check_inventory_size(&paths, metadata_bytes, budget)?;
+                        paths.insert(entry.manifest_path.clone());
+                        admitted_local.insert(entry.manifest_path.clone(), (digest, size));
+                        iceberg::spec::Manifest::parse_avro(&bytes)?
+                    }
+                    Some(object_io::LocalAdmittedFile::Inherited { bytes }) => {
+                        metadata_bytes = metadata_bytes.saturating_add(bytes.len() as u64);
+                        check_inventory_size(&paths, metadata_bytes, budget)?;
+                        paths.insert(entry.manifest_path.clone());
+                        verified_inherited.insert(entry.manifest_path.clone());
+                        iceberg::spec::Manifest::parse_avro(&bytes)?
+                    }
+                    None => {
+                        metadata_bytes = metadata_bytes.saturating_add(
+                            table
+                                .file_io()
+                                .new_input(&entry.manifest_path)?
+                                .metadata()
+                                .await?
+                                .size,
+                        );
+                        check_inventory_size(&paths, metadata_bytes, budget)?;
+                        paths.insert(entry.manifest_path.clone());
+                        table.manifest_reader().read(entry).await?
+                    }
+                }
+            } else {
+                check(&entry.manifest_path)?;
+                metadata_bytes = metadata_bytes.saturating_add(
+                    table
+                        .file_io()
+                        .new_input(&entry.manifest_path)?
+                        .metadata()
+                        .await?
+                        .size,
+                );
+                check_inventory_size(&paths, metadata_bytes, budget)?;
+                paths.insert(entry.manifest_path.clone());
+                table.manifest_reader().read(entry).await?
+            };
             #[cfg(test)]
             {
                 manifest_decode_tracker()
@@ -1517,6 +1643,8 @@ async fn snapshot_files_guarded_with_scope_and_files(
     Ok(SnapshotFiles {
         paths,
         data: current_data.into_values().collect(),
+        admitted_local,
+        verified_inherited,
         #[cfg(all(feature = "remote", not(test), not(feature = "test-util")))]
         known_sizes,
         _reservation: reservation,

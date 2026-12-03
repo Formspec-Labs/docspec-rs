@@ -142,6 +142,39 @@ pub(crate) struct OwnedDir {
 }
 
 impl OwnedDir {
+    /// Opens `root` itself once as an anchored directory handle.
+    ///
+    /// Permits symlinks above or at `root` (such as `/tmp` on macOS) at open time,
+    /// and retains the opened directory descriptor so subsequent relative operations
+    /// cannot be redirected if the root pathname is later swapped.
+    ///
+    /// # Errors
+    /// Returns `invalid_path` if `root` is not an absolute directory, or `io` on OS errors.
+    pub(crate) fn open_root(root: &Path) -> Result<Self> {
+        if !root.is_absolute() {
+            return Err(invalid_path("custody root must be an absolute path"));
+        }
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                fd: open_root_dir(root)?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = fs::metadata(root)?;
+            if !meta.is_dir() {
+                return Err(invalid_path(format!(
+                    "custody root is not a directory: {}",
+                    root.display()
+                )));
+            }
+            Ok(Self {
+                path: root.to_path_buf(),
+            })
+        }
+    }
+
     /// Opens `path` at or strictly beneath `root` via descriptor-anchored `O_NOFOLLOW` descent.
     ///
     /// # Errors
@@ -159,6 +192,122 @@ impl OwnedDir {
             Ok(Self {
                 path: path.to_path_buf(),
             })
+        }
+    }
+
+    /// Opens a regular file strictly beneath this held directory descriptor using
+    /// `O_NOFOLLOW` descent for every interior component and leaf.
+    ///
+    /// # Errors
+    /// Returns `invalid_path` if `parts` is empty or any component is a symlink or wrong file type,
+    /// or `io` on OS errors.
+    pub(crate) fn open_relative_regular_file(
+        &self,
+        parts: &[&std::ffi::OsStr],
+        display_path: &Path,
+    ) -> Result<File> {
+        if parts.is_empty() {
+            return Err(invalid_path(format!(
+                "custody file path must be strictly beneath root: {}",
+                display_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::{FileType, Mode, OFlags, fcntl_getfl, fcntl_setfl, fstat, openat};
+            use rustix::io::Errno;
+
+            let mut held_dirs: Vec<rustix::fd::OwnedFd> =
+                Vec::with_capacity(parts.len().saturating_sub(1));
+            let mut current_display = std::path::PathBuf::new();
+            for segment in &parts[..parts.len() - 1] {
+                current_display.push(segment);
+                let parent = held_dirs.last().unwrap_or(&self.fd);
+                let child =
+                    open_child_dir_nofollow(parent, segment, &current_display, display_path)?;
+                held_dirs.push(child);
+            }
+            let leaf = parts[parts.len() - 1];
+            let parent = held_dirs.last().unwrap_or(&self.fd);
+            let fd = openat(
+                parent,
+                leaf,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|errno| match errno {
+                Errno::LOOP | Errno::MLINK => invalid_path(format!(
+                    "custody path traverses a symlink at {}: {}",
+                    display_path.display(),
+                    display_path.display()
+                )),
+                Errno::ISDIR => invalid_path(format!(
+                    "custody path must be a regular file: {}",
+                    display_path.display()
+                )),
+                other => Error::from(std::io::Error::from(other)),
+            })?;
+            let stat = fstat(&fd).map_err(std::io::Error::from)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(invalid_path(format!(
+                    "custody path must be a regular file: {}",
+                    display_path.display()
+                )));
+            }
+            let flags = fcntl_getfl(&fd).map_err(std::io::Error::from)?;
+            if flags.contains(OFlags::NONBLOCK) {
+                fcntl_setfl(&fd, flags & !OFlags::NONBLOCK).map_err(std::io::Error::from)?;
+            }
+            Ok(File::from(fd))
+        }
+        #[cfg(not(unix))]
+        {
+            let mut full = self.path.clone();
+            for segment in parts {
+                full.push(segment);
+            }
+            preflight_components_below(&self.path, display_path, parts, false)?;
+            open_regular_file_nofollow_inner(&full)
+        }
+    }
+
+    /// Creates a brand-new regular file strictly inside this held directory (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+    pub(crate) fn create_new_file(&self, name: &str) -> Result<File> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            let fd = openat(
+                &self.fd,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(std::io::Error::from)?;
+            Ok(File::from(fd))
+        }
+        #[cfg(not(unix))]
+        {
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(self.path.join(name))?;
+            Ok(file)
+        }
+    }
+
+    /// Atomically publishes `existing` at `new_name` strictly inside this held directory (`linkat`).
+    pub(crate) fn link_new_entry(&self, existing: &str, new_name: &str) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, linkat};
+            linkat(&self.fd, existing, &self.fd, new_name, AtFlags::empty())
+                .map_err(std::io::Error::from)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            fs::hard_link(self.path.join(existing), self.path.join(new_name))?;
+            Ok(())
         }
     }
 
@@ -184,11 +333,17 @@ impl OwnedDir {
         }
     }
 
-    /// Lists direct child filenames after verifying every entry is a non-symlink regular file.
+    /// Enumerates direct regular-file children on this held descriptor, invoking `accept`
+    /// incrementally for every entry so validation and byte-allowance enforcement halt before
+    /// allocating an unbounded list.
     ///
     /// # Errors
-    /// Returns `invalid_path` if any child is a symlink, subdirectory, FIFO, or non-UTF-8 name.
-    pub(crate) fn regular_entry_names(&self) -> Result<Vec<String>> {
+    /// Returns `invalid_path` if any child is a symlink, subdirectory, FIFO, or non-UTF-8 name,
+    /// or propagates the first error returned by `accept`.
+    pub(crate) fn collect_regular_entries_bounded<F>(&self, mut accept: F) -> Result<Vec<String>>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
         #[cfg(unix)]
         {
             use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
@@ -215,6 +370,7 @@ impl OwnedDir {
                 }
                 let name = std::str::from_utf8(bytes)
                     .map_err(|_| invalid_path("custody directory entry name is not valid UTF-8"))?;
+                accept(name)?;
                 names.push(name.to_string());
             }
             Ok(names)
@@ -232,6 +388,7 @@ impl OwnedDir {
                     .file_name()
                     .into_string()
                     .map_err(|_| invalid_path("custody directory entry name is not valid UTF-8"))?;
+                accept(&name)?;
                 names.push(name);
             }
             Ok(names)
@@ -291,7 +448,7 @@ fn invalid_path(message: impl Into<String>) -> Error {
     Error::refusal("invalid_path", message)
 }
 
-fn read_opened_file_bounded(file: File, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_opened_file_bounded(file: File, limit: usize) -> Result<Vec<u8>> {
     let len = file.metadata()?.len();
     if len > limit as u64 {
         return Err(Error::refusal(
@@ -309,6 +466,14 @@ fn read_opened_file_bounded(file: File, limit: usize) -> Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+/// Extracts normal path components strictly beneath an absolute `root` without filesystem access.
+pub(crate) fn relative_normal_components<'a>(
+    root: &Path,
+    path: &'a Path,
+) -> Result<Vec<&'a std::ffi::OsStr>> {
+    normal_components_below(root, path, false)
 }
 
 fn normal_components_below<'a>(
@@ -1007,7 +1172,12 @@ mod tests {
         fs::write(attempt.join("object-0"), b"abc").unwrap();
         let owned_dir = OwnedDir::open(dir.path(), &attempt).unwrap();
         assert!(!owned_dir.entry_exists_nofollow("point.json").unwrap());
-        assert_eq!(owned_dir.regular_entry_names().unwrap(), vec!["object-0"]);
+        assert_eq!(
+            owned_dir
+                .collect_regular_entries_bounded(|_| Ok(()))
+                .unwrap(),
+            vec!["object-0"]
+        );
 
         let renamed = dir.path().join("attempt-moved");
         fs::rename(&attempt, &renamed).unwrap();
@@ -1022,5 +1192,47 @@ mod tests {
             fake_attempt.join("object-0").exists(),
             "descriptor-anchored unlinkat must not touch a replacement directory at the old path"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_pin_root_retains_opened_directory_handle_across_root_replacement() {
+        use crate::model::Id;
+        use crate::storage::Objects;
+
+        let dir = tempfile::tempdir().unwrap();
+        let table_root = dir.path().join("table-root");
+        let data_dir = table_root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let leaf = data_dir.join("part-0.parquet");
+        fs::write(&leaf, b"legitimate-table-bytes").unwrap();
+
+        // PinRoot resolves and opens the table root directory descriptor ONCE.
+        let objects = Objects::Local;
+        let pin_root = objects.pin_root(table_root.to_str().unwrap()).unwrap();
+
+        // Swap the entire table root directory on disk with an attacker directory.
+        let moved_root = dir.path().join("table-root-moved");
+        fs::rename(&table_root, &moved_root).unwrap();
+        let swapped_data = table_root.join("data");
+        fs::create_dir_all(&swapped_data).unwrap();
+        fs::write(
+            swapped_data.join("part-0.parquet"),
+            b"attacker-swapped-bytes!!",
+        )
+        .unwrap();
+
+        // Admission through PinRoot MUST open and hash strictly relative to the originally
+        // opened root directory handle, never the swapped replacement root!
+        let owner = Id::new("comments").unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let admitted = pin_root
+            .admit_new_object(&owner, leaf.to_str().unwrap(), &objects, &handle)
+            .unwrap();
+        assert_eq!(
+            admitted.digest,
+            blake3::hash(b"legitimate-table-bytes").to_hex().to_string()
+        );
+        assert_eq!(admitted.bytes, 22);
     }
 }

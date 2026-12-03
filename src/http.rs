@@ -147,32 +147,17 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let is_json = req
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|mime| {
-                let lower = mime.trim().to_ascii_lowercase();
-                if lower == "application/json" {
-                    return true;
-                }
-                lower
-                    .strip_prefix("application/")
-                    .and_then(|sub| sub.strip_suffix("+json"))
-                    .is_some_and(|sub| {
-                        !sub.is_empty()
-                            && sub.bytes().all(|b| {
-                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'+')
-                            })
-                    })
-            });
-        if !is_json {
-            return Err((
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Expected request with `Content-Type: application/json`",
-            )
-                .into_response());
+        // Delegate Content-Type and parameter validation to Axum's maintained `mime` parser
+        // using a zero-copy 4-byte probe so media-type rules stay 100% identical to `axum::Json`.
+        let mut probe = axum::http::Request::builder();
+        if let Some(ct) = req.headers().get(axum::http::header::CONTENT_TYPE) {
+            probe = probe.header(axum::http::header::CONTENT_TYPE, ct.clone());
+        }
+        let probe_req = probe
+            .body(Body::from(axum::body::Bytes::from_static(b"null")))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        if let Err(rejection) = Json::<serde::de::IgnoredAny>::from_request(probe_req, &()).await {
+            return Err(rejection.into_response());
         }
         let bytes = axum::body::Bytes::from_request(req, state)
             .await

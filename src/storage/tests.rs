@@ -1159,3 +1159,114 @@ fn split_oversized_batch_splits_skewed_utf8_and_compacts_single_row_slices() {
     assert_eq!(compacted_slices[0].num_rows(), 1);
     assert!(compacted_slices[0].get_array_memory_size() <= limit);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_pin_consumes_retained_root_for_inventory_decoding_and_hashing_across_root_replacement()
+ {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let v1 = root.join("table_v1");
+    let v2 = root.join("table_v2");
+    let alias = root.join("table_alias");
+    std::fs::create_dir_all(&v1).unwrap();
+    std::fs::create_dir_all(&v2).unwrap();
+    symlink(&v1, &alias).unwrap();
+
+    let catalog = local_catalog(&root).await.unwrap();
+    let namespace = iceberg::NamespaceIdent::new("pin_custody".into());
+    catalog
+        .create_namespace(&namespace, HashMap::new())
+        .await
+        .unwrap();
+    let budget = Budget::new(crate::budget::Limits::default()).unwrap();
+    let owner = Id::new("pin-owner").unwrap();
+    let rows_batch = batch(vec![Some(10), Some(20)]);
+    let schema =
+        iceberg::arrow::arrow_schema_to_schema_auto_assign_ids(rows_batch.schema().as_ref())
+            .unwrap();
+    let table = catalog
+        .create_table(
+            &namespace,
+            iceberg::TableCreation::builder()
+                .name("anchored".into())
+                .location(alias.to_string_lossy().into_owned())
+                .schema(schema)
+                .properties(table_properties())
+                .build(),
+        )
+        .await
+        .unwrap();
+    let files = write_batches(&table, futures::stream::iter([Ok(rows_batch)]), &budget)
+        .await
+        .unwrap();
+    let table = append(&table, catalog.as_ref(), files).await.unwrap();
+
+    // Capture exact original identities under `table_v1`, and populate decoy `table_v2`
+    // with corrupted Avro manifests and altered metadata/data bytes at every identical path.
+    let baseline = snapshot_files(&table, &budget).await.unwrap();
+    let mut expected_identities: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut saw_avro = false;
+    let mut saw_parquet = false;
+    for path in &baseline.paths {
+        let rel = Path::new(path)
+            .strip_prefix(&alias)
+            .or_else(|_| Path::new(path).strip_prefix(&v1))
+            .expect("snapshot path must live beneath table root");
+        let original_file = v1.join(rel);
+        let original_identity = digest(&original_file).unwrap();
+        expected_identities.insert(path.clone(), original_identity);
+
+        let decoy_file = v2.join(rel);
+        std::fs::create_dir_all(decoy_file.parent().unwrap()).unwrap();
+        if path.ends_with(".avro") {
+            saw_avro = true;
+            // Non-Avro bytes: if local inventory decoding reopened via FileIO pathname after
+            // root replacement, manifest/list parsing would fail immediately.
+            std::fs::write(&decoy_file, b"NOT_VALID_AVRO_DECOY_BYTES").unwrap();
+        } else {
+            if path.ends_with(".parquet") {
+                saw_parquet = true;
+            }
+            std::fs::write(&decoy_file, b"DECOY_REPLACEMENT_PAYLOAD_BYTES").unwrap();
+        }
+    }
+    assert!(saw_avro, "test table must have Avro manifest/list files");
+    assert!(saw_parquet, "test table must have Parquet data files");
+
+    // Invoke the native pin entry point with a root swap immediately after `pin_root` opens
+    // its anchored `OwnedDir`. Both Avro inventory decoding AND object hashing must consume
+    // the originally admitted `table_v1` files through the retained handle.
+    let swap_alias = alias.clone();
+    let swap_v2 = v2.clone();
+    let pin = pinned::pin_bound_with_files_with_hook(
+        &owner,
+        &PinTable::local(&table),
+        2,
+        &budget,
+        &[],
+        None,
+        Some(Box::new(move || {
+            std::fs::remove_file(&swap_alias).unwrap();
+            symlink(&swap_v2, &swap_alias).unwrap();
+        })),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(pin.rows, 2);
+    assert_eq!(pin.objects.len(), expected_identities.len());
+    for object in &pin.objects {
+        let (expected_digest, expected_bytes) = expected_identities
+            .get(&object.path)
+            .expect("pinned object path must belong to original snapshot");
+        assert_eq!(
+            (&object.digest, object.bytes),
+            (expected_digest, *expected_bytes),
+            "pinned object {} must retain original table_v1 identity across root swap",
+            object.path
+        );
+    }
+}

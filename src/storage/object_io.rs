@@ -826,10 +826,16 @@ impl Objects {
     pub(super) fn pin_root(&self, location: &str) -> Result<PinRoot> {
         self.validate_path(location)?;
         match self {
-            Self::Local => Ok(PinRoot::Local {
-                named: PathBuf::from(location),
-                canonical: std::fs::canonicalize(location)?,
-            }),
+            Self::Local => {
+                let named = PathBuf::from(location);
+                let canonical = std::fs::canonicalize(location)?;
+                let dir = std::sync::Arc::new(super::custody_fs::OwnedDir::open_root(&canonical)?);
+                Ok(PinRoot::Local {
+                    named,
+                    canonical,
+                    dir,
+                })
+            }
             #[cfg(feature = "remote")]
             Self::Remote(_) => Ok(PinRoot::Remote(format!("{location}/"))),
         }
@@ -869,6 +875,7 @@ pub(super) enum PinRoot {
     Local {
         named: PathBuf,
         canonical: PathBuf,
+        dir: std::sync::Arc<super::custody_fs::OwnedDir>,
     },
     #[cfg(feature = "remote")]
     Remote(String),
@@ -877,28 +884,40 @@ pub(super) enum PinRoot {
 impl PinRoot {
     fn open_local_anchored(&self, path: &str) -> Result<Option<std::fs::File>> {
         match self {
-            Self::Local { named, canonical } => {
+            Self::Local {
+                named,
+                canonical,
+                dir,
+            } => {
                 let candidate = Path::new(path);
-                let opened = if candidate.starts_with(named) {
-                    super::custody_fs::open_owned_regular_file(named, candidate)
+                let parts = if candidate.starts_with(named) {
+                    super::custody_fs::relative_normal_components(named, candidate)
                 } else if candidate.starts_with(canonical) {
-                    super::custody_fs::open_owned_regular_file(canonical, candidate)
+                    super::custody_fs::relative_normal_components(canonical, candidate)
                 } else {
                     return Err(Error::refusal(
                         "unprotected_reference",
                         "native snapshot references an object without an inherited protection owner",
                     ));
                 };
-                opened.map(Some).map_err(|error| {
-                    if error.code() == "invalid_path" {
-                        Error::refusal(
-                            "unprotected_reference",
-                            "native snapshot references an object without an inherited protection owner",
-                        )
-                    } else {
-                        error
-                    }
-                })
+                let parts = parts.map_err(|_| {
+                    Error::refusal(
+                        "unprotected_reference",
+                        "native snapshot references an object without an inherited protection owner",
+                    )
+                })?;
+                dir.open_relative_regular_file(&parts, candidate)
+                    .map(Some)
+                    .map_err(|error| {
+                        if error.code() == "invalid_path" {
+                            Error::refusal(
+                                "unprotected_reference",
+                                "native snapshot references an object without an inherited protection owner",
+                            )
+                        } else {
+                            error
+                        }
+                    })
             }
             #[cfg(feature = "remote")]
             Self::Remote(_) => Ok(None),
@@ -1003,6 +1022,17 @@ impl PinTable {
     }
 }
 
+pub(super) enum LocalAdmittedFile {
+    New {
+        bytes: Vec<u8>,
+        digest: String,
+        size: u64,
+    },
+    Inherited {
+        bytes: Vec<u8>,
+    },
+}
+
 // Borrowed only during the existing native inventory walk. No second inventory,
 // registry, scan or alternate decoder; known paths retain captured protection owners.
 pub(super) struct PinPaths<'a> {
@@ -1018,6 +1048,99 @@ impl PinPaths<'_> {
             self.root.check_new_path(path)?;
         }
         Ok(())
+    }
+
+    /// On local storage, reads bounded metadata bytes directly from the retained
+    /// [`PinRoot`] directory handle (or verified inherited object) so inventory decoding
+    /// and object hashing consume the exact same admitted bytes.
+    pub(super) fn read_local_admitted_file(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<LocalAdmittedFile>> {
+        self.objects.validate_path(path)?;
+        match self.root {
+            PinRoot::Local { .. } => {
+                if let Some(shared) = self.inherited.get(path) {
+                    let file = super::custody_fs::open_regular_file_nofollow(Path::new(path))
+                        .map_err(|error| {
+                            if error.code() == "invalid_path" {
+                                error
+                            } else {
+                                Error::refusal(
+                                    "unavailable_phase",
+                                    "retained completion references an unavailable object",
+                                )
+                            }
+                        })?;
+                    let metadata = file.metadata().map_err(|_| {
+                        Error::refusal(
+                            "unavailable_phase",
+                            "retained completion references an unavailable object",
+                        )
+                    })?;
+                    if !metadata.is_file() || metadata.len() != shared.bytes {
+                        return Err(Error::refusal(
+                            "unavailable_phase",
+                            "retained completion object size changed",
+                        ));
+                    }
+                    let bytes = super::custody_fs::read_opened_file_bounded(file, max_bytes)
+                        .map_err(|error| {
+                            if error.code() == "metadata_capacity" {
+                                Error::refusal(
+                                    "metadata_capacity",
+                                    "snapshot inventory exceeds metadata admission",
+                                )
+                            } else {
+                                error
+                            }
+                        })?;
+                    if bytes.len() as u64 != shared.bytes {
+                        return Err(Error::refusal(
+                            "unavailable_phase",
+                            "retained completion object size changed",
+                        ));
+                    }
+                    let digest = blake3::hash(&bytes).to_hex().to_string();
+                    if digest != shared.digest {
+                        return Err(Error::refusal(
+                            "corrupt_object",
+                            format!("object identity differs for owner {}", shared.owner),
+                        ));
+                    }
+                    Ok(Some(LocalAdmittedFile::Inherited { bytes }))
+                } else {
+                    let file = self
+                        .root
+                        .open_local_anchored(path)?
+                        .expect("local pin root opens local file");
+                    let bytes = super::custody_fs::read_opened_file_bounded(file, max_bytes)
+                        .map_err(|error| {
+                            if error.code() == "metadata_capacity" {
+                                Error::refusal(
+                                    "metadata_capacity",
+                                    "snapshot inventory exceeds metadata admission",
+                                )
+                            } else {
+                                error
+                            }
+                        })?;
+                    let size = bytes.len() as u64;
+                    let digest = blake3::hash(&bytes).to_hex().to_string();
+                    Ok(Some(LocalAdmittedFile::New {
+                        bytes,
+                        digest,
+                        size,
+                    }))
+                }
+            }
+            #[cfg(feature = "remote")]
+            PinRoot::Remote(_) => {
+                self.check(path)?;
+                Ok(None)
+            }
+        }
     }
 }
 
