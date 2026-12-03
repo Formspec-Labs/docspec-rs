@@ -1353,13 +1353,12 @@ pub struct DispositionEntry {
 }
 
 impl DispositionEntry {
-    /// Validates this entry against `taxonomy`, requiring verifiable evidence and a live binding.
-    ///
-    /// Multi-row or pattern selectors must carry a `selector_binding`; single-row `row_ids`
-    /// selectors must carry either `selector_binding` or `pinned` values.
+    /// Validates this entry against `taxonomy`, requiring source expiry, verifiable evidence,
+    /// and a cryptographic selector digest binding.
     ///
     /// # Errors
-    /// Refuses blank IDs, unknown causes, universal selectors, unbacked evidence, or unbound entries.
+    /// Refuses blank IDs, unknown causes, universal selectors, unbacked evidence, disabled source
+    /// expiry (`expires_on_source_change == false`), or missing `selector_binding`.
     pub fn validate(&self, taxonomy: &DisagreementTaxonomy) -> Result<()> {
         if self.id.trim().is_empty() {
             return Err(Error::refusal(
@@ -1370,23 +1369,28 @@ impl DispositionEntry {
         let _ = taxonomy.blocks(&self.cause)?;
         self.selector.validate()?;
         self.evidence.validate()?;
-        if let Some(pinned) = &self.pinned {
-            pinned.validate()?;
-        }
-        if let Some(binding) = &self.selector_binding {
-            binding.validate()?;
-        }
-        let has_live_binding = self.selector_binding.is_some()
-            || (self.pinned.is_some() && self.selector.is_single_row_id());
-        if !has_live_binding {
+        if !self.expires_on_source_change {
             return Err(Error::refusal(
                 "invalid_disposition",
                 format!(
-                    "disposition entry `{}` must carry `selector_binding` (or `pinned` on a single-row `row_ids` selector)",
+                    "disposition entry `{}` must set `expires_on_source_change = true`",
                     self.id
                 ),
             ));
         }
+        if let Some(pinned) = &self.pinned {
+            pinned.validate()?;
+        }
+        let Some(binding) = &self.selector_binding else {
+            return Err(Error::refusal(
+                "invalid_disposition",
+                format!(
+                    "disposition entry `{}` must carry a cryptographic `selector_binding`",
+                    self.id
+                ),
+            ));
+        };
+        binding.validate()?;
         Ok(())
     }
 }
@@ -1858,9 +1862,7 @@ pub fn apply_dispositions(
             continue;
         }
 
-        if entry.expires_on_source_change
-            && let Some(pinned) = &entry.pinned
-        {
+        if let Some(pinned) = &entry.pinned {
             let mut pin_drifted = false;
             for row in &matched_rows {
                 if !pinned.matches_row(row)? {
@@ -2168,6 +2170,33 @@ pub fn verify_ratchet_transition(
     candidate.enforce(observed_unresolved)
 }
 
+/// Reads persisted prior and candidate ratchet JSON files via symlink-refusing bounded custody I/O
+/// and enforces [`verify_ratchet_transition`] against live `observed_unresolved` IDs.
+///
+/// # Errors
+/// Refuses symlink/path violations, oversize files, duplicate JSON keys, baseline expansion,
+/// new unresolved regressions, or stale resolved entries.
+pub fn enforce_ratchet_files(
+    trusted_prior_path: &std::path::Path,
+    candidate_path: &std::path::Path,
+    observed_unresolved: &BTreeSet<String>,
+    max_bytes: usize,
+) -> Result<RatchetOutcome> {
+    let prior_bytes = crate::storage::custody_fs::read_regular_file_nofollow_bounded(
+        trusted_prior_path,
+        max_bytes,
+    )?;
+    let candidate_bytes =
+        crate::storage::custody_fs::read_regular_file_nofollow_bounded(candidate_path, max_bytes)?;
+    let prior_str = std::str::from_utf8(&prior_bytes)
+        .map_err(|err| Error::refusal("invalid_json", format!("prior ratchet UTF-8: {err}")))?;
+    let candidate_str = std::str::from_utf8(&candidate_bytes)
+        .map_err(|err| Error::refusal("invalid_json", format!("candidate ratchet UTF-8: {err}")))?;
+    let trusted_prior = UnresolvedRatchet::from_json_str(prior_str)?;
+    let candidate = UnresolvedRatchet::from_json_str(candidate_str)?;
+    verify_ratchet_transition(&trusted_prior, &candidate, observed_unresolved)
+}
+
 /// Epistemic provenance of one acceptance premise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2203,6 +2232,9 @@ pub struct AcceptancePremise {
     pub evidence_mode: EvidenceMode,
     /// Whether this check passed on its own terms.
     pub passed: bool,
+    /// Required non-zero completed case count for passing `Computed` premises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_cases: Option<usize>,
     /// Concise summary of what was checked.
     pub summary: String,
     /// Provenance pin matching `evidence_mode`.
@@ -2210,11 +2242,12 @@ pub struct AcceptancePremise {
 }
 
 impl AcceptancePremise {
-    /// Validates mode-specific pin requirements.
+    /// Validates mode-specific pin and non-zero case requirements.
     ///
     /// # Errors
-    /// Refuses blank IDs/summaries, computed premises without 64-hex `artifact_sha256`,
-    /// or attested premises without `source` and pinned `source_commit`.
+    /// Refuses blank IDs/summaries, computed premises without 64-hex `artifact_sha256` or
+    /// `completed_cases`, passing computed premises with zero completed cases, or attested
+    /// premises without `source` and pinned `source_commit`.
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() || self.summary.trim().is_empty() {
             return Err(Error::refusal(
@@ -2235,6 +2268,24 @@ impl AcceptancePremise {
                         "invalid_acceptance_receipt",
                         format!(
                             "computed premise `{}` has invalid 64-hex `artifact_sha256`",
+                            self.id
+                        ),
+                    ));
+                }
+                let Some(cases) = self.completed_cases else {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "computed premise `{}` requires explicit `completed_cases`",
+                            self.id
+                        ),
+                    ));
+                };
+                if self.passed && cases == 0 {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "computed premise `{}` cannot pass with zero completed cases",
                             self.id
                         ),
                     ));
@@ -2278,26 +2329,119 @@ impl AcceptancePremise {
     }
 }
 
-/// Trusted locally executed check backed by concrete artifact bytes hashed during evaluation.
+/// Trusted locally executed check bound to an exact target digest, retained artifact bytes,
+/// and measured execution counts.
+///
+/// Pass status is never caller-supplied as an unchecked boolean: [`Self::passed`] is derived
+/// strictly from `completed_cases > 0 && failed_cases == 0 && error_cases == 0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrustedComputedCheck {
-    /// Unique premise identifier.
-    pub id: String,
-    /// Concise summary of what was verified.
-    pub summary: String,
-    /// Exact artifact bytes hashed by [`AcceptanceReceipt::evaluate_trusted`].
-    pub artifact_bytes: Vec<u8>,
-    /// Outcome produced by the trusted local verifier.
-    pub passed: bool,
+pub struct VerifiedExecutionCheck {
+    id: String,
+    summary: String,
+    target_digest: String,
+    artifact_sha256: String,
+    completed_cases: usize,
+    failed_cases: usize,
+    error_cases: usize,
+}
+
+impl VerifiedExecutionCheck {
+    /// Records one locally executed verification check bound to `target_digest` and hashes its
+    /// retained `artifact_bytes` directly.
+    ///
+    /// # Errors
+    /// Refuses blank IDs/summaries, malformed 64-hex `target_digest`, or empty `artifact_bytes`.
+    pub fn record(
+        id: impl Into<String>,
+        summary: impl Into<String>,
+        target_digest: impl Into<String>,
+        artifact_bytes: &[u8],
+        completed_cases: usize,
+        failed_cases: usize,
+        error_cases: usize,
+    ) -> Result<Self> {
+        let id = id.into();
+        let summary = summary.into();
+        let target_digest = target_digest.into();
+        if id.trim().is_empty() || summary.trim().is_empty() {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                "verified execution check `id` and `summary` must not be empty",
+            ));
+        }
+        if !valid_artifact_sha256(&target_digest) {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                "verified execution check `target_digest` must be a 64-char lowercase hex SHA-256",
+            ));
+        }
+        if artifact_bytes.is_empty() {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                format!(
+                    "verified execution check `{id}` must supply non-empty retained artifact bytes"
+                ),
+            ));
+        }
+        Ok(Self {
+            id,
+            summary,
+            target_digest,
+            artifact_sha256: sha256_hex(artifact_bytes),
+            completed_cases,
+            failed_cases,
+            error_cases,
+        })
+    }
+
+    /// Returns the check identifier.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the check summary.
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    /// Returns the 64-hex target digest this check was executed against.
+    pub fn target_digest(&self) -> &str {
+        &self.target_digest
+    }
+
+    /// Returns the 64-hex SHA-256 of the retained artifact bytes hashed during recording.
+    pub fn artifact_sha256(&self) -> &str {
+        &self.artifact_sha256
+    }
+
+    /// Returns the count of completed cases/comparisons executed by this check.
+    pub fn completed_cases(&self) -> usize {
+        self.completed_cases
+    }
+
+    /// Returns the count of failed cases observed by this check.
+    pub fn failed_cases(&self) -> usize {
+        self.failed_cases
+    }
+
+    /// Returns the count of execution errors observed by this check.
+    pub fn error_cases(&self) -> usize {
+        self.error_cases
+    }
+
+    /// Returns `true` strictly when at least one case completed with zero failures and zero errors.
+    pub fn passed(&self) -> bool {
+        self.completed_cases > 0 && self.failed_cases == 0 && self.error_cases == 0
+    }
 }
 
 /// Certification state for an acceptance receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CertificationState {
-    /// Every premise was computed, verified against retained bytes, passed, and zero blockers remain.
+    /// Every required premise was computed against non-zero cases, passed, and zero blockers remain.
     Certified,
-    /// All premises were computed, but at least one premise failed or a blocker remains.
+    /// All premises were computed, but at least one premise failed, ran zero cases, or a blocker remains.
     Uncertified,
     /// Certification is unavailable because no premises exist or at least one premise is attested.
     Unavailable,
@@ -2428,23 +2572,23 @@ pub struct AcceptanceReceipt {
 }
 
 impl AcceptanceReceipt {
-    /// Evaluates trusted local checks, optional attested premises, and live disposition/ratchet
-    /// outcomes into a target-bound acceptance receipt.
+    /// Evaluates trusted local execution checks, optional attested premises, and live
+    /// disposition/ratchet outcomes into a target-bound acceptance receipt.
     ///
-    /// Computes SHA-256 digests directly from each [`TrustedComputedCheck::artifact_bytes`] and
-    /// derives `open_blockers` directly from `dispositions` and `ratchet`, preventing callers from
-    /// self-reporting synthetic digests or clearing blockers.
+    /// Derives every `Computed` premise's `passed`, `completed_cases`, and `artifact_sha256`
+    /// directly from [`VerifiedExecutionCheck`] (bound to `target_digest`) and derives
+    /// `open_blockers` directly from `dispositions` and `ratchet`.
     ///
     /// Attested premises NEVER certify: any attested premise (or zero premises) yields
     /// [`CertificationState::Unavailable`] with `value = false`.
     ///
     /// # Errors
-    /// Refuses blank targets, malformed `target_digest`, duplicate premise IDs, invalid attested
-    /// pins, or non-attested entries passed in `attested_premises`.
+    /// Refuses blank targets, malformed `target_digest`, cross-target checks, duplicate premise
+    /// IDs, invalid attested pins, or non-attested entries passed in `attested_premises`.
     pub fn evaluate_trusted(
         target: impl Into<String>,
         target_digest: impl Into<String>,
-        computed_checks: &[TrustedComputedCheck],
+        required_checks: &[VerifiedExecutionCheck],
         attested_premises: Vec<AcceptancePremise>,
         dispositions: &AppliedDispositions,
         ratchet: Option<&RatchetOutcome>,
@@ -2464,24 +2608,26 @@ impl AcceptanceReceipt {
             ));
         }
 
-        let mut premises = Vec::with_capacity(computed_checks.len() + attested_premises.len());
-        for check in computed_checks {
-            if check.artifact_bytes.is_empty() {
+        let mut premises = Vec::with_capacity(required_checks.len() + attested_premises.len());
+        for check in required_checks {
+            if check.target_digest() != target_digest {
                 return Err(Error::refusal(
                     "invalid_acceptance_receipt",
                     format!(
-                        "computed check `{}` must supply non-empty retained artifact bytes",
-                        check.id
+                        "verified execution check `{}` target_digest `{}` mismatches receipt target `{target_digest}`",
+                        check.id(),
+                        check.target_digest()
                     ),
                 ));
             }
             premises.push(AcceptancePremise {
-                id: check.id.clone(),
+                id: check.id().to_string(),
                 evidence_mode: EvidenceMode::Computed,
-                passed: check.passed,
-                summary: check.summary.clone(),
+                passed: check.passed(),
+                completed_cases: Some(check.completed_cases()),
+                summary: check.summary().to_string(),
                 pin: ReceiptEvidencePin {
-                    artifact_sha256: Some(sha256_hex(&check.artifact_bytes)),
+                    artifact_sha256: Some(check.artifact_sha256().to_string()),
                     source: None,
                     source_commit: None,
                 },
@@ -2519,8 +2665,8 @@ impl AcceptanceReceipt {
     /// Parses a serialized acceptance receipt and checks wire-level structural consistency.
     ///
     /// Wire-only parsing checks internal consistency only; it does NOT independently verify
-    /// that computed artifacts exist or that blockers match live comparison outputs. Call
-    /// [`AcceptanceReceipt::verify_against_trusted`] before trusting any certification claim.
+    /// that required checks ran and passed against the target or that blockers match live outputs.
+    /// Call [`AcceptanceReceipt::verify_against_trusted`] before trusting any certification claim.
     ///
     /// # Errors
     /// Refuses duplicate keys, unknown fields, tampered counts, or inconsistent certification verdicts.
@@ -2530,14 +2676,15 @@ impl AcceptanceReceipt {
         Ok(receipt)
     }
 
-    /// Checks wire-level internal consistency of counts, pins, state, boolean value, and verdict reason.
+    /// Checks wire-level internal consistency of counts, pins, non-zero passing cases, state,
+    /// boolean value, and canonical verdict reason.
     ///
     /// This check alone cannot establish external truth of self-reported `Computed` premises;
     /// callers accepting certification MUST call [`AcceptanceReceipt::verify_against_trusted`].
     ///
     /// # Errors
-    /// Refuses schema drift, invalid target/premise pins, mismatched counts, or any inconsistency
-    /// in `certified.state`, `certified.value`, or `certified.reason`.
+    /// Refuses schema drift, invalid target/premise pins, zero-case passing claims, mismatched
+    /// counts, or any inconsistency in `certified.state`, `certified.value`, or `certified.reason`.
     pub fn verify_structural_consistency(&self) -> Result<()> {
         if self.schema_version != ACCEPTANCE_RECEIPT_SCHEMA {
             return Err(Error::refusal(
@@ -2586,19 +2733,24 @@ impl AcceptanceReceipt {
         Ok(())
     }
 
-    /// Independently verifies this receipt against trusted target digest, retained computed artifact
-    /// bytes, and live disposition/ratchet outcomes.
+    /// Independently verifies this receipt against the exact target digest, complete required
+    /// [`VerifiedExecutionCheck`] set, and live disposition/ratchet outcomes.
     ///
-    /// Refuses any coordinated wire tampering that fabricates `Computed` premises, substitutes
-    /// synthetic digests, alters `target_digest`, or omits open blockers.
+    /// Enforces:
+    /// - exact `target_digest` match on receipt and every required check;
+    /// - complete set equality between `Computed` premises and `required_checks` (no missing
+    ///   required premise and no fabricated extra computed premise);
+    /// - exact match on `artifact_sha256`, `completed_cases`, AND derived `passed` outcome for
+    ///   every `Computed` premise (wire `passed` flags are never trusted);
+    /// - exact match on `open_blockers` and full canonical `CertifiedVerdict`.
     ///
     /// # Errors
-    /// Returns `"invalid_acceptance_receipt"` on any structural, target, artifact-digest, blocker,
-    /// or verdict mismatch.
+    /// Returns `"invalid_acceptance_receipt"` on any structural, target, completeness, digest,
+    /// outcome, blocker, or verdict mismatch.
     pub fn verify_against_trusted(
         &self,
         expected_target_digest: &str,
-        expected_computed_artifacts: &BTreeMap<String, Vec<u8>>,
+        required_checks: &[VerifiedExecutionCheck],
         dispositions: &AppliedDispositions,
         ratchet: Option<&RatchetOutcome>,
     ) -> Result<()> {
@@ -2614,40 +2766,89 @@ impl AcceptanceReceipt {
                 ),
             ));
         }
-        for premise in &self.premises {
-            if premise.evidence_mode == EvidenceMode::Computed {
-                let bytes = expected_computed_artifacts
-                    .get(&premise.id)
-                    .ok_or_else(|| {
-                        Error::refusal(
-                            "invalid_acceptance_receipt",
-                            format!(
-                                "computed premise `{}` has no verified retained artifact bytes",
-                                premise.id
-                            ),
-                        )
-                    })?;
-                if bytes.is_empty() {
-                    return Err(Error::refusal(
-                        "invalid_acceptance_receipt",
-                        format!(
-                            "computed premise `{}` artifact bytes must not be empty",
-                            premise.id
-                        ),
-                    ));
-                }
-                let actual_sha = sha256_hex(bytes);
-                if premise.pin.artifact_sha256.as_deref() != Some(actual_sha.as_str()) {
-                    return Err(Error::refusal(
-                        "invalid_acceptance_receipt",
-                        format!(
-                            "computed premise `{}` artifact_sha256 mismatches independently hashed bytes",
-                            premise.id
-                        ),
-                    ));
-                }
+
+        let mut expected_by_id: BTreeMap<&str, &VerifiedExecutionCheck> = BTreeMap::new();
+        for check in required_checks {
+            if check.target_digest() != expected_target_digest {
+                return Err(Error::refusal(
+                    "invalid_acceptance_receipt",
+                    format!(
+                        "required check `{}` target_digest `{}` mismatches expected target `{expected_target_digest}`",
+                        check.id(),
+                        check.target_digest()
+                    ),
+                ));
+            }
+            if expected_by_id.insert(check.id(), check).is_some() {
+                return Err(Error::refusal(
+                    "invalid_acceptance_receipt",
+                    format!("duplicate required check id `{}`", check.id()),
+                ));
             }
         }
+
+        let mut seen_computed = BTreeSet::new();
+        for premise in &self.premises {
+            if premise.evidence_mode == EvidenceMode::Computed {
+                let check = expected_by_id.get(premise.id.as_str()).ok_or_else(|| {
+                    Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "computed premise `{}` is not in the trusted required check set",
+                            premise.id
+                        ),
+                    )
+                })?;
+                if premise.pin.artifact_sha256.as_deref() != Some(check.artifact_sha256()) {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "computed premise `{}` artifact_sha256 mismatches independently verified check",
+                            premise.id
+                        ),
+                    ));
+                }
+                if premise.completed_cases != Some(check.completed_cases()) {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "computed premise `{}` completed_cases {:?} mismatches verified count {}",
+                            premise.id,
+                            premise.completed_cases,
+                            check.completed_cases()
+                        ),
+                    ));
+                }
+                if premise.passed != check.passed() {
+                    return Err(Error::refusal(
+                        "invalid_acceptance_receipt",
+                        format!(
+                            "computed premise `{}` claimed passed={} but trusted execution derived passed={}",
+                            premise.id,
+                            premise.passed,
+                            check.passed()
+                        ),
+                    ));
+                }
+                seen_computed.insert(premise.id.as_str());
+            }
+        }
+
+        let missing: Vec<&str> = expected_by_id
+            .keys()
+            .copied()
+            .filter(|id| !seen_computed.contains(id))
+            .collect();
+        if !missing.is_empty() {
+            return Err(Error::refusal(
+                "invalid_acceptance_receipt",
+                format!(
+                    "acceptance receipt omits required computed premises: {}",
+                    missing.join(", ")
+                ),
+            ));
+        }
+
         let expected_blockers = collect_trusted_blockers(dispositions, ratchet);
         if self.open_blockers != expected_blockers {
             return Err(Error::refusal(
@@ -2943,23 +3144,67 @@ mod tests {
             "invalid_disposition"
         );
 
-        // Single-row selector with pinned values expires when pinned values drift.
-        let mut single_pinned = ledger.clone();
-        single_pinned.entries[0].selector = DiscrepancySelector {
+        // Disabled source expiry MUST be refused at validation time.
+        let mut no_expiry = ledger.clone();
+        no_expiry.entries[0].expires_on_source_change = false;
+        assert_eq!(
+            no_expiry.validate(&taxonomy).unwrap_err().code(),
+            "invalid_disposition"
+        );
+
+        // Single-row selector without cryptographic `selector_binding` (pinned only) is refused.
+        let mut single_no_binding = ledger.clone();
+        single_no_binding.entries[0].selector = DiscrepancySelector {
             row_ids: BTreeSet::from(["case-1".to_string()]),
             ..Default::default()
         };
-        single_pinned.entries[0].selector_binding = None;
-        single_pinned.entries[0].evidence.row_arithmetic.clear();
-        single_pinned.entries[0].pinned = Some(PinnedValues {
+        single_no_binding.entries[0].selector_binding = None;
+        single_no_binding.entries[0].pinned = Some(PinnedValues {
             left: Some(3398.52),
             right: Some(3386.87),
             tolerance: Some(0.01),
         });
+        assert_eq!(
+            single_no_binding.validate(&taxonomy).unwrap_err().code(),
+            "invalid_disposition"
+        );
+
+        // Single-row selector with BOTH `selector_binding` AND `pinned` expires on source change
+        // AND independently on pinned value drift (even when signature population matches).
+        let mut single_bound_pinned = single_no_binding;
+        single_bound_pinned.entries[0]
+            .evidence
+            .row_arithmetic
+            .clear();
+        let mut row1_stamped = row1.clone();
+        row1_stamped.signature = Some("stable-sig".to_string());
+        let sig_pop = signature_population_sha256_of(&[&row1_stamped]).unwrap();
+        single_bound_pinned.entries[0].selector_binding =
+            Some(SelectorBinding::SignaturePopulationSha256 {
+                units: 1,
+                signature_population_sha256: sig_pop,
+            });
+        // Source + value both changed -> SourceRefChanged expires it immediately.
+        let mut drifted_stamped = sample_row("case-1", 3398.52, 3380.00);
+        drifted_stamped.signature = Some("stable-sig".to_string());
+        let both_changed = apply_dispositions(
+            &single_bound_pinned,
+            &source_v2,
+            std::slice::from_ref(&drifted_stamped),
+            &taxonomy,
+        )
+        .unwrap();
+        assert_eq!(
+            both_changed.expired_entries.get("rounding-convention"),
+            Some(&ExpiryReason::SourceRefChanged)
+        );
+        assert_eq!(both_changed.blocking_rows, 1);
+
+        // Same source, unchanged signature population, drifted scalar value -> PinnedValuesChanged!
         let pin_drifted = apply_dispositions(
-            &single_pinned,
+            &single_bound_pinned,
             &source_v1,
-            &[sample_row("case-1", 3398.52, 3380.00)],
+            &[drifted_stamped],
             &taxonomy,
         )
         .unwrap();
@@ -2971,7 +3216,7 @@ mod tests {
 
         // Conservation check refuses overlapping disposition entries on a single row.
         let mut overlapping = ledger.clone();
-        let mut second = single_pinned.entries[0].clone();
+        let mut second = single_bound_pinned.entries[0].clone();
         second.id = "second-owner".to_string();
         overlapping.entries.push(second);
         let err = apply_dispositions(&overlapping, &source_v1, &rows, &taxonomy).unwrap_err();
@@ -3103,7 +3348,8 @@ mod tests {
     }
 
     #[test]
-    fn acceptance_receipts_require_trusted_verification_and_block_coordinated_tampering() {
+    fn acceptance_receipts_derive_outcomes_from_trusted_execution_and_reject_forged_or_incomplete_claims()
+     {
         let taxonomy = DisagreementTaxonomy::default_neutral();
         let src = sha64('a');
         let target_digest = sha64('f');
@@ -3120,17 +3366,48 @@ mod tests {
         )
         .unwrap();
 
-        let schema_bytes = b"verified-arrow-schema-bytes-v1".to_vec();
-        let computed_check = TrustedComputedCheck {
-            id: "schema-conformance".to_string(),
-            summary: "Recomputed Arrow schema and SHA-256 digest".to_string(),
-            artifact_bytes: schema_bytes.clone(),
-            passed: true,
-        };
+        let schema_bytes = b"verified-arrow-schema-bytes-v1";
+        let passing_check = VerifiedExecutionCheck::record(
+            "schema-conformance",
+            "Recomputed Arrow schema and SHA-256 digest",
+            target_digest.clone(),
+            schema_bytes,
+            12,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(passing_check.passed());
+
+        let failed_check = VerifiedExecutionCheck::record(
+            "row-parity",
+            "Row parity check observed 1 failing case",
+            target_digest.clone(),
+            b"row-parity-report-v1",
+            12,
+            1,
+            0,
+        )
+        .unwrap();
+        assert!(!failed_check.passed());
+
+        let zero_case_check = VerifiedExecutionCheck::record(
+            "zero-case-suite",
+            "Suite completed zero cases",
+            target_digest.clone(),
+            b"empty-suite-report",
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(!zero_case_check.passed());
+
         let attested_ok = AcceptancePremise {
             id: "visual-review-note".to_string(),
             evidence_mode: EvidenceMode::Attested,
             passed: true,
+            completed_cases: None,
             summary: "Manual visual inspection report signed off".to_string(),
             pin: ReceiptEvidencePin {
                 artifact_sha256: None,
@@ -3139,11 +3416,11 @@ mod tests {
             },
         };
 
-        // 1. Computed-only passing receipt backed by real hashed bytes certifies cleanly.
+        // 1. Computed-only passing receipt backed by real non-zero execution certifies cleanly.
         let certified = AcceptanceReceipt::evaluate_trusted(
             "release/v1",
             target_digest.clone(),
-            std::slice::from_ref(&computed_check),
+            std::slice::from_ref(&passing_check),
             Vec::new(),
             &empty_applied,
             None,
@@ -3151,12 +3428,16 @@ mod tests {
         .unwrap();
         assert_eq!(certified.certified.state, CertificationState::Certified);
         assert!(certified.certified.value);
-        let trusted_artifacts = BTreeMap::from([("schema-conformance".to_string(), schema_bytes)]);
         certified
-            .verify_against_trusted(&target_digest, &trusted_artifacts, &empty_applied, None)
+            .verify_against_trusted(
+                &target_digest,
+                std::slice::from_ref(&passing_check),
+                &empty_applied,
+                None,
+            )
             .unwrap();
 
-        // 2. Tampering the verdict reason alone fails structural consistency.
+        // 2. Tampering verdict reason alone fails structural consistency.
         let mut bad_reason = certified.clone();
         bad_reason.certified.reason = "manually forged reason".to_string();
         assert_eq!(
@@ -3167,11 +3448,11 @@ mod tests {
             "invalid_acceptance_receipt"
         );
 
-        // 3. Any attested premise forces Unavailable / false even when all pass and zero blockers exist.
+        // 3. Attested premise forces Unavailable / false even when all pass and zero blockers exist.
         let mixed = AcceptanceReceipt::evaluate_trusted(
             "release/v1",
             target_digest.clone(),
-            std::slice::from_ref(&computed_check),
+            std::slice::from_ref(&passing_check),
             vec![attested_ok],
             &empty_applied,
             None,
@@ -3180,13 +3461,132 @@ mod tests {
         assert_eq!(mixed.certified.state, CertificationState::Unavailable);
         assert!(!mixed.certified.value);
         mixed
-            .verify_against_trusted(&target_digest, &trusted_artifacts, &empty_applied, None)
+            .verify_against_trusted(
+                &target_digest,
+                std::slice::from_ref(&passing_check),
+                &empty_applied,
+                None,
+            )
             .unwrap();
 
-        // 4. Coordinated wire tampering: attacker flips attested -> computed, injects synthetic
-        //    64-hex digest, clears open blockers, and rewrites verdict + reason to be internally
-        //    consistent on the wire. `verify_structural_consistency` accepts the wire syntax,
-        //    while `verify_against_trusted` MUST refuse it!
+        // 4. Negative control A: receipt keeps the TRUE artifact digest of a failed check but
+        //    flips `passed` to `true` and rewrites verdict to `Certified`. Structural check sees a
+        //    valid wire shape, while `verify_against_trusted` MUST refuse it!
+        let mut forged_failed_pass = AcceptanceReceipt::evaluate_trusted(
+            "release/v1",
+            target_digest.clone(),
+            std::slice::from_ref(&failed_check),
+            Vec::new(),
+            &empty_applied,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            forged_failed_pass.certified.state,
+            CertificationState::Uncertified
+        );
+        forged_failed_pass.premises[0].passed = true;
+        forged_failed_pass.certified = CertifiedVerdict {
+            state: CertificationState::Certified,
+            value: true,
+            reason: "all 1 computed premises passed with zero open blockers".to_string(),
+        };
+        forged_failed_pass.verify_structural_consistency().unwrap();
+        assert_eq!(
+            forged_failed_pass
+                .verify_against_trusted(
+                    &target_digest,
+                    std::slice::from_ref(&failed_check),
+                    &empty_applied,
+                    None,
+                )
+                .unwrap_err()
+                .code(),
+            "invalid_acceptance_receipt"
+        );
+
+        // 5. Negative control B: receipt omits a required failed check while keeping a passing one.
+        assert_eq!(
+            certified
+                .verify_against_trusted(
+                    &target_digest,
+                    &[passing_check.clone(), failed_check.clone()],
+                    &empty_applied,
+                    None,
+                )
+                .unwrap_err()
+                .code(),
+            "invalid_acceptance_receipt"
+        );
+
+        // 6. Negative control C: zero completed cases MUST NOT certify, and forging `passed: true`
+        //    with `completed_cases: 0` fails BOTH structural and trusted verification!
+        let zero_receipt = AcceptanceReceipt::evaluate_trusted(
+            "release/v1",
+            target_digest.clone(),
+            std::slice::from_ref(&zero_case_check),
+            Vec::new(),
+            &empty_applied,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            zero_receipt.certified.state,
+            CertificationState::Uncertified
+        );
+        assert!(!zero_receipt.certified.value);
+        let mut forged_zero = zero_receipt;
+        forged_zero.premises[0].passed = true;
+        forged_zero.certified = CertifiedVerdict {
+            state: CertificationState::Certified,
+            value: true,
+            reason: "all 1 computed premises passed with zero open blockers".to_string(),
+        };
+        assert_eq!(
+            forged_zero
+                .verify_structural_consistency()
+                .unwrap_err()
+                .code(),
+            "invalid_acceptance_receipt"
+        );
+        assert_eq!(
+            forged_zero
+                .verify_against_trusted(
+                    &target_digest,
+                    std::slice::from_ref(&zero_case_check),
+                    &empty_applied,
+                    None,
+                )
+                .unwrap_err()
+                .code(),
+            "invalid_acceptance_receipt"
+        );
+
+        // 7. Negative control D: cross-target check reuse and omitted blockers are refused.
+        let other_target = sha64('9');
+        let other_target_check = VerifiedExecutionCheck::record(
+            "schema-conformance",
+            "Check ran on a different target",
+            other_target,
+            schema_bytes,
+            12,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            AcceptanceReceipt::evaluate_trusted(
+                "release/v1",
+                target_digest.clone(),
+                std::slice::from_ref(&other_target_check),
+                Vec::new(),
+                &empty_applied,
+                None,
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_acceptance_receipt"
+        );
         let blocking_applied = apply_dispositions(
             &DispositionLedger {
                 schema_version: DISPOSITION_LEDGER_SCHEMA.to_string(),
@@ -3199,40 +3599,14 @@ mod tests {
             &taxonomy,
         )
         .unwrap();
-        let forged_wire = serde_json::json!({
-            "schema_version": ACCEPTANCE_RECEIPT_SCHEMA,
-            "target": "release/v1",
-            "target_digest": target_digest,
-            "premises": [{
-                "id": "fabricated-check",
-                "evidence_mode": "computed",
-                "passed": true,
-                "summary": "Self-reported pass with synthetic digest",
-                "pin": {"artifact_sha256": sha64('1')}
-            }],
-            "open_blockers": [],
-            "computed_count": 1,
-            "attested_count": 0,
-            "certified": {
-                "state": "certified",
-                "value": true,
-                "reason": "all 1 computed premises passed with zero open blockers"
-            }
-        })
-        .to_string();
-        let parsed_forged = AcceptanceReceipt::from_json_str(&forged_wire).unwrap();
-        assert!(parsed_forged.certified.value);
-        assert_eq!(
-            parsed_forged
-                .verify_against_trusted(&target_digest, &trusted_artifacts, &blocking_applied, None)
-                .unwrap_err()
-                .code(),
-            "invalid_acceptance_receipt"
-        );
-        // Even with matching artifact map for schema-conformance, omitting blockers fails trusted check!
         assert_eq!(
             certified
-                .verify_against_trusted(&target_digest, &trusted_artifacts, &blocking_applied, None)
+                .verify_against_trusted(
+                    &target_digest,
+                    std::slice::from_ref(&passing_check),
+                    &blocking_applied,
+                    None,
+                )
                 .unwrap_err()
                 .code(),
             "invalid_acceptance_receipt"
