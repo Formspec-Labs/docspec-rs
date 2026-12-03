@@ -34,3 +34,7 @@ All local M1 probe contracts and uncapped R2 file-size layout changes (b368968 /
 
 Reconciliation: Status reconciled from in_progress to open. All local M1 probe implementation, build profile contracts, and layout changes are complete on main (90c1fa0, 612e201, b368968, 0167510, eb40c54). Execution on live Basin/R2 remains owner-gated.
 
+**2026-12-03T13:42:00Z**
+
+Audit check: verified release `basin_maintenance_probe --plan` offline (`network_used: false`, `status: "owner-gated"`) and all 11 `basin_maintenance_probe` unit tests pass in `./scripts/check`. No live Basin mutations executed; keeping open strictly for owner-gated live Basin/R2 M1 execution.
+

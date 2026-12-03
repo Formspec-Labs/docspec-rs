@@ -16,3 +16,9 @@ The DataFusion 56 upgrade (dr-d4n2, 2ea8f2de) pins datafusion-functions-json to 
 
 Cargo.toml pins the first released datafusion-functions-json that builds on DataFusion 56 (exact version, no git source); Cargo.lock has one copy; scripts/check passes on the pinned toolchain; the comment above the dependency is removed.
 
+## Notes
+
+**2026-12-03T13:42:00Z**
+
+Re-checked crates.io and upstream `datafusion-contrib/datafusion-functions-json#152`: crates.io `max_version` is still `0.55.6` and PR `#152` remains `OPEN` (no `0.56+` release published yet). Keeping git pin `a8b8371e` intact and ticket open.
+
