@@ -208,6 +208,11 @@ struct AdmittedPlan {
     /// Whether to ask for parallel input: only over lake inputs.
     parallel_input: bool,
 }
+
+/// Returns `true` when `plan` is a native admission wrapper preserving input cardinality.
+pub(crate) fn is_admitted_plan(plan: &dyn ExecutionPlan) -> bool {
+    plan.is::<AdmittedPlan>()
+}
 /// Admits a plan the pin read unwrapped; it declines input partitioning.
 pub(super) fn admit_metadata_plan(
     input: Arc<dyn ExecutionPlan>,

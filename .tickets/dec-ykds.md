@@ -1,6 +1,6 @@
 ---
 id: dec-ykds
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-10-28T12:13:56Z
@@ -33,5 +33,12 @@ Linux CT `production-offline` qualification on `Formspec-Labs/docspec-rs#3` (run
 - In CT pipelines, wide retained steps (`capture_source_names`, `new_input`, `old_values`) join against narrow derived/uncounted key sets (`keys_and_flags`, `small_receipt_key_set`, `occurrence_keys`) whose DataFusion output statistics remain `Absent` (`AggregateExec`, `WindowAggExec`, uncounted `StreamingTableExec`).
 - Exposing `Inexact` stats on `RetainedScan` alone caused DataFusion 56's `JoinSelection` to flip 8 CT qualification joins onto the wide retained build side (`test_capture_comparison_memory.py` OOMing `secondary_duplicates` at `8192` rows in a `102 MB` pool, `test_captures_windows.py`, `test_phase1_model_join_audit.py`, and `test_capture_comparison_hashkeys.py` flipping `RightSemi`/`RightAnti` to `LeftSemi`/`LeftAnti`).
 - Reverted `bc352ac` out of PR #3 so `def-h6g9` and `def-9ise` ship cleanly. Kept `dec-ykds` open: safe statistics publishing requires guarding `JoinSelection` against flipping a wide retained step onto the build side whenever the join partner's statistics are `Absent` (or exposing matching statistics on both sides).
+
+**2026-12-03T13:42:00Z**
+
+Resolved with guarded retained-step statistics publishing and fail-closed `JoinSelection` protection:
+- `RetainedScan::partition_statistics` (`src/job/materialized.rs`) publishes overflow-safe, projection- and `fetch`-aware `Precision::Inexact` row and byte statistics reused from materialization without rescanning or regressing `wide_view_batches_fit`.
+- Replaced DataFusion's default `JoinSelection` with `budget::join_selection::Planner` (`src/budget/join_selection.rs`), which delegates unchanged on non-retained subtrees and guards joins involving a retained step with a fail-closed positive allowlist (`is_cardinality_faithful`) so `Absent` partners, `FilterExec` 0.2x selectivity heuristics, grouped `AggregateExec` (`GROUP BY`/`DISTINCT`), and nested joins cannot flip a retained partner onto the build side or promote it to `CollectLeft`.
+- Verification: `cargo fmt`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, full `./scripts/check` (`569` lib + `487` integration + `12` restore + `5` sql_process_memory + `2` worker_initialization + `11` basin_maintenance_probe tests, `0` failed), local CT qualification across all 5 previously-failing test suites (`40/40` passed), independent semi-formal blind review `APPROVE`, and PR CI on `Formspec-Labs/docspec-rs`.
 
 

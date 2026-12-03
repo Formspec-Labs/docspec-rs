@@ -38,3 +38,7 @@ All Rust CLI/library code and local full-corpus F0 verification of the 7-table c
 
 Reconciliation: Status reconciled from in_progress to open. All local C7 CLI and library runner implementations and local full-corpus F0 verification are complete on main (b368968 / 0167510 / eb40c54). Work is held/owner-gated on live Basin M1/M2 execution rather than actively in progress.
 
+**2026-12-03T13:42:00Z**
+
+Audit check: all offline C7 declarative SQL job CLI/library contracts pass in `./scripts/check`. No live Basin mutations executed; keeping open strictly for owner-gated live Basin M1/M2 execution.
+

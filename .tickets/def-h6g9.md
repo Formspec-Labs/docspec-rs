@@ -38,4 +38,8 @@ Merged `Formspec-Labs/docspec-rs#3` (`12151101042be355dcedae7ea80d727429c80ff0`,
 - Added `AdmittedMetadataCache::put_with_permit` (eliminating 2× `steady_bytes` cache-insert dip), async Hive-aware `admit_parquet_directory_footers` and `page_index_bounds` (`src/storage/flat.rs`), `ParquetError::External` refusal formatting parity (`src/error.rs`), and isolated RSS regression `wide_parquet_union_all_and_directory_respect_process_memory`.
 - All `docspec-rs` engine fixes are now merged and CT-qualified; keeping ticket `open` strictly for the owner-deferred historical 24 GiB E2 replay check.
 
+**2026-12-03T13:42:00Z**
+
+Audit check: `codex-coord/shared/raw-prior-repro-fdb9242c` does not exist on this local machine, and `wide_parquet_union_all_and_directory_respect_process_memory` continues to pass in `./scripts/check`. Keeping open strictly for the owner-deferred historical 24 GiB E2 replay check.
+
 

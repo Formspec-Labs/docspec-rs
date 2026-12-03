@@ -55,3 +55,7 @@ Merged `Formspec-Labs/docspec-rs#3` (`12151101042be355dcedae7ea80d727429c80ff0`,
 - Documented deterministic cross-budget Parquet byte/hash invariance in `docs/sql-jobs.md` and proved `whole` / `ranged` / `lookup` SHA-256 identity across memory-resident vs tiny-batch spilled budgets in `tests/field_id_handoffs.rs`.
 - All `docspec-rs` native capabilities are complete and merged; keeping ticket `open` solely for the external CT 50-body phased qualification.
 
+**2026-12-03T13:42:00Z**
+
+Audit check: checked local `congressional-tech` checkout (`main`) — `model/fixtures/model-phases` and `packages/viewer_publication/tests/test_phase1_model_phases.py` only existed on archived CT branch `refs/archive/20261030/impl/engine-phase-status-20261029` (`65ec113c`) and were never merged onto CT `main`. Native `tests/field_id_handoffs.rs` continues to pass in `./scripts/check`; keeping open solely for external CT 50-body phased qualification.
+

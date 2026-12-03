@@ -25,6 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 mod array_admission;
 mod distinct;
 pub(crate) use array_admission::{array as admit_array, clean_null_views, dirty_view_bytes};
+mod join_selection;
 mod metadata_cache;
 mod parquet_scan;
 mod portable_aggregates;
@@ -362,6 +363,12 @@ impl Budget {
             Arc<dyn datafusion::physical_optimizer::PhysicalOptimizerRule + Send + Sync>,
         > = Vec::new();
         for rule in PhysicalOptimizer::new().rules {
+            // Guard join selection so retained-step estimates never flip wide
+            // retained inputs onto the build side against Absent or filtered partners.
+            if rule.name() == "join_selection" {
+                rules.push(Arc::new(join_selection::Planner::new()));
+                continue;
+            }
             // Keep admitted evaluation outside scan projection pushdown, after
             // native join/sort planning. Logical reader-column pruning remains.
             if rule.name() == "ProjectionPushdown" {
@@ -624,7 +631,10 @@ mod tests {
             .map(|rule| rule.name())
             .collect();
         let position = |name| names.iter().position(|rule| *rule == name);
+        let join_sel = position(join_selection::NAME).expect("guarded join selection");
+        assert!(position("join_selection").is_none(), "{names:?}");
         let pushdown = position("ProjectionPushdown").expect("native projection pushdown");
+        assert!(join_sel < pushdown, "{names:?}");
         assert_eq!(
             names[pushdown - 1],
             "retain_function_output_admission",
