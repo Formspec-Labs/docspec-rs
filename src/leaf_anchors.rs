@@ -345,13 +345,11 @@ impl LeafAnchor {
             ));
         }
         validate_label_at_head(&self.anchor_path, &segments, &self.anchor_text)?;
-        if self.extractor_version.trim().is_empty()
-            || self.extractor_version != self.extractor_version.trim()
-        {
+        if self.extractor_version.chars().all(is_wire_whitespace) {
             return Err(Error::refusal(
                 "invalid_leaf_anchor",
                 format!(
-                    "anchor `{}` requires a clean non-empty extractor_version",
+                    "anchor `{}` requires a non-empty extractor_version",
                     self.anchor_path
                 ),
             ));
@@ -379,19 +377,17 @@ pub fn canonical_anchor_path(parent_id: &str, sub_path: &str) -> String {
     format!("{parent_id}/{sub_path}")
 }
 
+/// Matches Python `str.isspace()` / `re` `\s` across all Unicode scalar values
+/// (Unicode `White_Space` plus ASCII information separators U+001C..=U+001F).
+fn is_wire_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\u{001c}'..='\u{001f}')
+}
+
 fn validate_parent_id(parent_id: &str) -> Result<()> {
-    if parent_id.is_empty()
-        || parent_id.trim() != parent_id
-        || parent_id.ends_with('/')
-        || parent_id
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if parent_id.is_empty() || parent_id.ends_with('/') {
         return Err(Error::refusal(
             "invalid_leaf_anchor",
-            format!(
-                "invalid parent_id `{parent_id}`: must be non-empty, not end with `/`, and contain no whitespace or control chars"
-            ),
+            format!("invalid parent_id `{parent_id}`: must be non-empty and must not end with `/`"),
         ));
     }
     Ok(())
@@ -401,7 +397,7 @@ fn valid_label_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment
             .chars()
-            .all(|ch| !ch.is_whitespace() && !ch.is_control() && !matches!(ch, '(' | ')' | '/'))
+            .all(|ch| !is_wire_whitespace(ch) && !matches!(ch, '(' | ')' | '/'))
 }
 
 /// Parses a canonical wire `sub_path` matching `(?:\([^()\s/]+\))+` into bare label segments.
@@ -643,46 +639,43 @@ pub fn verify_leaf_anchor_collection(
     anchors: &[LeafAnchor],
     parent_bodies: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let _ = verify_collection_returning_shas(anchors, parent_bodies)?;
+    let _ = verify_collection_borrowed(anchors, parent_bodies)?;
     Ok(())
 }
 
-fn verify_collection_returning_shas(
+fn verify_collection_borrowed<'a>(
     anchors: &[LeafAnchor],
-    parent_bodies: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, (String, String)>> {
+    parent_bodies: &'a BTreeMap<String, String>,
+) -> Result<BTreeMap<&'a str, String>> {
     check_collection_uniqueness(anchors)?;
-    let mut cached_parents: BTreeMap<&str, (CharOffsetIndex<'_>, String)> = BTreeMap::new();
+    let mut cached_parents: BTreeMap<&'a str, (CharOffsetIndex<'a>, String)> = BTreeMap::new();
     for anchor in anchors {
         let entry = match cached_parents.get(anchor.parent_id.as_str()) {
             Some(cached) => cached,
             None => {
-                let body = parent_bodies.get(&anchor.parent_id).ok_or_else(|| {
-                    Error::refusal(
-                        "missing_leaf_anchor",
-                        format!(
-                            "parent body `{}` not supplied while verifying anchor `{}`",
-                            anchor.parent_id, anchor.anchor_path
-                        ),
-                    )
-                })?;
+                let (key, body) =
+                    parent_bodies
+                        .get_key_value(&anchor.parent_id)
+                        .ok_or_else(|| {
+                            Error::refusal(
+                                "missing_leaf_anchor",
+                                format!(
+                                    "parent body `{}` not supplied while verifying anchor `{}`",
+                                    anchor.parent_id, anchor.anchor_path
+                                ),
+                            )
+                        })?;
                 let computed = (CharOffsetIndex::new(body), parent_body_sha256(body));
-                cached_parents.insert(anchor.parent_id.as_str(), computed);
-                cached_parents
-                    .get(anchor.parent_id.as_str())
-                    .expect("just inserted")
+                cached_parents.insert(key.as_str(), computed);
+                cached_parents.get(key.as_str()).expect("just inserted")
             }
         };
         verify_anchor_with_index(anchor, &entry.0, &entry.1)?;
     }
-    let mut verified_bodies = BTreeMap::new();
-    for (parent_id, (_, sha)) in cached_parents {
-        let body = parent_bodies
-            .get(parent_id)
-            .expect("verified parent exists in map");
-        verified_bodies.insert(parent_id.to_string(), (sha, body.clone()));
-    }
-    Ok(verified_bodies)
+    Ok(cached_parents
+        .into_iter()
+        .map(|(parent_id, (_, sha))| (parent_id, sha))
+        .collect())
 }
 
 /// Resolution status returned by [`LeafAnchorResolver`].
@@ -787,7 +780,17 @@ impl LeafAnchorResolver {
         anchors: Vec<LeafAnchor>,
         parent_bodies: &BTreeMap<String, String>,
     ) -> Result<Self> {
-        let verified_bodies = verify_collection_returning_shas(&anchors, parent_bodies)?;
+        let verified_shas = verify_collection_borrowed(&anchors, parent_bodies)?;
+        let verified_bodies = verified_shas
+            .into_iter()
+            .map(|(parent_id, sha)| {
+                let body = parent_bodies
+                    .get(parent_id)
+                    .expect("verified parent exists in map")
+                    .clone();
+                (parent_id.to_string(), (sha, body))
+            })
+            .collect();
         Ok(Self {
             by_parent: index_anchors(anchors)?,
             verified_bodies: Some(verified_bodies),
@@ -1566,6 +1569,42 @@ mod tests {
             "invalid_leaf_anchor"
         );
 
+        // Exact Python producer parity: interior spaces in parent_id and surrounding
+        // whitespace in non-blank extractor_version are accepted; blank extractor_version
+        // and Python `\s` separators (including U+001C..=U+001F) inside labels are refused.
+        let spaced = LeafAnchor::build(
+            "manual 10",
+            "(iii)",
+            body,
+            0,
+            body.chars().count(),
+            LeafAnchorConfidence::LabelInferred,
+            " spicy-docs-leaf-anchor/1 ",
+        )
+        .unwrap();
+        assert_eq!(spaced.anchor_path, "manual 10/(iii)");
+        verify_leaf_anchor(&spaced, body).unwrap();
+        for blank_version in ["", "   \t\n", "\u{001c}"] {
+            assert_eq!(
+                LeafAnchor::build(
+                    "manual 10",
+                    "(iii)",
+                    body,
+                    0,
+                    body.chars().count(),
+                    LeafAnchorConfidence::LabelInferred,
+                    blank_version,
+                )
+                .unwrap_err()
+                .code(),
+                "invalid_leaf_anchor"
+            );
+        }
+        assert_eq!(
+            parse_sub_path_segments("(a\u{001f}b)").unwrap_err().code(),
+            "invalid_leaf_anchor"
+        );
+
         // Positional JSON array tuple deserialization MUST be rejected.
         let tuple_json = serde_json::json!([
             LEAF_ANCHOR_SCHEMA_VERSION,
@@ -1810,25 +1849,61 @@ mod tests {
             "leaf_anchor_collision"
         );
 
-        // Arrow string-column byte ceiling returns Err cleanly instead of panicking.
-        let max_col_bytes = [
-            anchor.schema_version.len(),
-            anchor.anchor_path.len(),
-            anchor.parent_id.len(),
-            anchor.sub_path.len(),
-            anchor.anchor_text.len(),
-            anchor.confidence.as_str().len(),
-            anchor.extractor_version.len(),
-            anchor.parent_body_sha256.len(),
-        ]
-        .into_iter()
-        .max()
-        .unwrap();
-        anchors_to_record_batch_with_string_limit(&parsed, max_col_bytes).unwrap();
-        let over_err =
-            anchors_to_record_batch_with_string_limit(&parsed, max_col_bytes - 1).unwrap_err();
+        // Arrow string-column byte ceiling returns Err cleanly instead of panicking,
+        // and isolates cumulative multi-row multibyte `anchor_text` UTF-8 bytes.
+        let body_a = "(i) § 273.9 — Multibyte utility allowance clause alpha — café naïve résumé 0123456789.";
+        let body_b = "(ii) § 273.9 — Multibyte shelter allowance clause beta — café naïve résumé 0123456789.";
+        let multi_body = format!("{body_a}\n{body_b}");
+        let b_start = multi_body[..multi_body.find(body_b).unwrap()]
+            .chars()
+            .count();
+        let multi_anchors = vec![
+            LeafAnchor::build(
+                "cfr:7:273.9",
+                "(d)(6)(i)",
+                &multi_body,
+                0,
+                body_a.chars().count(),
+                LeafAnchorConfidence::LabelInferred,
+                "v1",
+            )
+            .unwrap(),
+            LeafAnchor::build(
+                "cfr:7:273.9",
+                "(d)(6)(ii)",
+                &multi_body,
+                b_start,
+                b_start + body_b.chars().count(),
+                LeafAnchorConfidence::LabelInferred,
+                "v1",
+            )
+            .unwrap(),
+        ];
+        assert!(body_a.len() > body_a.chars().count());
+        let cumulative_anchor_text_bytes =
+            multi_anchors[0].anchor_text.len() + multi_anchors[1].anchor_text.len();
+        let sha_pair_bytes =
+            multi_anchors[0].parent_body_sha256.len() + multi_anchors[1].parent_body_sha256.len();
+        assert!(
+            cumulative_anchor_text_bytes > sha_pair_bytes
+                && multi_anchors[0].anchor_text.len() < cumulative_anchor_text_bytes - 1
+                && multi_anchors[1].anchor_text.len() < cumulative_anchor_text_bytes - 1,
+            "cumulative multibyte anchor_text must be the sole column exceeding the limit"
+        );
+        anchors_to_record_batch_with_string_limit(&multi_anchors, cumulative_anchor_text_bytes)
+            .unwrap();
+        let over_err = anchors_to_record_batch_with_string_limit(
+            &multi_anchors,
+            cumulative_anchor_text_bytes - 1,
+        )
+        .unwrap_err();
         assert_eq!(over_err.code(), "invalid_leaf_anchor");
-        assert!(over_err.message().contains("exceeds limit"));
+        assert!(
+            over_err.message().contains("`anchor_text`")
+                && over_err.message().contains("exceeds limit"),
+            "expected anchor_text budget refusal, got: {}",
+            over_err.message()
+        );
 
         // Arrow RecordBatch round-trip + Iceberg schema conversion check.
         let batch = anchors_to_record_batch(&parsed).unwrap();

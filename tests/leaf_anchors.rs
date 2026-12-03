@@ -14,10 +14,11 @@ use docspec::leaf_anchors::{
 fn leaf_anchor_contract_round_trips_jsonl_arrow_and_enforces_staleness_and_forged_digest_refusal() {
     let body = "§ 273.9(d) Income deductions — SNAP.\n\
         (6) Excess shelter deduction.\n\
-        (iii) Standard utility allowances (SUA) for households.\n\
-        (iv) Homeless shelter deduction.";
-    let sub_iii = "(iii) Standard utility allowances (SUA) for households.";
-    let sub_iv = "(iv) Homeless shelter deduction.";
+        (iii) Standard utility allowances (SUA) — § 273.9(d)(6)(iii) for qualifying SNAP households.\n\
+        (iv) Homeless shelter deduction — § 273.9(d)(6)(iv) for qualifying SNAP households.";
+    let sub_iii = "(iii) Standard utility allowances (SUA) — § 273.9(d)(6)(iii) for qualifying SNAP households.";
+    let sub_iv =
+        "(iv) Homeless shelter deduction — § 273.9(d)(6)(iv) for qualifying SNAP households.";
     let iii_start = body[..body.find(sub_iii).unwrap()].chars().count();
     let iii_end = iii_start + sub_iii.chars().count();
     let iv_start = body[..body.find(sub_iv).unwrap()].chars().count();
@@ -61,16 +62,23 @@ fn leaf_anchor_contract_round_trips_jsonl_arrow_and_enforces_staleness_and_forge
     let from_batch = record_batch_to_anchors(&batch).unwrap();
     assert_eq!(from_batch.len(), 2);
 
-    // Arrow byte budget refuses oversized column cleanly without panicking.
-    assert_eq!(
-        anchors_to_record_batch_with_string_limit(&from_batch, 32)
-            .unwrap_err()
-            .code(),
-        "invalid_leaf_anchor"
+    // Multi-row multibyte `anchor_text` cumulative UTF-8 byte ceiling isolates `anchor_text`:
+    // every single row and every other column (including 128 bytes of SHA-256) fits below the cap.
+    let cumulative_text_bytes: usize = from_batch.iter().map(|a| a.anchor_text.len()).sum();
+    assert!(cumulative_text_bytes > 128);
+    assert!(
+        from_batch
+            .iter()
+            .all(|a| a.anchor_text.len() < cumulative_text_bytes - 1)
     );
+    anchors_to_record_batch_with_string_limit(&from_batch, cumulative_text_bytes).unwrap();
+    let cap_err = anchors_to_record_batch_with_string_limit(&from_batch, cumulative_text_bytes - 1)
+        .unwrap_err();
+    assert_eq!(cap_err.code(), "invalid_leaf_anchor");
+    assert!(cap_err.message().contains("`anchor_text`"));
 
+    // Construct the verified resolver directly (single verification pass without redundant copy).
     let bodies = BTreeMap::from([("cfr:7:273.9".to_string(), body.to_string())]);
-    verify_leaf_anchor_collection(&from_batch, &bodies).unwrap();
     let resolver = LeafAnchorResolver::from_verified(from_batch, &bodies).unwrap();
 
     // Descendant fallback across fresh siblings covers (iii) through (iv) in both modes.
@@ -82,9 +90,7 @@ fn leaf_anchor_contract_round_trips_jsonl_arrow_and_enforces_staleness_and_forge
     assert_eq!(desc.char_end, Some(iv_end));
     assert_eq!(
         desc.anchor_text.as_deref(),
-        Some(
-            "(iii) Standard utility allowances (SUA) for households.\n(iv) Homeless shelter deduction."
-        )
+        Some(&format!("{sub_iii}\n{sub_iv}")[..])
     );
     assert_eq!(
         resolver
@@ -109,7 +115,10 @@ fn leaf_anchor_contract_round_trips_jsonl_arrow_and_enforces_staleness_and_forge
     // Tampered anchor text with identical length, terminal label, AND matching parent_body_sha256:
     // MUST fail closed at body verification, verified resolver construction, AND digest-only API!
     let mut forged = anchor_iii;
-    forged.anchor_text = "(iii) Forged text with exact same character count......".to_string();
+    forged.anchor_text = format!(
+        "(iii) {}",
+        "x".repeat(sub_iii.chars().count() - "(iii) ".chars().count())
+    );
     assert_eq!(forged.anchor_text.chars().count(), sub_iii.chars().count());
     forged.validate_structure().unwrap();
     assert_eq!(
@@ -141,32 +150,72 @@ fn leaf_anchor_contract_round_trips_jsonl_arrow_and_enforces_staleness_and_forge
 
 #[test]
 fn leaf_anchor_cross_lane_producer_wire_fixtures_match_spicy_docs_grammar() {
-    // Positive cross-lane producer fixture matching spicy-docs `LeafAnchor.to_mapping()` exactly,
-    // including both ASCII legal outline paths and Unicode label tokens.
-    let unicode_body = "§ 10 — Special Clause\n(α) First clause.\n(β) Second clause.";
-    let clause_a = "(α) First clause.";
-    let a_start = unicode_body[..unicode_body.find(clause_a).unwrap()]
-        .chars()
-        .count();
-    let a_end = a_start + clause_a.chars().count();
-    let unicode_sha = parent_body_sha256(unicode_body);
+    // Verbatim JSONL fixtures emitted directly by Python
+    // `spicy-docs/src/spicy_docs/extraction/leaf_anchors.py`
+    // (`extract_leaf_anchors` + `write_leaf_anchors_jsonl`), covering:
+    // 1. Multi-level CFR hierarchy with multibyte UTF-8 (`§`, `—`), and
+    // 2. Boundary cases accepted by Python: interior spaces in `parent_id`,
+    //    surrounding whitespace in `extractor_version`, and Unicode label `(α)`.
+    let cfr_body = "§ 273.9(d) Income deductions — SNAP.\n\
+(d) Income deductions.\n\
+(6) Excess shelter deduction.\n\
+(i) Rent.\n\
+(ii) Mortgage.\n\
+(iii) Standard utility allowances (SUA).";
+    let edge_body = "(α) Greek clause with space parent.";
 
-    let producer_line = serde_json::json!({
-        "schema_version": "leaf-anchor/1",
-        "anchor_path": "manual:section-10/(α)",
-        "parent_id": "manual:section-10",
-        "sub_path": "(α)",
-        "char_start": a_start,
-        "char_end": a_end,
-        "anchor_text": clause_a,
-        "confidence": "label_inferred",
-        "extractor_version": "spicy-docs-leaf-anchor/1",
-        "parent_body_sha256": unicode_sha
-    })
-    .to_string();
-    let parsed = parse_anchors_jsonl(&producer_line).unwrap();
-    assert_eq!(parsed.len(), 1);
-    verify_leaf_anchor(&parsed[0], unicode_body).unwrap();
+    let python_emitted_jsonl = concat!(
+        r#"{"anchor_path": "cfr:7:273.9/(d)", "anchor_text": "(d) Income deductions.\n(6) Excess shelter deduction.\n(i) Rent.\n(ii) Mortgage.\n(iii) Standard utility allowances (SUA).", "char_end": 155, "char_start": 37, "confidence": "label_inferred", "extractor_version": "spicy-docs-leaf-anchor/1", "parent_body_sha256": "55e170a01f7b678ff60736b24907db3c52e247734d1b821feb3ac4bac4f194c2", "parent_id": "cfr:7:273.9", "schema_version": "leaf-anchor/1", "sub_path": "(d)"}"#,
+        "\n",
+        r#"{"anchor_path": "cfr:7:273.9/(d)(6)", "anchor_text": "(6) Excess shelter deduction.\n(i) Rent.\n(ii) Mortgage.\n(iii) Standard utility allowances (SUA).", "char_end": 155, "char_start": 60, "confidence": "label_inferred", "extractor_version": "spicy-docs-leaf-anchor/1", "parent_body_sha256": "55e170a01f7b678ff60736b24907db3c52e247734d1b821feb3ac4bac4f194c2", "parent_id": "cfr:7:273.9", "schema_version": "leaf-anchor/1", "sub_path": "(d)(6)"}"#,
+        "\n",
+        r#"{"anchor_path": "cfr:7:273.9/(d)(6)(i)", "anchor_text": "(i) Rent.", "char_end": 99, "char_start": 90, "confidence": "label_inferred", "extractor_version": "spicy-docs-leaf-anchor/1", "parent_body_sha256": "55e170a01f7b678ff60736b24907db3c52e247734d1b821feb3ac4bac4f194c2", "parent_id": "cfr:7:273.9", "schema_version": "leaf-anchor/1", "sub_path": "(d)(6)(i)"}"#,
+        "\n",
+        r#"{"anchor_path": "cfr:7:273.9/(d)(6)(ii)", "anchor_text": "(ii) Mortgage.", "char_end": 114, "char_start": 100, "confidence": "label_inferred", "extractor_version": "spicy-docs-leaf-anchor/1", "parent_body_sha256": "55e170a01f7b678ff60736b24907db3c52e247734d1b821feb3ac4bac4f194c2", "parent_id": "cfr:7:273.9", "schema_version": "leaf-anchor/1", "sub_path": "(d)(6)(ii)"}"#,
+        "\n",
+        r#"{"anchor_path": "cfr:7:273.9/(d)(6)(iii)", "anchor_text": "(iii) Standard utility allowances (SUA).", "char_end": 155, "char_start": 115, "confidence": "label_inferred", "extractor_version": "spicy-docs-leaf-anchor/1", "parent_body_sha256": "55e170a01f7b678ff60736b24907db3c52e247734d1b821feb3ac4bac4f194c2", "parent_id": "cfr:7:273.9", "schema_version": "leaf-anchor/1", "sub_path": "(d)(6)(iii)"}"#,
+        "\n",
+        r#"{"anchor_path": "manual 10/(α)", "anchor_text": "(α) Greek clause with space parent.", "char_end": 35, "char_start": 0, "confidence": "label_inferred", "extractor_version": " spicy-docs-leaf-anchor/1 ", "parent_body_sha256": "f9c75e2760c64cb72c87f1758f560655f4d5882d4d0e747761783c58b0cee50f", "parent_id": "manual 10", "schema_version": "leaf-anchor/1", "sub_path": "(α)"}"#,
+        "\n",
+    );
+
+    let parsed = parse_anchors_jsonl(python_emitted_jsonl).unwrap();
+    assert_eq!(parsed.len(), 6);
+    let bodies = BTreeMap::from([
+        ("cfr:7:273.9".to_string(), cfr_body.to_string()),
+        ("manual 10".to_string(), edge_body.to_string()),
+    ]);
+    // Standalone borrowed verification path.
+    verify_leaf_anchor_collection(&parsed, &bodies).unwrap();
+
+    // Verified resolver over the exact Python-emitted records.
+    let resolver = LeafAnchorResolver::from_verified(parsed, &bodies).unwrap();
+    let exact = resolver
+        .resolve_against_body("cfr:7:273.9", "(d)(6)(iii)", cfr_body)
+        .unwrap();
+    assert_eq!(exact.status, ResolutionStatus::Exact);
+    assert_eq!(
+        exact.anchor_text.as_deref(),
+        Some("(iii) Standard utility allowances (SUA).")
+    );
+    let edge_exact = resolver
+        .resolve_against_body("manual 10", "(α)", edge_body)
+        .unwrap();
+    assert_eq!(edge_exact.status, ResolutionStatus::Exact);
+    assert_eq!(edge_exact.anchor_text.as_deref(), Some(edge_body));
+    let ancestor = resolver
+        .resolve_against_body("cfr:7:273.9", "(d)(6)(iii)(A)", cfr_body)
+        .unwrap();
+    assert_eq!(ancestor.status, ResolutionStatus::AncestorFallback);
+    assert_eq!(
+        ancestor.matched_anchor_path.as_deref(),
+        Some("cfr:7:273.9/(d)(6)(iii)")
+    );
+    let stale = resolver
+        .resolve_against_body("cfr:7:273.9", "(d)(6)(iii)", &format!("{cfr_body} "))
+        .unwrap();
+    assert_eq!(stale.status, ResolutionStatus::Stale);
+    assert!(stale.anchor_text.is_none());
 
     // Negative cross-lane wire fixtures that both Python and Rust MUST reject.
     let negative_records = [
@@ -239,6 +288,20 @@ fn leaf_anchor_cross_lane_producer_wire_fixtures_match_spicy_docs_grammar() {
             "spicy-docs-leaf-anchor/1",
             "a".repeat(64)
         ])
+        .to_string(),
+        // 6. Whitespace-only extractor_version.
+        serde_json::json!({
+            "schema_version": "leaf-anchor/1",
+            "anchor_path": "cfr:7:273.9/(iii)",
+            "parent_id": "cfr:7:273.9",
+            "sub_path": "(iii)",
+            "char_start": 0,
+            "char_end": 10,
+            "anchor_text": "(iii) text",
+            "confidence": "label_inferred",
+            "extractor_version": " \t ",
+            "parent_body_sha256": "a".repeat(64)
+        })
         .to_string(),
     ];
     for bad in negative_records {
