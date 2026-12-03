@@ -45,6 +45,8 @@ pub use components::ComponentsSettings;
 pub use export::{ExportProfile, ExportSettings, ExportedFile};
 pub use json_lines::JsonLinesFile;
 pub use materialized::StepStorage;
+pub(crate) use materialized::is_retained_scan;
+pub(crate) use native::is_admitted_plan;
 #[doc(inline)]
 pub use native::{
     NativeInputObservation, NativeVersionObservation, NativeVersionSnapshotObservation,

@@ -602,6 +602,11 @@ struct MetadataExec {
     properties: Arc<PlanProperties>,
 }
 
+/// Returns `true` when `plan` is a schema-metadata wrapper preserving input cardinality.
+pub(super) fn is_metadata_exec(plan: &dyn ExecutionPlan) -> bool {
+    plan.is::<MetadataExec>()
+}
+
 fn compatible_field(old: &Field, new: &Field) -> bool {
     old.name() == new.name()
         && compatible_data_type(old.data_type(), new.data_type())
