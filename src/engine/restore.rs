@@ -1208,7 +1208,11 @@ mod tests {
         writer.close().unwrap();
         let (input_digest, _) = storage::digest(&input_path).unwrap();
 
-        let limits = Limits::default();
+        let limits = Limits {
+            // This two-row fixture needs no full default 32 GiB scratch reservation.
+            scratch_bytes: 64 << 20,
+            ..Limits::default()
+        };
         let engine = Engine::open(&workspace, limits.clone()).await.unwrap();
         let dataset = Id::new("comments").unwrap();
         let release = engine
