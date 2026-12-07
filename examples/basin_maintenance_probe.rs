@@ -141,7 +141,7 @@ async fn connect() -> Result<(Arc<dyn Catalog>, Operator, String)> {
         ]),
     )
     .await?;
-    let operator = Operator::new(
+    let operator = docspec::storage::remote::with_tls_transport(Operator::new(
         S3::default()
             .bucket(&bucket)
             .endpoint(&endpoint)
@@ -150,7 +150,7 @@ async fn connect() -> Result<(Arc<dyn Catalog>, Operator, String)> {
             .secret_access_key(&required("DOCSPEC_M1_SECRET_ACCESS_KEY")?)
             .disable_ec2_metadata()
             .disable_config_load(),
-    )?;
+    )?)?;
     Ok((catalog, operator, bucket))
 }
 

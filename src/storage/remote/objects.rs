@@ -77,18 +77,18 @@ struct SnapshotHttp(object_store::client::HttpClient);
 
 impl SnapshotHttp {
     fn new(allow_http: bool) -> Result<Self> {
-        let client = reqwest_rest::Client::builder()
-            .redirect(reqwest_rest::redirect::Policy::none())
-            .no_proxy()
-            .https_only(!allow_http)
-            .connect_timeout(super::CONNECT_TIMEOUT)
-            .timeout(super::REQUEST_TIMEOUT)
-            .no_gzip()
-            .no_brotli()
-            .no_zstd()
-            .no_deflate()
-            .build()
-            .map_err(|_| config())?;
+        let client = super::tls::build_client(
+            super::tls::client_builder()?
+                .redirect(reqwest_rest::redirect::Policy::none())
+                .no_proxy()
+                .https_only(!allow_http)
+                .connect_timeout(super::CONNECT_TIMEOUT)
+                .timeout(super::REQUEST_TIMEOUT)
+                .no_gzip()
+                .no_brotli()
+                .no_zstd()
+                .no_deflate(),
+        )?;
         Ok(Self(object_store::client::HttpClient::new(client)))
     }
 }
@@ -650,6 +650,12 @@ fn query_builder(
         required("s3.region")?,
         virtual_hosted
     );
+    let client_options = super::tls::configure_object_store_client_options(
+        ClientOptions::new()
+            .with_allow_http(endpoint.starts_with("http://"))
+            .with_timeout(super::REQUEST_TIMEOUT)
+            .with_connect_timeout(super::CONNECT_TIMEOUT),
+    )?;
     let mut query = AmazonS3Builder::new()
         .with_bucket_name(&scope.bucket)
         .with_endpoint(query_endpoint)
@@ -658,12 +664,7 @@ fn query_builder(
         .with_secret_access_key(required("s3.secret-access-key")?)
         .with_virtual_hosted_style_request(virtual_hosted)
         // Explicit HTTP endpoints support existing localhost transport fixtures.
-        .with_client_options(
-            ClientOptions::new()
-                .with_allow_http(endpoint.starts_with("http://"))
-                .with_timeout(super::REQUEST_TIMEOUT)
-                .with_connect_timeout(super::CONNECT_TIMEOUT),
-        )
+        .with_client_options(client_options)
         .with_retry(RetryConfig {
             max_retries: 0,
             retry_timeout: super::REQUEST_TIMEOUT,
@@ -751,20 +752,21 @@ impl RemoteObjects {
         };
         // Keep multipart users on their existing operator: native S3 refuses
         // MD5 multipart. Whole-buffer creates use a separate native checksum.
-        let finish = |builder: S3| -> Result<Operator> {
-            Ok(Operator::new(builder).map_err(|_| config())?.layer(
+        let tls_transport = super::tls::opendal_http_transport()?;
+        let finish = |builder: S3, transport: HttpTransporter| -> Result<Operator> {
+            let op = Operator::new(builder).map_err(|_| config())?;
+            let context = op.base_context().with_http_transport(transport);
+            Ok(op.with_context(context).layer(
                 TimeoutLayer::new()
                     .with_timeout(super::REQUEST_TIMEOUT)
                     .with_io_timeout(super::REQUEST_TIMEOUT),
             ))
         };
-        let operator = finish(make_builder()?)?;
-        let single_put = finish(make_builder()?.checksum_algorithm("md5"))?;
-        let transport = HttpTransporter::new(ConditionalPutClient(
-            single_put.base_context().http_transport().clone(),
-        ));
-        let context = single_put.base_context().with_http_transport(transport);
-        let single_put = single_put.with_context(context);
+        let operator = finish(make_builder()?, tls_transport.clone())?;
+        let single_put = finish(
+            make_builder()?.checksum_algorithm("md5"),
+            HttpTransporter::new(ConditionalPutClient(tls_transport)),
+        )?;
         let file_io = FileIOBuilder::new(Arc::new(super::FixedPartS3))
             .with_props(
                 properties
@@ -773,7 +775,11 @@ impl RemoteObjects {
             )
             .build();
         let (query, placement) = query_builder(properties, &scope)?;
-        let query_store = Arc::new(query.build().map_err(|_| config())?);
+        let query_store = Arc::new(
+            query
+                .build()
+                .map_err(|_| super::tls::object_store_build_error())?,
+        );
         let temporary = properties
             .get("s3.session-token")
             .is_some_and(|token| !token.is_empty());

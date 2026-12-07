@@ -252,9 +252,11 @@ async fn inspect_remote_external(
     #[cfg(feature = "remote")]
     {
         use reqwest_rest::header::{HeaderMap, HeaderValue, RANGE};
-        let client = reqwest_rest::Client::builder().build().map_err(|e| {
-            Error::refusal("http_client", format!("Failed to create HTTP client: {e}"))
-        })?;
+        let client = crate::storage::remote::tls::client_builder()
+            .and_then(crate::storage::remote::tls::build_client)
+            .map_err(|e| {
+                Error::refusal("http_client", format!("Failed to create HTTP client: {e}"))
+            })?;
 
         // 1. HEAD request for Content-Length and ETag
         let mut head_req = client.head(uri);
@@ -465,8 +467,8 @@ pub async fn fetch_remote_parquet_bytes(uri: &str, expected_etag: Option<&str>) 
         ));
     }
     use reqwest_rest::header::{HeaderMap, HeaderValue};
-    let client = reqwest_rest::Client::builder()
-        .build()
+    let client = crate::storage::remote::tls::client_builder()
+        .and_then(crate::storage::remote::tls::build_client)
         .map_err(|e| Error::refusal("http_client", format!("Failed to create HTTP client: {e}")))?;
 
     let mut req_headers = HeaderMap::new();

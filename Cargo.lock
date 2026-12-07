@@ -1207,16 +1207,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ctor"
-version = "1.0.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "914a755b7c2d4af2bdcff7ce1739e2db9a1b81a9b07123d8015786ae03c0980d"
-dependencies = [
- "link-section",
- "linktime-proc-macro",
-]
-
-[[package]]
 name = "ctr"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2172,6 +2162,7 @@ dependencies = [
  "arrow",
  "arrow-schema",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "blake3",
@@ -2185,21 +2176,25 @@ dependencies = [
  "futures",
  "hashbrown 0.17.1",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "iceberg",
  "iceberg-catalog-rest",
  "iceberg-catalog-sql",
  "iceberg-datafusion",
- "iceberg-storage-opendal",
  "jiter",
  "md-5 0.10.6",
  "mimalloc",
  "object_store",
  "opendal",
+ "opendal-http-transport-reqwest",
  "parquet",
  "percent-encoding",
  "prost",
  "reqwest",
  "rustix",
+ "rustls",
+ "rustls-pki-types",
  "ryu",
  "serde",
  "serde_json",
@@ -2208,6 +2203,7 @@ dependencies = [
  "substrait",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -3014,26 +3010,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "iceberg-storage-opendal"
-version = "0.10.1"
-source = "git+https://github.com/apache/iceberg-rust?rev=90e454aa51863afd0ad70dd92cf0a2aed1995e07#90e454aa51863afd0ad70dd92cf0a2aed1995e07"
-dependencies = [
- "anyhow",
- "async-trait",
- "bytes",
- "cfg-if",
- "futures",
- "iceberg",
- "iceberg-property-macro",
- "opendal",
- "reqsign-aws-v4",
- "reqsign-core",
- "serde",
- "typetag",
- "url",
-]
-
-[[package]]
 name = "icu_collections"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3508,18 +3484,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "link-section"
-version = "0.19.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39c29a617ce3df32c08497bdc1ab6e2376e0b17948ac166a2fbe5977c5954cd9"
-
-[[package]]
-name = "linktime-proc-macro"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3878,11 +3842,7 @@ version = "0.59.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46081824c74bac9f68f0bc4408077f77b0e315c006514719c97af1c2227ac2d2"
 dependencies = [
- "ctor",
  "opendal-core",
- "opendal-http-transport-reqwest",
- "opendal-layer-concurrent-limit",
- "opendal-layer-logging",
  "opendal-layer-retry",
  "opendal-layer-timeout",
  "opendal-service-s3",
@@ -3926,28 +3886,6 @@ dependencies = [
  "http-body",
  "opendal-core",
  "reqwest",
-]
-
-[[package]]
-name = "opendal-layer-concurrent-limit"
-version = "0.59.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06b44bdf694cccb7d90515b3eac6623975a2813abf4f5c438b4949a329d6a45b"
-dependencies = [
- "asyncband",
- "futures",
- "http",
- "opendal-core",
-]
-
-[[package]]
-name = "opendal-layer-logging"
-version = "0.59.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "520d3de5d246c82a246c431ef0f52b8d2f091c7c49a3fd7a6f0ff519b1e7725f"
-dependencies = [
- "log",
- "opendal-core",
 ]
 
 [[package]]

@@ -33,10 +33,16 @@ path = "tests/restore.rs"
 name = "sql_process_memory"
 path = "tests/sql_process_memory.rs"
 
+# Its child processes test isolated SSL_CERT_FILE environments without unsafe set_var.
+[[test]]
+name = "remote_tls"
+path = "tests/remote_tls.rs"
+required-features = ["remote"]
+
 [features]
 test-util = []
 substrait = ["dep:datafusion-substrait", "dep:prost", "dep:substrait"]
-remote = ["dep:iceberg-catalog-rest", "dep:iceberg-storage-opendal", "dep:opendal", "dep:reqwest-rest", "dep:object_store"]
+remote = ["dep:iceberg-catalog-rest", "dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest-rest", "dep:object_store"]
 
 [dependencies]
 base64 = "=0.22.1"
@@ -69,13 +75,13 @@ iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "90e454aa51863
 iceberg-datafusion = { git = "https://github.com/apache/datafusion-iceberg", rev = "73fc3bbcf3bef71ea36b2f57ca6f8e8b2ef442bb" }
 iceberg-catalog-sql = { git = "https://github.com/apache/iceberg-rust", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
 iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07", optional = true }
-iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07", optional = true, default-features = false, features = ["opendal-s3"] }
 # Match DataFusion's locked object_store and enable its maintained S3 reader.
 object_store = { version = "=0.14.2", optional = true, default-features = false, features = ["aws"] }
-opendal = { version = "=0.59.5", optional = true, default-features = false, features = ["services-s3", "layers-timeout", "executors-tokio"] }
+opendal = { version = "=0.59.5", optional = true, default-features = false, features = ["services-s3", "layers-retry", "layers-timeout", "executors-tokio"] }
+opendal-http-transport-reqwest = { version = "=0.59.5", optional = true, default-features = false, features = ["rustls"] }
 # Register docspec's Iceberg storage factory (iceberg uses typetag 0.2).
 typetag = "0.2"
-# Unify rustls on reqwest 0.13 with iceberg-catalog-rest.
+# Unify rustls on reqwest 0.13 with iceberg-catalog-rest and opendal-http-transport-reqwest.
 reqwest-rest = { package = "reqwest", version = "=0.13.5", optional = true, default-features = false, features = ["rustls"] }
 mimalloc = { version = "0.1", features = ["extended"] }
 md-5 = "=0.10.6"
@@ -107,7 +113,13 @@ name = "r2_candidate_probe"
 required-features = ["remote"]
 
 [dev-dependencies]
+aws-lc-rs = { version = "=1.18.1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+hyper = { version = "=1.12.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["http1", "server", "service", "tokio"] }
+rustls = { version = "=0.23.45", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = { version = "=1.15.1", default-features = false, features = ["std"] }
 tempfile = "3"
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tower = { version = "0.5", features = ["util"] }
 
 # Avoid 60-90 GB DataFusion/Arrow incremental debug caches while retaining line-table backtraces.

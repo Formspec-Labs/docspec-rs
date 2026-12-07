@@ -16,10 +16,13 @@ use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 mod namespaces;
 pub mod objects;
 mod parts;
+pub(crate) mod tls;
 #[doc(inline)]
 pub use objects::RemoteObjects;
 pub(crate) use objects::SnapshotSource;
 pub(crate) use parts::{FixedPartS3, PART_BYTES};
+#[doc(inline)]
+pub use tls::with_tls_transport;
 
 /// Startup connections sharing one resolved configuration.
 #[derive(Clone)]
@@ -273,11 +276,11 @@ async fn catalog_from_resolved(
     }
     let scope =
         namespaces::Scope::from_property(properties.remove("docspec.namespace-generation"))?;
-    let client = reqwest_rest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|_| Error::refusal("remote_config", "native HTTP client initialization failed"))?;
+    let client = tls::build_client(
+        tls::client_builder()?
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT),
+    )?;
     let inner = RestCatalogBuilder::default()
         .with_client(client)
         .with_storage_factory(Arc::new(FixedPartS3))
