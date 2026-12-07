@@ -25,6 +25,8 @@ use base64::Engine as _;
 use docspec::{
     Engine,
     budget::{Budget, Limits},
+    engine::{JobSnapshotInput, ManagedJobCommand, ManagedJobPrepare},
+    job::JobArtifact,
     model::{Id, ObjectRef, TablePin},
     storage::{
         external_overlay::{fetch_remote_parquet_bytes, inspect_external},
@@ -473,7 +475,7 @@ fn sample_parquet_bytes() -> Vec<u8> {
     buf
 }
 
-fn sample_table_metadata_json(location: &str) -> Vec<u8> {
+fn sample_table_metadata_json(location: &str) -> (Vec<u8>, String) {
     let schema = IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -493,7 +495,8 @@ fn sample_table_metadata_json(location: &str) -> Vec<u8> {
     .build()
     .unwrap()
     .metadata;
-    serde_json::to_vec(&metadata).unwrap()
+    let table_uuid = metadata.uuid().to_string();
+    (serde_json::to_vec(&metadata).unwrap(), table_uuid)
 }
 
 struct RunningHttpsServer {
@@ -574,6 +577,8 @@ const ENV_MODE: &str = "DOCSPEC_TLS_TEST_MODE";
 const ENV_TRUSTED_ADDR: &str = "DOCSPEC_TLS_TEST_TRUSTED_ADDR";
 const ENV_UNTRUSTED_ADDR: &str = "DOCSPEC_TLS_TEST_UNTRUSTED_ADDR";
 const ENV_PIN_DIGEST: &str = "DOCSPEC_TLS_TEST_PIN_DIGEST";
+const ENV_PIN_SHA256: &str = "DOCSPEC_TLS_TEST_PIN_SHA256";
+const ENV_PIN_UUID: &str = "DOCSPEC_TLS_TEST_PIN_UUID";
 const ENV_PIN_BYTES: &str = "DOCSPEC_TLS_TEST_PIN_BYTES";
 const ENV_PARQUET_BYTES: &str = "DOCSPEC_TLS_TEST_PARQUET_BYTES";
 
@@ -581,6 +586,8 @@ struct ChildTarget {
     trusted_addr: SocketAddr,
     untrusted_addr: SocketAddr,
     pin_digest: String,
+    pin_sha256: String,
+    pin_uuid: String,
     pin_bytes: usize,
     parquet_bytes: usize,
 }
@@ -591,13 +598,15 @@ enum SslCertEnv<'a> {
     File(&'a Path),
 }
 
-fn run_child(mode: &str, target: &ChildTarget, ssl_cert_file: SslCertEnv<'_>) {
+async fn run_child(mode: &str, target: &ChildTarget, ssl_cert_file: SslCertEnv<'_>) {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "tls_probe_child", "--nocapture"])
         .env(ENV_MODE, mode)
         .env(ENV_TRUSTED_ADDR, target.trusted_addr.to_string())
         .env(ENV_UNTRUSTED_ADDR, target.untrusted_addr.to_string())
         .env(ENV_PIN_DIGEST, &target.pin_digest)
+        .env(ENV_PIN_SHA256, &target.pin_sha256)
+        .env(ENV_PIN_UUID, &target.pin_uuid)
         .env(ENV_PIN_BYTES, target.pin_bytes.to_string())
         .env(ENV_PARQUET_BYTES, target.parquet_bytes.to_string())
         .env("DOCSPEC_TLS_TEST_ACCESS", "test-access")
@@ -625,7 +634,9 @@ fn run_child(mode: &str, target: &ChildTarget, ssl_cert_file: SslCertEnv<'_>) {
         }
     }
 
-    let output = cmd.output().unwrap();
+    let output = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
     assert!(
         output.status.success(),
         "child mode '{mode}' failed:\nstdout:\n{}\nstderr:\n{}",
@@ -673,7 +684,136 @@ fn direct_operator(endpoint: &str) -> docspec::Result<Operator> {
     with_tls_transport(op)
 }
 
-async fn assert_all_clients_reject(endpoint: &str, prefix: &str, pin: &TablePin, budget: &Budget) {
+struct ProbeContext {
+    table_uuid: String,
+    metadata_sha256: String,
+    metadata_size: u64,
+    parquet_bytes: usize,
+    limits: Limits,
+    budget: Budget,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn write_json_artifact(path: std::path::PathBuf, value: &serde_json::Value) -> JobArtifact {
+    let bytes = serde_json::to_vec(value).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    JobArtifact {
+        path,
+        sha256: sha256_hex(&bytes),
+    }
+}
+
+fn encoded_counter_schema_b64() -> String {
+    let schema = Schema::new(vec![Field::new("invalid_rows", DataType::Int64, false)]);
+    let mut bytes = Vec::new();
+    let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut bytes, &schema).unwrap();
+    writer.finish().unwrap();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+async fn probe_snapshot_source_https(
+    endpoint: &str,
+    prefix: &str,
+    metadata_uri: &str,
+    ctx: &ProbeContext,
+) -> docspec::Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("host");
+    let engine = Engine::open_with_snapshot_source(
+        &workspace,
+        SnapshotSourceConfig {
+            prefix: prefix.to_owned(),
+            endpoint: endpoint.to_owned(),
+            region: "auto".to_owned(),
+            path_style: true,
+            secret_env: HashMap::from([
+                (
+                    "s3.access-key-id".to_owned(),
+                    "DOCSPEC_TLS_TEST_ACCESS".to_owned(),
+                ),
+                (
+                    "s3.secret-access-key".to_owned(),
+                    "DOCSPEC_TLS_TEST_SECRET".to_owned(),
+                ),
+            ]),
+        },
+        ctx.limits.clone(),
+    )
+    .await?;
+
+    let report_sql = "SELECT COUNT(*) AS invalid_rows FROM raw";
+    let job = write_json_artifact(
+        root.path().join("job.json"),
+        &json!({
+            "scratch": root.path().join("scratch"),
+            "inputs": [{
+                "kind": "native_table",
+                "name": "raw",
+                "metadata_location": metadata_uri,
+                "table_uuid": ctx.table_uuid,
+                "snapshot": null,
+                "schema_id": 0
+            }],
+            "steps": [],
+            "outputs": [],
+            "queries": [
+                {"name": "invariants", "sql": report_sql}
+            ]
+        }),
+    );
+    let policy = write_json_artifact(
+        root.path().join("policy.json"),
+        &json!({
+            "id": "tls-policy",
+            "profile": "urn:docspec:quality:native-sql-zero-counters:1",
+            "evaluator": {"id": "urn:docspec:evaluator:native-job-reports", "version": "1"},
+            "semantics": {"id": "urn:docspec:semantics:complete-integer-zero-row", "revision": "1"},
+            "job_sha256": job.sha256,
+            "view_names": {"inputs": ["raw"], "steps": [], "outputs": [], "reports": ["invariants"]},
+            "required_reports": [{
+                "name": "invariants",
+                "sql_sha256": sha256_hex(report_sql.as_bytes()),
+                "schema_ipc_base64": encoded_counter_schema_b64()
+            }]
+        }),
+    );
+
+    let request = ManagedJobPrepare {
+        dataset: Id::new("tls-snapshot").unwrap(),
+        operation: Id::new("probe").unwrap(),
+        definition: "tls-snapshot-probe".to_owned(),
+        job,
+        file_inputs: Vec::new(),
+        snapshot_inputs: vec![JobSnapshotInput {
+            name: "raw".to_owned(),
+            metadata_sha256: ctx.metadata_sha256.clone(),
+            metadata_size: ctx.metadata_size,
+            reuse_from: None,
+        }],
+        policy_id: Id::new("tls-policy").unwrap(),
+        policy,
+        expected_epoch: 0,
+        expected_selection: None,
+        producer_adoption: None,
+        producer_records: Vec::new(),
+        prerequisites: Vec::new(),
+    };
+    engine
+        .managed_job(ManagedJobCommand::Prepare(request))
+        .await
+        .map(|_| ())
+}
+
+async fn assert_all_clients_reject(
+    endpoint: &str,
+    prefix: &str,
+    pin: &TablePin,
+    ctx: &ProbeContext,
+) {
+    let budget = &ctx.budget;
     // 1. reqwest + iceberg-catalog-rest
     let catalog = remote_catalog(catalog_props(endpoint), HashMap::new())
         .await
@@ -742,16 +882,25 @@ async fn assert_all_clients_reject(endpoint: &str, prefix: &str, pin: &TablePin,
             .is_err(),
         "external_overlay fetch_remote_parquet_bytes must reject untrusted custom CA"
     );
+
+    // 5. SnapshotSource (SnapshotHttp) via Engine::open_with_snapshot_source
+    assert!(
+        probe_snapshot_source_https(endpoint, prefix, &pin.metadata.path, ctx)
+            .await
+            .is_err(),
+        "SnapshotSource SnapshotHttp must reject untrusted custom CA"
+    );
 }
 
 async fn assert_all_clients_succeed(
     endpoint: &str,
     prefix: &str,
     pin: &TablePin,
-    expected_parquet_bytes: usize,
     tag: &str,
-    budget: &Budget,
+    ctx: &ProbeContext,
 ) {
+    let budget = &ctx.budget;
+    let expected_parquet_bytes = ctx.parquet_bytes;
     // 1. reqwest + iceberg-catalog-rest
     let catalog = remote_catalog(catalog_props(endpoint), HashMap::new())
         .await
@@ -830,6 +979,11 @@ async fn assert_all_clients_succeed(
         .await
         .expect("external_overlay fetch_remote_parquet_bytes must succeed over custom-CA TLS");
     assert_eq!(fetched.len(), expected_parquet_bytes);
+
+    // 5. SnapshotSource (SnapshotHttp) via Engine::open_with_snapshot_source
+    probe_snapshot_source_https(endpoint, prefix, &pin.metadata.path, ctx)
+        .await
+        .expect("SnapshotSource SnapshotHttp must succeed over custom-CA TLS");
 }
 
 #[tokio::test]
@@ -841,6 +995,8 @@ async fn tls_probe_child() {
     let trusted_addr = std::env::var(ENV_TRUSTED_ADDR).unwrap();
     let untrusted_addr = std::env::var(ENV_UNTRUSTED_ADDR).unwrap();
     let pin_digest = std::env::var(ENV_PIN_DIGEST).unwrap();
+    let pin_sha256 = std::env::var(ENV_PIN_SHA256).unwrap();
+    let pin_uuid = std::env::var(ENV_PIN_UUID).unwrap();
     let pin_bytes: u64 = std::env::var(ENV_PIN_BYTES).unwrap().parse().unwrap();
     let parquet_bytes: usize = std::env::var(ENV_PARQUET_BYTES).unwrap().parse().unwrap();
 
@@ -853,6 +1009,14 @@ async fn tls_probe_child() {
         ..Limits::default()
     };
     let budget = Budget::new(limits.clone()).unwrap();
+    let ctx = ProbeContext {
+        table_uuid: pin_uuid,
+        metadata_sha256: pin_sha256,
+        metadata_size: pin_bytes,
+        parquet_bytes,
+        limits: limits.clone(),
+        budget,
+    };
 
     let trusted_pin = TablePin {
         table: "tls_pin".to_owned(),
@@ -885,37 +1049,29 @@ async fn tls_probe_child() {
 
     match mode.as_str() {
         "without_ssl_cert_file" | "empty_ssl_cert_file" => {
-            assert_all_clients_reject(&trusted_endpoint, trusted_prefix, &trusted_pin, &budget)
-                .await;
+            assert_all_clients_reject(&trusted_endpoint, trusted_prefix, &trusted_pin, &ctx).await;
         }
         "with_single_ca" => {
             assert_all_clients_succeed(
                 &trusted_endpoint,
                 trusted_prefix,
                 &trusted_pin,
-                parquet_bytes,
                 "single",
-                &budget,
+                &ctx,
             )
             .await;
             // Strict verification check: a second server signed by a different CA
             // must STILL be rejected even when SSL_CERT_FILE is active.
-            assert_all_clients_reject(
-                &untrusted_endpoint,
-                untrusted_prefix,
-                &untrusted_pin,
-                &budget,
-            )
-            .await;
+            assert_all_clients_reject(&untrusted_endpoint, untrusted_prefix, &untrusted_pin, &ctx)
+                .await;
         }
         "with_bundle_ca" => {
             assert_all_clients_succeed(
                 &trusted_endpoint,
                 trusted_prefix,
                 &trusted_pin,
-                parquet_bytes,
                 "bundle",
-                &budget,
+                &ctx,
             )
             .await;
         }
@@ -1002,8 +1158,9 @@ async fn custom_ca_https_honors_ssl_cert_file_and_fails_closed_without_it() {
     let decoy_pki = generate_test_pki("DocSpec Test Decoy Root CA C", 300);
 
     let parquet_bytes = sample_parquet_bytes();
-    let metadata_bytes = sample_table_metadata_json("s3://bucket/owned/table");
+    let (metadata_bytes, pin_uuid) = sample_table_metadata_json("s3://bucket/owned/table");
     let pin_digest = blake3::hash(&metadata_bytes).to_hex().to_string();
+    let pin_sha256 = sha256_hex(&metadata_bytes);
     let pin_bytes = metadata_bytes.len();
 
     let mut trusted_seed = BTreeMap::new();
@@ -1064,22 +1221,24 @@ async fn custom_ca_https_honors_ssl_cert_file_and_fails_closed_without_it() {
         trusted_addr: trusted_server.addr,
         untrusted_addr: untrusted_server.addr,
         pin_digest,
+        pin_sha256,
+        pin_uuid,
         pin_bytes,
         parquet_bytes: parquet_bytes.len(),
     };
 
     // 1. Without SSL_CERT_FILE, every client rejects the custom-CA HTTPS server.
-    run_child("without_ssl_cert_file", &target, SslCertEnv::Unset);
+    run_child("without_ssl_cert_file", &target, SslCertEnv::Unset).await;
 
     // 2. With empty SSL_CERT_FILE="", treated as unset -> rejects custom-CA server.
-    run_child("empty_ssl_cert_file", &target, SslCertEnv::Empty);
+    run_child("empty_ssl_cert_file", &target, SslCertEnv::Empty).await;
 
     // 3. With SSL_CERT_FILE pointing to CA A, every client succeeds against server A
     //    AND still rejects server B signed by a different CA.
-    run_child("with_single_ca", &target, SslCertEnv::File(&ca_a_path));
+    run_child("with_single_ca", &target, SslCertEnv::File(&ca_a_path)).await;
 
     // 4. With SSL_CERT_FILE pointing to a multi-cert PEM bundle, every client succeeds.
-    run_child("with_bundle_ca", &target, SslCertEnv::File(&bundle_path));
+    run_child("with_bundle_ca", &target, SslCertEnv::File(&bundle_path)).await;
 
     // 5. Missing, empty, corrupt PEM, and corrupt DER SSL_CERT_FILE paths fail closed.
     for invalid_path in [
@@ -1092,6 +1251,7 @@ async fn custom_ca_https_honors_ssl_cert_file_and_fails_closed_without_it() {
             "invalid_ssl_cert_file",
             &target,
             SslCertEnv::File(invalid_path),
-        );
+        )
+        .await;
     }
 }

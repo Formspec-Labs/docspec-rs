@@ -42,7 +42,7 @@ required-features = ["remote"]
 [features]
 test-util = []
 substrait = ["dep:datafusion-substrait", "dep:prost", "dep:substrait"]
-remote = ["dep:iceberg-catalog-rest", "dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest-rest", "dep:object_store"]
+remote = ["dep:iceberg-catalog-rest", "dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest-rest", "dep:object_store", "dep:rustls", "dep:rustls-pki-types"]
 
 [dependencies]
 base64 = "=0.22.1"
@@ -83,6 +83,8 @@ opendal-http-transport-reqwest = { version = "=0.59.5", optional = true, default
 typetag = "0.2"
 # Unify rustls on reqwest 0.13 with iceberg-catalog-rest and opendal-http-transport-reqwest.
 reqwest-rest = { package = "reqwest", version = "=0.13.5", optional = true, default-features = false, features = ["rustls"] }
+rustls = { version = "=0.23.45", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = { version = "=1.15.1", optional = true, default-features = false, features = ["std"] }
 mimalloc = { version = "0.1", features = ["extended"] }
 md-5 = "=0.10.6"
 parquet = { version = "60", features = ["arrow"] }
@@ -116,8 +118,6 @@ required-features = ["remote"]
 aws-lc-rs = { version = "=1.18.1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 hyper = { version = "=1.12.0", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["http1", "server", "service", "tokio"] }
-rustls = { version = "=0.23.45", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-rustls-pki-types = { version = "=1.15.1", default-features = false, features = ["std"] }
 tempfile = "3"
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tower = { version = "0.5", features = ["util"] }

@@ -80,6 +80,9 @@ impl SnapshotHttp {
         let client = super::tls::build_client(
             super::tls::client_builder()?
                 .redirect(reqwest_rest::redirect::Policy::none())
+                // Intentionally preserved for direct-origin snapshot isolation:
+                // read-only snapshot credentials must not be routed through
+                // ambient proxies while TLS still honors SSL_CERT_FILE and OS roots.
                 .no_proxy()
                 .https_only(!allow_http)
                 .connect_timeout(super::CONNECT_TIMEOUT)
@@ -155,7 +158,8 @@ impl SnapshotSource {
         prefix: &str,
     ) -> Result<Self> {
         let scope = Scope::new(prefix)?;
-        let (query, placement) = query_builder(properties, &scope)?;
+        // SnapshotHttp supplies the connector and loads SSL_CERT_FILE once.
+        let (query, placement) = query_builder(properties, &scope, false)?;
         let allow_http = properties
             .get("s3.endpoint")
             .is_some_and(|value| value.starts_with("http://"));
@@ -606,6 +610,7 @@ fn registered_prefixes()
 fn query_builder(
     properties: &HashMap<String, String>,
     scope: &Scope,
+    configure_tls: bool,
 ) -> Result<(AmazonS3Builder, String)> {
     let required = |key: &str| {
         properties
@@ -650,12 +655,15 @@ fn query_builder(
         required("s3.region")?,
         virtual_hosted
     );
-    let client_options = super::tls::configure_object_store_client_options(
-        ClientOptions::new()
-            .with_allow_http(endpoint.starts_with("http://"))
-            .with_timeout(super::REQUEST_TIMEOUT)
-            .with_connect_timeout(super::CONNECT_TIMEOUT),
-    )?;
+    let base_client_options = ClientOptions::new()
+        .with_allow_http(endpoint.starts_with("http://"))
+        .with_timeout(super::REQUEST_TIMEOUT)
+        .with_connect_timeout(super::CONNECT_TIMEOUT);
+    let client_options = if configure_tls {
+        super::tls::configure_object_store_client_options(base_client_options)?
+    } else {
+        base_client_options
+    };
     let mut query = AmazonS3Builder::new()
         .with_bucket_name(&scope.bucket)
         .with_endpoint(query_endpoint)
@@ -774,7 +782,7 @@ impl RemoteObjects {
                     .filter(|(key, _)| key.starts_with("s3.") || key.starts_with("opendal.")),
             )
             .build();
-        let (query, placement) = query_builder(properties, &scope)?;
+        let (query, placement) = query_builder(properties, &scope, true)?;
         let query_store = Arc::new(
             query
                 .build()

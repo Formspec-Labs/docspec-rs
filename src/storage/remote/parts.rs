@@ -542,4 +542,93 @@ mod tests {
         assert!(split_s3_path("not-a-url").is_err());
         assert!(split_s3_path("s3:///missing-bucket").is_err());
     }
+
+    #[test]
+    fn parse_s3_config_handles_sse_variants_and_client_region_override() {
+        let s3_only_region = parse_s3_config(&HashMap::from([
+            (S3_REGION.to_owned(), "us-east-1".to_owned()),
+            (S3_SSE_TYPE.to_owned(), "none".to_owned()),
+        ]))
+        .unwrap();
+        assert_eq!(s3_only_region.region.as_deref(), Some("us-east-1"));
+        assert!(s3_only_region.server_side_encryption.is_none());
+
+        let client_overrides = parse_s3_config(&HashMap::from([
+            (S3_REGION.to_owned(), "us-east-1".to_owned()),
+            (CLIENT_REGION.to_owned(), "eu-west-1".to_owned()),
+            (S3_SSE_TYPE.to_owned(), "s3".to_owned()),
+        ]))
+        .unwrap();
+        assert_eq!(client_overrides.region.as_deref(), Some("eu-west-1"));
+        assert_eq!(
+            client_overrides.server_side_encryption.as_deref(),
+            Some("AES256")
+        );
+
+        let kms = parse_s3_config(&HashMap::from([
+            (S3_SSE_TYPE.to_owned(), "kms".to_owned()),
+            (S3_SSE_KEY.to_owned(), "kms-key-id".to_owned()),
+        ]))
+        .unwrap();
+        assert_eq!(kms.server_side_encryption.as_deref(), Some("aws:kms"));
+        assert_eq!(
+            kms.server_side_encryption_aws_kms_key_id.as_deref(),
+            Some("kms-key-id")
+        );
+
+        let custom = parse_s3_config(&HashMap::from([
+            (S3_SSE_TYPE.to_owned(), "custom".to_owned()),
+            (S3_SSE_KEY.to_owned(), "customer-key".to_owned()),
+            (S3_SSE_MD5.to_owned(), "customer-md5".to_owned()),
+        ]))
+        .unwrap();
+        assert_eq!(
+            custom.server_side_encryption_customer_algorithm.as_deref(),
+            Some("AES256")
+        );
+        assert_eq!(
+            custom.server_side_encryption_customer_key.as_deref(),
+            Some("customer-key")
+        );
+        assert_eq!(
+            custom.server_side_encryption_customer_key_md5.as_deref(),
+            Some("customer-md5")
+        );
+
+        let invalid = parse_s3_config(&HashMap::from([(
+            S3_SSE_TYPE.to_owned(),
+            "unsupported".to_owned(),
+        )]))
+        .unwrap_err();
+        assert_eq!(invalid.kind(), ErrorKind::DataInvalid);
+        assert!(invalid.to_string().contains(S3_SSE_TYPE));
+    }
+
+    #[test]
+    fn client_resilience_config_rejects_invalid_values() {
+        for (key, value) in [
+            (OPENDAL_IO_TIMEOUT_MS, "0"),
+            (OPENDAL_IO_TIMEOUT_MS, "-1"),
+            (OPENDAL_IO_TIMEOUT_MS, "abc"),
+            (OPENDAL_IO_TIMEOUT_MS, ""),
+            (OPENDAL_RETRY_NUM_RETRIES, "-1"),
+            (OPENDAL_RETRY_NUM_RETRIES, "abc"),
+            (S3_RETRY_NUM_RETRIES, "-1"),
+            (S3_RETRY_NUM_RETRIES, "abc"),
+            (OPENDAL_RETRY_MIN_WAIT_MS, "0"),
+            (OPENDAL_RETRY_MIN_WAIT_MS, "abc"),
+            (S3_RETRY_MIN_WAIT_MS, "0"),
+            (OPENDAL_RETRY_MAX_WAIT_MS, "0"),
+            (S3_RETRY_MAX_WAIT_MS, "0"),
+            (S3_RETRY_MAX_WAIT_MS, "12.5"),
+        ] {
+            let err = ClientResilienceConfig::from_properties(&HashMap::from([(
+                key.to_owned(),
+                value.to_owned(),
+            )]))
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid, "{key}={value}");
+            assert!(err.to_string().contains(key), "{key}={value}: {err}");
+        }
+    }
 }
