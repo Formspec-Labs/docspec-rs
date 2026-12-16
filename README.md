@@ -1220,3 +1220,10 @@ PyArrow reader and preserves raw commands, outputs, timing and memory measuremen
 The [history probe](experiments/local-reuse/history-protocol.md) measures the cost
 of retaining more lifecycle operations before accepting a metadata layout.
 See the [measured results](experiments/local-reuse/REPORT.md).
+
+## License
+
+The DocSpec implementation is licensed under [Apache 2.0](LICENSE).
+The URL test corpus retains its [upstream notice](tests/fixtures/url/NOTICE.md)
+and [MIT license](tests/fixtures/url/LICENSE-MIT). Processing a document
+with DocSpec leaves the document's own terms unchanged.

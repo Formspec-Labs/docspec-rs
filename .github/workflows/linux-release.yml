@@ -49,6 +49,7 @@ jobs:
           path: |
             docspec
             docspec.sha256
+            LICENSE
           if-no-files-found: error
 
   qualify:
