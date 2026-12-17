@@ -1223,7 +1223,7 @@ See the [measured results](experiments/local-reuse/REPORT.md).
 
 ## License
 
-The DocSpec implementation is licensed under [Apache 2.0](LICENSE).
+The DocSpec implementation is licensed under [Apache 2.0](LICENSE) (see [NOTICE](NOTICE)).
 The URL test corpus retains its [upstream notice](tests/fixtures/url/NOTICE.md)
 and [MIT license](tests/fixtures/url/LICENSE-MIT). Processing a document
 with DocSpec leaves the document's own terms unchanged.

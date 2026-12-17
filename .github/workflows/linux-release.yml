@@ -50,6 +50,7 @@ jobs:
             docspec
             docspec.sha256
             LICENSE
+            NOTICE
           if-no-files-found: error
 
   qualify:
@@ -116,7 +117,11 @@ jobs:
           echo "DOCSPEC_JOB_CONFIG=$CONFIG" >> "$GITHUB_ENV"
           echo "DOCSPEC_BINARY=$BINARY" >> "$GITHUB_ENV"
       - name: Binary checks
+        env:
+          ARTIFACT: ${{ runner.temp }}/docspec-artifact
         run: |
+          test -s "$ARTIFACT/LICENSE" && grep -q "Apache License" "$ARTIFACT/LICENSE"
+          test -s "$ARTIFACT/NOTICE" && grep -q "Formspec Labs LLC" "$ARTIFACT/NOTICE"
           ldd "$DOCSPEC_BINARY" | { ! grep 'not found'; }
           "$DOCSPEC_BINARY" --help >/dev/null
           "$DOCSPEC_BINARY" serve --help | grep -E 'ready-file|shutdown-on-stdin-eof'
