@@ -13,6 +13,8 @@ mod admission_formats;
 mod authority;
 mod backfill;
 mod backfill_dependencies;
+#[cfg(feature = "test-util")]
+mod catalog_functions;
 mod change_origins;
 mod change_transport;
 mod cli_evidence;

@@ -1,0 +1,13 @@
+{
+  "name": "turnout_band",
+  "version": "1",
+  "description": "Turnout in words: low, middle or high.",
+  "kind": "scalar",
+  "command": ["python3", "turnout_band.py"],
+  "files": ["turnout_band.py"],
+  "arguments": [{"name": "turnout", "type": "Float64"}],
+  "returns": "Utf8",
+  "tests": [
+    {"name": "bands", "arguments": [[0.2], [0.5], [0.9], [null]], "expected": ["low", "middle", "high", null]}
+  ]
+}

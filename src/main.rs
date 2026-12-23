@@ -95,6 +95,15 @@ enum Command {
     JobPlan(SpecArg),
     /// Infer every schema in one complete job from named declarations only.
     PrepareJob(SpecArg),
+    /// Run the examples in every catalog function's entry; no job or real data.
+    TestFunctions {
+        /// Folder whose subfolders each hold one `function.json`.
+        #[arg(long)]
+        catalog: PathBuf,
+        /// Test only the function with this name.
+        #[arg(long)]
+        function: Option<String>,
+    },
     /// Prepare, qualify, select or reconcile a protected local Build or Update.
     ManagedBuild(SpecArg),
     /// Execute, qualify, select or reconcile one retained complete native job.
@@ -571,6 +580,22 @@ async fn async_main() -> anyhow::Result<()> {
                     }))?;
                     return Err(error.into());
                 }
+            }
+        }
+        Command::TestFunctions { catalog, function } => {
+            let functions =
+                docspec::job::test_catalog(&catalog, function.as_deref(), limits).await?;
+            let failed = functions.iter().any(|report| report.status == "failed");
+            print_json(&serde_json::json!({
+                "status": if failed { "failed" } else { "passed" },
+                "functions": functions,
+            }))?;
+            if failed {
+                return Err(docspec::Error::refusal(
+                    "function_tests_failed",
+                    "at least one catalog function failed its tests",
+                )
+                .into());
             }
         }
         Command::Job(SpecArg { spec }) => {

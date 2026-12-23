@@ -3,8 +3,8 @@
 #[cfg(feature = "substrait")]
 use super::substrait::SavedPlan;
 use super::{
-    ComponentsSettings, ExportSettings, ExportedFile, Job, JsonLinesFile, StepStorage,
-    TableOperation, TableOperationResult,
+    ComponentsSettings, ExportSettings, ExportedFile, FunctionRef, FunctionResult, FunctionStep,
+    Job, JsonLinesFile, StepStorage, TableOperation, TableOperationResult, external::Functions,
 };
 use crate::{
     Engine, Error, Result,
@@ -107,6 +107,7 @@ pub enum JobStep {
     #[cfg(feature = "substrait")]
     Substrait(SubstraitStep),
     Components(ComponentsStep),
+    Function(FunctionStep),
 }
 impl JobStep {
     pub(crate) fn name(&self) -> &str {
@@ -115,6 +116,7 @@ impl JobStep {
             #[cfg(feature = "substrait")]
             Self::Substrait(step) => &step.name,
             Self::Components(step) => &step.name,
+            Self::Function(step) => &step.name,
         }
     }
     pub(crate) fn release_after(&self) -> &[String] {
@@ -123,6 +125,7 @@ impl JobStep {
             #[cfg(feature = "substrait")]
             Self::Substrait(step) => &step.release_after,
             Self::Components(step) => &step.release_after,
+            Self::Function(step) => &step.release_after,
         }
     }
     pub(crate) fn step_result(&self, storage: StepStorage) -> Result<StepResult> {
@@ -143,6 +146,18 @@ impl JobStep {
             Self::Substrait(_) => (None, None, false),
             Self::Components(step) => {
                 (Some(sha256_hex(step.components.sql.as_bytes())), None, true)
+            }
+            Self::Function(step) => {
+                let settings = &step.function.parameters;
+                let settings = (!settings.is_empty())
+                    .then(|| serde_json::to_vec(settings).map(|bytes| sha256_hex(&bytes)))
+                    .transpose()?;
+                let queries = serde_json::to_vec(&step.function.inputs)?;
+                (
+                    Some(sha256_hex(&queries)),
+                    settings,
+                    storage != StepStorage::View,
+                )
             }
         };
         Ok(StepResult {
@@ -176,6 +191,9 @@ pub struct JobSpec {
     pub catalog_root: Option<PathBuf>,
     #[serde(default)]
     pub table_operations: Vec<TableOperation>,
+    /// Catalog functions available to steps and SQL in this job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<FunctionRef>,
     pub inputs: Vec<JobInput>,
     pub steps: Vec<JobStep>,
     pub outputs: Vec<JobOutput>,
@@ -269,6 +287,9 @@ pub struct JobResult {
     #[cfg(feature = "substrait")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_plans: Vec<super::substrait::SubstraitReceipt>,
+    /// Catalog functions the completed parts used, with their exact code fingerprints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<FunctionResult>,
     #[serde(default)]
     pub inputs: Vec<InputResult>,
     pub steps: Vec<StepResult>,
@@ -416,6 +437,7 @@ impl JobSpec {
             table_operations: Vec::new(),
             #[cfg(feature = "substrait")]
             saved_plans: Vec::new(),
+            functions: Vec::new(),
             inputs: Vec::new(),
             steps: Vec::new(),
             outputs: Vec::new(),
@@ -549,7 +571,7 @@ impl JobSpec {
         super::metrics::log_start(&job.budget.limits, &self.scratch);
         *started = true;
         let outcome = self
-            .execute_with_job(&job, result, connections.catalog, running)
+            .execute_with_functions(&job, result, connections.catalog, running)
             .await;
         if outcome.is_err() {
             *failure_budget = Some((
@@ -561,9 +583,26 @@ impl JobSpec {
         outcome
     }
 
+    async fn execute_with_functions(
+        &self,
+        job: &Job,
+        result: &mut JobResult,
+        catalog: Option<Arc<dyn iceberg::Catalog>>,
+        running: &mut Option<Running>,
+    ) -> Result<()> {
+        let functions = Functions::load(self, &self.scratch, &job.budget).await?;
+        functions.register(job, true)?;
+        let outcome = self
+            .execute_with_job(job, &functions, result, catalog, running)
+            .await;
+        result.functions = functions.used(self, result);
+        outcome
+    }
+
     async fn execute_with_job(
         &self,
         job: &Job,
+        functions: &Functions,
         result: &mut JobResult,
         injected_catalog: Option<Arc<dyn iceberg::Catalog>>,
         running: &mut Option<Running>,
@@ -784,6 +823,11 @@ impl JobSpec {
                     let (storage, rows, bytes) = job
                         .connected_components_detailed(&step.name, &step.components)
                         .await?;
+                    (storage, rows, bytes, Vec::new())
+                }
+                JobStep::Function(step) => {
+                    let (storage, rows, bytes) =
+                        functions.run(job, &step.name, &step.function).await?;
                     (storage, rows, bytes, Vec::new())
                 }
             };
@@ -1034,7 +1078,10 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn hash_local_file(path: &Path, budget: &crate::budget::Budget) -> Result<(String, u64)> {
+pub(super) fn hash_local_file(
+    path: &Path,
+    budget: &crate::budget::Budget,
+) -> Result<(String, u64)> {
     const CHUNK_BYTES: usize = 65_536;
     let _memory = budget.reserve(CHUNK_BYTES)?;
     let mut file = std::fs::File::open(path)?;

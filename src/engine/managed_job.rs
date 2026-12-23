@@ -954,6 +954,14 @@ impl Engine {
                 "managed jobs refuse table operations",
             ));
         }
+        if !spec.functions.is_empty()
+            || spec
+                .steps
+                .iter()
+                .any(|step| matches!(step, JobStep::Function(_)))
+        {
+            return Err(crate::job::retained::functions_unsupported());
+        }
         #[cfg(feature = "substrait")]
         if spec
             .steps

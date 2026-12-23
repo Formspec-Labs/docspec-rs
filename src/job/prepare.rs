@@ -260,6 +260,10 @@ impl PrepareJobSpec {
         let size = bytes.len();
         let spec: JobSpec = serde_json::from_slice(&bytes)?;
         spec.validate()?;
+        // Only the functions' own code is read and checked; no function runs.
+        let functions =
+            super::external::Functions::load(&spec, &std::env::temp_dir(), &job.budget).await?;
+        functions.register(&job, false)?;
         if !spec.table_operations.is_empty() {
             return Err(Error::refusal(
                 "unsupported_preparation",
@@ -458,6 +462,9 @@ impl PrepareJobSpec {
                             Arc::new(SchemaOnlyTable(Arc::new(schema.clone()))),
                         )?;
                         schema
+                    }
+                    JobStep::Function(step) => {
+                        functions.describe(&job, step).await?.as_ref().clone()
                     }
                 };
                 let relation = prepared.infer(&job.budget, step.name(), &schema)?;

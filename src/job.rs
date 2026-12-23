@@ -4,6 +4,7 @@ mod canonical;
 mod components;
 mod encoding;
 mod export;
+mod external;
 pub(crate) mod fitting;
 mod functions;
 mod json_lines;
@@ -43,6 +44,10 @@ use std::{
 
 pub use components::ComponentsSettings;
 pub use export::{ExportProfile, ExportSettings, ExportedFile};
+pub use external::{
+    FunctionCall, FunctionKind, FunctionRef, FunctionReport, FunctionResult, FunctionStep,
+    TestReport, test_catalog,
+};
 pub use json_lines::JsonLinesFile;
 pub use materialized::StepStorage;
 pub(crate) use materialized::is_retained_scan;
