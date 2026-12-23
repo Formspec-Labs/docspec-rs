@@ -14,6 +14,13 @@ name = "docspec"
 path = "src/main.rs"
 test = false
 
+# The catalog tests start this example as a real program.
+[[bin]]
+name = "rust_function"
+path = "examples/functions/rust_function.rs"
+test = false
+required-features = ["test-util"]
+
 # Share linked dependencies; isolate process-sensitive suites below.
 [[test]]
 name = "integration"

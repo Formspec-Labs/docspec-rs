@@ -1,0 +1,33 @@
+{
+  "name": "rank_counties",
+  "version": "1",
+  "description": "Turnout and national rank for each county.",
+  "kind": "table",
+  "command": ["python3", "rank_counties.py"],
+  "files": ["rank_counties.py"],
+  "inputs": {
+    "counties": [
+      {"name": "county", "type": "Utf8"},
+      {"name": "voters", "type": "Int64"},
+      {"name": "registered", "type": "Int64"}
+    ]
+  },
+  "returns": [
+    {"name": "county", "type": "Utf8"},
+    {"name": "turnout", "type": "Float64"},
+    {"name": "rank", "type": "Int64"}
+  ],
+  "tests": [
+    {
+      "name": "highest turnout ranks first",
+      "inputs": {"counties": [
+        {"county": "A", "voters": 1, "registered": 4},
+        {"county": "B", "voters": 3, "registered": 4}
+      ]},
+      "expected": [
+        {"county": "B", "turnout": 0.75, "rank": 1},
+        {"county": "A", "turnout": 0.25, "rank": 2}
+      ]
+    }
+  ]
+}

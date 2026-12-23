@@ -82,6 +82,95 @@ without claiming readback verification; successful creation returns `created`.
 Cancellation retains admission until the worker finishes. Whole-file memory is
 linear in file size and may refuse a file that does not fit the explicit budget.
 
+## Catalog functions
+
+A catalog function is one reusable calculation in its own folder. It is either
+SQL or a program in any language, and it can be written and tested without a job.
+`examples/functions` has one of each kind.
+
+`function.json` describes it. This one is SQL that any query can call:
+
+```json
+{
+  "name": "share", "version": "1", "kind": "scalar",
+  "description": "Part of a whole. Empty when the whole is zero or missing.",
+  "expression": "CASE WHEN whole > 0 THEN part / whole END",
+  "arguments": [{"name": "part", "type": "Float64"}, {"name": "whole", "type": "Float64"}],
+  "returns": "Float64",
+  "tests": [{"name": "divides", "arguments": [[1, 4], [1, 0]], "expected": [0.25, null]}]
+}
+```
+
+- A `scalar` function takes `arguments`, returns one Arrow type, and is called
+  inside SQL: `SELECT share(voters, registered) FROM counties`.
+- A `table` function takes named `inputs`, returns a list of columns, and is a
+  job step. Each input lists its columns and types.
+- Its code is exactly one of `expression` (SQL for a scalar function), `query`
+  (a SQL file for a table function, which may read only its inputs) or `command`
+  (a program). SQL functions become part of the calling query and may call other
+  functions.
+- `files` lists everything a program reads from its folder. `root` moves the
+  folder those names start from, such as `"../.."`, so a function can call code
+  that a project already has.
+- `environment` names the variables a program may see. It gets only those and
+  `PATH`. `timeout_seconds` defaults to 300.
+- `repeatable: false` marks a table function whose result may change between
+  equal runs, such as a download. DocSpec records this statement and does not
+  verify it.
+
+A job lists function folders, or a folder of them, and calls them by name:
+
+```json
+{
+  "functions": [{"path": "functions"}],
+  "steps": [
+    {"name": "ranked", "function": {
+      "name": "rank_counties",
+      "inputs": {"counties": "SELECT county, voters, registered FROM counties"},
+      "parameters": {}
+    }},
+    {"name": "bands", "sql": "SELECT county, turnout_band(turnout) AS band FROM ranked"}
+  ]
+}
+```
+
+Paths start from the directory DocSpec runs in, like the job's other paths.
+
+Before anything runs, DocSpec copies each function's listed files into scratch,
+fingerprints the copy, and runs that copy. A file the program reads but does not
+list is therefore missing, not silently unrecorded. The job result's `functions`
+names every function used, its version, its fingerprint and the steps, outputs
+and queries that used it. Add `sha256` beside one function's `path` to refuse
+any other code. The fingerprint is the SHA-256 of one `<sha256>  <name>` line
+per file, sorted by name.
+
+`docspec test-functions --catalog functions [--function NAME]` runs the tests
+in each `function.json` and exits unsuccessfully if one fails.
+
+A Python program needs `pyarrow` and one decorated function, defined last.
+DocSpec supplies the `docspec_function` module:
+
+```python
+from docspec_function import table_function
+
+@table_function
+def rank_counties(tables, parameters):
+    counties = tables["counties"].to_pandas()
+    ...
+    return counties  # pandas, Polars or Arrow
+```
+
+Other programs receive one argument, the path of a JSON request with `inputs`
+(Parquet files by name), `parameters`, `output` (where a table function writes
+Parquet) and `returns` (the result's Arrow schema). A scalar function instead
+answers each Arrow batch on standard input with one batch of the same length on
+standard output. `examples/functions/rust_function.rs` does both.
+
+Programs run with your own permissions and network access. They are not
+sandboxed, so list only functions you trust. Their memory is outside the job's
+limits. `prepare-job` checks functions and plans their results without starting
+a program. Retained managed jobs refuse functions.
+
 ## Schema-only preparation and saved plans
 
 Run `docspec --limits LIMITS.json job-plan --spec PLAN.json` with `scratch`,

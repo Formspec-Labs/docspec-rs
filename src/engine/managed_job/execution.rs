@@ -142,6 +142,7 @@ impl Engine {
         let mut schema_memory = Vec::new();
         let mut identities = BTreeMap::new();
         let mut result = JobResult {
+            functions: Vec::new(),
             job_id: spec.id.clone(),
             job_spec_sha256: admitted.job.sha256.clone(),
             native_inputs: Vec::new(),
@@ -455,6 +456,7 @@ impl Engine {
             let sql = match step {
                 JobStep::Sql(step) => Some(step.sql.as_str()),
                 JobStep::Components(step) => Some(step.components.sql.as_str()),
+                JobStep::Function(_) => return Err(crate::job::retained::functions_unsupported()),
                 #[cfg(feature = "substrait")]
                 JobStep::Substrait(_) => None,
             };
@@ -478,6 +480,7 @@ impl Engine {
                 JobStep::Components(step) => {
                     serde_json::json!({"kind":"components","settings":step.components})
                 }
+                JobStep::Function(_) => return Err(crate::job::retained::functions_unsupported()),
                 #[cfg(feature = "substrait")]
                 JobStep::Substrait(step) => {
                     serde_json::json!({"kind":"substrait","plan":step.substrait})
@@ -1019,6 +1022,7 @@ impl Engine {
         let bytes = witness_bytes(&admitted.job, budget)?;
         let spec: JobSpec = crate::json_admission::parse_json_slice(&bytes.value)?;
         let mut result = JobResult {
+            functions: Vec::new(),
             job_id: spec.id.clone(),
             job_spec_sha256: admitted.job.sha256.clone(),
             native_inputs: Vec::new(),

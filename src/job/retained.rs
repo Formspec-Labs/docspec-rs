@@ -36,6 +36,13 @@ pub(crate) struct MetadataBytes {
     _memory: tokio::sync::OwnedSemaphorePermit,
 }
 
+pub(crate) fn functions_unsupported() -> Error {
+    Error::refusal(
+        "unsupported_managed_job",
+        "managed jobs reuse saved results and do not yet support catalog functions",
+    )
+}
+
 pub(crate) fn encode_schema(schema: &Schema, budget: &Budget) -> Result<MetadataBytes> {
     let mut buffer = MetadataBuffer::new(budget);
     drop(StreamWriter::try_new(&mut buffer, schema)?);
@@ -144,6 +151,7 @@ impl Job {
                     "components require durable materialization",
                 ));
             }
+            super::JobStep::Function(_) => return Err(functions_unsupported()),
         };
         let schema = super::plan::inferred_schema(&frame, &self.budget)?;
         self.register_frame(

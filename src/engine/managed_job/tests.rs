@@ -3034,3 +3034,35 @@ async fn managed_job_refuses_duplicate_keys_in_command_and_nested_sql_parameters
         cmd_err.message()
     );
 }
+
+#[tokio::test]
+async fn catalog_functions_are_refused_before_anything_is_retained() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::open(root.path().join("host"), limits())
+        .await
+        .unwrap();
+    for (operation, member, value) in [
+        ("listed", "functions", json!([{"path":"functions"}])),
+        (
+            "called",
+            "steps",
+            json!([{"name":"s","function":{"name":"f"}}]),
+        ),
+    ] {
+        let mut command = snapshot_request(&root.path().join(operation), operation).await;
+        let ManagedJobCommand::Prepare(request) = &mut command else {
+            panic!()
+        };
+        let mut spec: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&request.job.path).unwrap()).unwrap();
+        spec[member] = value;
+        request.job = artifact(
+            root.path().join(format!("functions-{operation}.json")),
+            &spec,
+        );
+        assert_eq!(
+            engine.managed_job(command).await.unwrap_err().code(),
+            "unsupported_managed_job"
+        );
+    }
+}

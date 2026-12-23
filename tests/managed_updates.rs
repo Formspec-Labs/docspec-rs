@@ -199,6 +199,7 @@ async fn protected_version_observes_pending_and_compacted_source_without_payload
         scratch: root.path().join("scratch"),
         catalog_root: None,
         table_operations: Vec::new(),
+        functions: Vec::new(),
         inputs: vec![
             JobInput::Version {
                 name: "pending".into(),

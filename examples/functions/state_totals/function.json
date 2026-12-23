@@ -1,0 +1,32 @@
+{
+  "name": "state_totals",
+  "version": "1",
+  "description": "Voters, registered voters and turnout for each state.",
+  "kind": "table",
+  "query": "state_totals.sql",
+  "inputs": {
+    "counties": [
+      {"name": "state", "type": "Utf8"},
+      {"name": "voters", "type": "Int64"},
+      {"name": "registered", "type": "Int64"}
+    ]
+  },
+  "returns": [
+    {"name": "state", "type": "Utf8"},
+    {"name": "voters", "type": "Int64"},
+    {"name": "registered", "type": "Int64"},
+    {"name": "turnout", "type": "Float64"}
+  ],
+  "tests": [
+    {
+      "name": "adds counties and skips small states",
+      "inputs": {"counties": [
+        {"state": "OH", "voters": 30, "registered": 50},
+        {"state": "OH", "voters": 30, "registered": 50},
+        {"state": "VT", "voters": 1, "registered": 2}
+      ]},
+      "parameters": {"minimum": 10},
+      "expected": [{"state": "OH", "voters": 60, "registered": 100, "turnout": 0.6}]
+    }
+  ]
+}
