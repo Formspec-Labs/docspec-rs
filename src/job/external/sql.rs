@@ -36,29 +36,31 @@ pub(super) fn require_new_name(context: &SessionContext, name: &str) -> Result<(
     Ok(())
 }
 
-/// Whether `sql` itself calls `name`.
-pub(super) fn calls(sql: &str, name: &str) -> bool {
+/// ASCII-lowercased function names called directly by `sql`.
+///
+/// Parses `sql` once as statements, falling back to a single expression for
+/// scalar function bodies.
+pub(super) fn called_names(sql: &str) -> BTreeSet<String> {
     use datafusion::sql::sqlparser::ast::Expr;
     let dialect = GenericDialect {};
-    let find = |expression: &Expr| match expression {
-        Expr::Function(call)
-            if call
-                .name
-                .to_string()
-                .trim_matches('"')
-                .eq_ignore_ascii_case(name) =>
-        {
-            ControlFlow::Break(())
+    let mut names = BTreeSet::new();
+    let mut collect = |expression: &Expr| {
+        if let Expr::Function(call) = expression {
+            names.insert(call.name.to_string().trim_matches('"').to_ascii_lowercase());
         }
-        _ => ControlFlow::Continue(()),
+        ControlFlow::<()>::Continue(())
     };
     if let Ok(statements) = Parser::parse_sql(&dialect, sql) {
-        return visit_expressions(&statements, find).is_break();
+        let _ = visit_expressions(&statements, &mut collect);
+        return names;
     }
-    Parser::new(&dialect)
+    if let Ok(expression) = Parser::new(&dialect)
         .try_with_sql(sql)
         .and_then(|mut parser| parser.parse_expr())
-        .is_ok_and(|expression| visit_expressions(&expression, find).is_break())
+    {
+        let _ = visit_expressions(&expression, &mut collect);
+    }
+    names
 }
 
 /// Lets SQL name a scalar function before its expression is planned.
